@@ -4,24 +4,20 @@ import (
 	"maps"
 
 	"github.com/go-gl/mathgl/mgl32"
-	"github.com/helix-bedrock/helix/direction"
+	"github.com/helix-bedrock/helix/game/direction"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
+
+	"github.com/helix-bedrock/helix-data/statename"
+	"github.com/helix-bedrock/world/nbtkey"
 )
 
 // BDS's names for a bell.
 const (
-	nameBell        = "minecraft:bell"
-	bellEntityID    = "Bell"
-	bellRingingTag  = "Ringing"
-	bellTicksTag    = "Ticks"
-	bellDirTag      = "Direction"
-	stateAttachment = "attachment"
-	attachStanding  = "standing"
-	attachHanging   = "hanging"
-	attachSide      = "side"
-	attachMultiple  = "multiple"
+	bellRingingTag = "Ringing"
+	bellTicksTag   = "Ticks"
+	bellDirTag     = "Direction"
 )
 
 // bellEntity is a bell's block entity. BDS has it look at its power each tick and ring
@@ -52,10 +48,10 @@ func (t *Ticker) loadBell(saved map[string]any) *bellEntity {
 func (e *bellEntity) SaveData(pos cube.Pos) map[string]any {
 	m := maps.Clone(e.saved)
 	if m == nil {
-		m = map[string]any{"isMovable": uint8(1)}
+		m = map[string]any{nbtkey.IsMovable: uint8(1)}
 	}
-	m["id"] = bellEntityID
-	m["x"], m["y"], m["z"] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
+	m[nbtkey.ID] = nbtkey.BlockEntityBell
+	m[nbtkey.X], m[nbtkey.Y], m[nbtkey.Z] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
 	m[bellRingingTag] = flag(e.ringing)
 	m[bellTicksTag] = e.ticks
 	m[bellDirTag] = e.dir
@@ -89,7 +85,7 @@ func (e *bellEntity) TickBlockEntity(r *world.Region, pos cube.Pos) {
 	}
 	e.powered = true
 	if block, ok := r.Block(pos, 0); ok && e.t.kind(block) == kindBell {
-		e.ring(r, pos, block, intState(e.t.blocks.States(block), stateDirection))
+		e.ring(r, pos, block, intState(e.t.blocks.States(block), statename.Direction))
 	}
 }
 
@@ -103,8 +99,8 @@ func (e *bellEntity) ring(r *world.Region, pos cube.Pos, block uint32, dir int32
 		Position:  mgl32.Vec3{float32(pos[0]), float32(pos[1]), float32(pos[2])},
 		ExtraData: -1,
 	}, nil)
-	toggled := !bitState(e.t.blocks.States(block), stateToggle)
-	e.t.setByCircuit(e.t.circuitOf(r), pos, e.t.with(block, stateToggle, flag(toggled)))
+	toggled := !bitState(e.t.blocks.States(block), statename.ToggleBit)
+	e.t.setByCircuit(e.t.circuitOf(r), pos, e.t.with(block, statename.ToggleBit, flag(toggled)))
 	r.SendBlockEntity(pos)
 }
 
@@ -117,14 +113,14 @@ func (t *Ticker) RingBell(r *world.Region, pos cube.Pos, block uint32, yaw float
 	}
 	look := lookOf(yaw)
 	states := t.blocks.States(block)
-	lengthwise := look.FacesZ() == direction.Cardinal(intState(states, stateDirection)).FacesZ()
-	switch states[stateAttachment] {
-	case attachHanging:
-	case attachStanding:
+	lengthwise := look.FacesZ() == direction.Cardinal(intState(states, statename.Direction)).FacesZ()
+	switch states[statename.Attachment] {
+	case statename.ValueHanging:
+	case statename.ValueStanding:
 		if !lengthwise {
 			return false
 		}
-	case attachSide, attachMultiple:
+	case statename.ValueSide, statename.ValueMultiple:
 		if lengthwise {
 			return false
 		}
@@ -146,7 +142,7 @@ func (t *Ticker) WindBell(r *world.Region, pos cube.Pos, block uint32) bool {
 	if e.ringing {
 		return false
 	}
-	e.ring(r, pos, block, intState(t.blocks.States(block), stateDirection))
+	e.ring(r, pos, block, intState(t.blocks.States(block), statename.Direction))
 	return true
 }
 
@@ -157,7 +153,7 @@ func (t *Ticker) HitBell(r *world.Region, pos cube.Pos, block uint32) bool {
 	if t.kind(block) != kindBell {
 		return false
 	}
-	t.ensureBell(r, pos).ring(r, pos, block, intState(t.blocks.States(block), stateDirection))
+	t.ensureBell(r, pos).ring(r, pos, block, intState(t.blocks.States(block), statename.Direction))
 	return true
 }
 
@@ -203,7 +199,7 @@ func (t *Ticker) ensureBell(r *world.Region, pos cube.Pos) *bellEntity {
 // the side it has left. With nothing holding it, it falls next tick.
 func (t *Ticker) bellNeighbour(r *world.Region, pos, from cube.Pos, block uint32) {
 	states := t.blocks.States(block)
-	facing := direction.Cardinal(intState(states, stateDirection)).Face()
+	facing := direction.Cardinal(intState(states, statename.Direction)).Face()
 	for _, f := range direction.Updates() {
 		if from.Side(f) != pos {
 			continue
@@ -213,12 +209,12 @@ func (t *Ticker) bellNeighbour(r *world.Region, pos, from cube.Pos, block uint32
 			return
 		}
 		holds := t.attach.Supports(nb, f)
-		switch attachment := states[stateAttachment]; {
-		case attachment == attachSide && facing == f.Opposite() && holds:
-			block = t.with(block, stateAttachment, attachMultiple)
-		case attachment == attachMultiple && (facing == f || facing == f.Opposite()) && !holds:
+		switch attachment := states[statename.Attachment]; {
+		case attachment == statename.ValueSide && facing == f.Opposite() && holds:
+			block = t.with(block, statename.Attachment, statename.ValueMultiple)
+		case attachment == statename.ValueMultiple && (facing == f || facing == f.Opposite()) && !holds:
 			if away, ok := direction.Of(f.Opposite()); ok {
-				block = t.with(t.with(block, stateAttachment, attachSide), stateDirection, int32(away))
+				block = t.with(t.with(block, statename.Attachment, statename.ValueSide), statename.Direction, int32(away))
 			}
 		}
 		break
@@ -232,17 +228,17 @@ func (t *Ticker) bellNeighbour(r *world.Region, pos, from cube.Pos, block uint32
 // bellHeld is BDS's canSurvive for a bell.
 func (t *Ticker) bellHeld(r *world.Region, pos cube.Pos, block uint32) bool {
 	states := t.blocks.States(block)
-	facing := direction.Cardinal(intState(states, stateDirection)).Face()
+	facing := direction.Cardinal(intState(states, statename.Direction)).Face()
 	holds := func(at cube.Pos, face cube.Face) bool {
 		b, ok := r.Block(at, 0)
 		return ok && t.attach.Supports(b, face)
 	}
-	switch states[stateAttachment] {
-	case attachHanging:
+	switch states[statename.Attachment] {
+	case statename.ValueHanging:
 		return t.attach.CanHang(r, pos)
-	case attachSide:
+	case statename.ValueSide:
 		return holds(pos.Side(facing.Opposite()), facing)
-	case attachMultiple:
+	case statename.ValueMultiple:
 		return holds(pos.Side(facing.Opposite()), facing) || holds(pos.Side(facing), facing.Opposite())
 	}
 	return holds(pos.Side(cube.FaceDown), cube.FaceUp)

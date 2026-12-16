@@ -6,18 +6,20 @@ import (
 	"math/rand/v2"
 
 	"github.com/go-gl/mathgl/mgl32"
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/chunk"
 	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/world/mcdb"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/entityname"
 )
 
 // Experience orbs and levels as BDS 1.26.60 has them.
 const (
-	xpOrbIdentifier = "minecraft:xp_orb"
 	// xpOrbValueKey is the saved field holding an orb's value.
 	xpOrbValueKey = "experience value"
 	xpOrbLifetime = 6000
@@ -179,7 +181,7 @@ func (o *XPOrb) config(uniqueID int64, runtimeID uint64, pos mgl32.Vec3, rot wor
 // sets on it; the rest of what BDS sends is not compared yet.
 func (o *XPOrb) spawnPackets(e *world.Entity) []packet.Packet {
 	return []packet.Packet{&packet.AddActor{
-		EntityUniqueID: e.UniqueID(), EntityRuntimeID: e.RuntimeID(), EntityType: xpOrbIdentifier,
+		EntityUniqueID: e.UniqueID(), EntityRuntimeID: e.RuntimeID(), EntityType: entityname.XpOrb,
 		Position: e.Position(), Velocity: o.body.vel, EntityMetadata: protocol.EntityMetadata{protocol.EntityDataKeyValue: o.value},
 	}}
 }
@@ -194,30 +196,30 @@ func (o *XPOrb) saveEntity(e *world.Entity) (chunk.Entity, bool) {
 	}
 	pos, rot := e.Position(), e.Rotation()
 	vel := o.body.vel
-	data["identifier"] = xpOrbIdentifier
-	data["Pos"] = []float32{pos[0], pos[1], pos[2]}
-	data["Motion"] = []float32{vel[0], vel[1], vel[2]}
-	data["Rotation"] = []float32{rot.Yaw, rot.Pitch}
-	data["Age"] = int16(min(o.age, math.MaxInt16)) //nolint:gosec // clamped
+	data[nbtkey.Identifier] = entityname.XpOrb
+	data[nbtkey.Pos] = []float32{pos[0], pos[1], pos[2]}
+	data[nbtkey.Motion] = []float32{vel[0], vel[1], vel[2]}
+	data[nbtkey.Rotation] = []float32{rot.Yaw, rot.Pitch}
+	data[nbtkey.Age] = int16(min(o.age, math.MaxInt16)) //nolint:gosec // clamped
 	data[xpOrbValueKey] = o.value
 	return chunk.Entity{ID: e.UniqueID(), Data: data}, true
 }
 
 // loadOrb brings a saved orb back.
 func (s *Host) loadOrb(r *world.Region, at mcdb.ChunkPos, saved chunk.Entity) bool {
-	pos, ok := floats(saved.Data["Pos"])
+	pos, ok := floats(saved.Data[nbtkey.Pos])
 	if !ok || len(pos) != 3 {
 		return false
 	}
 	o := &XPOrb{s: s, saved: saved.Data, health: itemHealth}
-	if h, isShort := saved.Data["Health"].(int16); isShort {
+	if h, isShort := saved.Data[nbtkey.Health].(int16); isShort {
 		o.health = int32(h)
 	}
 	o.body.s = s
 	o.value, _ = saved.Data[xpOrbValueKey].(int32)
-	age, _ := saved.Data["Age"].(int16)
+	age, _ := saved.Data[nbtkey.Age].(int16)
 	o.age = int32(age)
-	if v, isList := floats(saved.Data["Motion"]); isList && len(v) == 3 {
+	if v, isList := floats(saved.Data[nbtkey.Motion]); isList && len(v) == 3 {
 		o.body.vel = mgl32.Vec3{v[0], v[1], v[2]}
 	}
 	o.entity = r.AddLoadedEntity(at, o.config(saved.ID, s.runtimeIDs.Add(1), mgl32.Vec3{pos[0], pos[1], pos[2]}, world.Rotation{}))
@@ -265,6 +267,7 @@ func (o *XPOrb) tick(e *world.Entity) {
 	}
 	o.age++
 	if o.age >= xpOrbLifetime {
+		o.s.entityRemoved(e, RemoveDespawned)
 		o.remove(e)
 		return
 	}

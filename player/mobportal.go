@@ -5,10 +5,11 @@ import (
 
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/entity/behavior"
-	"github.com/helix-bedrock/helix/portal"
+	"github.com/helix-bedrock/helix/game/portal"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/world/mcdb"
+	"github.com/helix-bedrock/world/nbtkey"
 )
 
 // Mobs in portals as BDS runs every actor in one: the same cooldown and time in the portal
@@ -238,8 +239,9 @@ func (m *Mob) changeDimension(to *world.Dimension, feet mgl32.Vec3, arrival *por
 	if !ok {
 		return
 	}
-	saved.Data["Pos"] = []float32{feet[0], feet[1], feet[2]}
+	saved.Data[nbtkey.Pos] = []float32{feet[0], feet[1], feet[2]}
 	s, typ, cooldown := m.s, m.Type(), m.portal.cooldown
+	s.entityRemoved(e, RemoveChangedDimension)
 	m.remove(e)
 	block := world.BlockAt(feet)
 	at := mcdb.ChunkPos{int32(block[0] >> 4), int32(block[2] >> 4)} //nolint:gosec // chunk coordinates fit int32

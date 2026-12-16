@@ -1,9 +1,13 @@
 package player
 
 import (
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/entityname"
+	"github.com/helix-bedrock/helix-data/itemname"
 )
 
 // Numbers of BDS 1.26.60's item use.
@@ -136,7 +140,7 @@ func foodFromComponents(data map[string]any) (FoodItem, bool) {
 		for _, e := range list {
 			if em, ok := e.(map[string]any); ok {
 				f.Effects = append(f.Effects, FoodEffect{
-					ID: nbtInt(em["id"]), Amplifier: nbtInt(em["amplifier"]),
+					ID: nbtInt(em[nbtkey.ID]), Amplifier: nbtInt(em["amplifier"]),
 					Duration: nbtInt(em["duration"]) * foodEffectTicks, Chance: nbtFloat(em["chance"]),
 				})
 			}
@@ -245,7 +249,7 @@ func (p *Player) handleUseAir(d *protocol.UseItemTransactionData) {
 	}
 }
 
-// vanillaUseItem is BDS's useItem as far as built: armour goes on, snowballs, eggs and
+// vanillaUseItem is BDS's useItem as far as built: armour goes on, a bundle drops a stack, snowballs, eggs and
 // pearls are thrown, a fishing rod casts or reels in, a bow starts drawing, and foods start being eaten when the player may
 // eat. Potions are drunk as milk is.
 func vanillaUseItem(p *Player, held ItemStack) bool {
@@ -260,35 +264,38 @@ func vanillaUseItem(p *Player, held ItemStack) bool {
 	if g.sys.EquipArmor(p, held) {
 		return true
 	}
+	if p.dropStored(held) {
+		return true
+	}
 	if p.boostMount(held) {
 		return true
 	}
 	if p.throwItem(held) {
 		return true
 	}
-	if held.Name == nameEnderEye {
+	if held.Name == itemname.EnderEye {
 		return p.throwEnderEye(held)
 	}
 	if p.useEmptyMap(held) {
 		return true
 	}
-	if held.Name == nameFireworkRocket {
+	if held.Name == itemname.FireworkRocket {
 		return p.useFirework(held)
 	}
-	if held.Name == nameGoatHorn {
+	if held.Name == itemname.GoatHorn {
 		return p.useGoatHorn(held)
 	}
-	if held.Name == nameFishingRod {
+	if held.Name == itemname.FishingRod {
 		return p.useFishingRod()
 	}
-	if held.Name == nameBow {
+	if held.Name == itemname.Bow {
 		if !p.mayDrawBow(held) {
 			return false
 		}
 		p.startDrawing(held)
 		return true
 	}
-	if held.Name == nameTrident {
+	if held.Name == itemname.Trident {
 		p.startTrident(held)
 		return true
 	}
@@ -296,18 +303,18 @@ func vanillaUseItem(p *Player, held ItemStack) bool {
 		p.startSpear(held, w)
 		return true
 	}
-	if held.Name == nameCrossbow {
+	if held.Name == itemname.Crossbow {
 		return p.useCrossbow(held)
 	}
-	if held.Name == nameMilkBucket {
+	if held.Name == itemname.MilkBucket {
 		p.startMilk(held)
 		return true
 	}
-	if held.Name == namePotion {
+	if held.Name == itemname.Potion {
 		p.startPotion(held)
 		return true
 	}
-	if held.Name == nameOminousBottle {
+	if held.Name == itemname.OminousBottle {
 		p.startOminousBottle(held)
 		return true
 	}
@@ -370,7 +377,7 @@ func (p *Player) letGo() {
 	}
 	if u.active && u.bow && p.inventory.held == u.slot {
 		if held := p.inventory.Held(); held.Name == u.item.Name {
-			if held.Name == nameTrident {
+			if held.Name == itemname.Trident {
 				p.releaseTrident(held, bowUseTicks-u.left)
 			} else {
 				p.releaseBow(held, bowUseTicks-u.left)
@@ -470,7 +477,7 @@ func vanillaEat(p *Player, held ItemStack, food FoodItem) {
 	}
 	p.feed(food.Nutrition, food.SaturationModifier)
 	if r := p.entity.Region(); r != nil {
-		playSound(r, p.eyeBlock(), soundEvent{name: packet.SoundEventBurp, pos: p.entity.Position(), extra: -1, entity: "minecraft:player"}, nil)
+		playSound(r, p.eyeBlock(), soundEvent{name: packet.SoundEventBurp, pos: p.entity.Position(), extra: -1, entity: entityname.Player}, nil)
 	}
 	if !p.creative() {
 		p.useHeld()

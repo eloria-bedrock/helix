@@ -21,7 +21,7 @@ import (
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/google/uuid"
 	"github.com/helix-bedrock/helix/effect"
-	"github.com/helix-bedrock/helix/network"
+	"github.com/helix-bedrock/helix/server/network"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
@@ -95,10 +95,13 @@ type Player struct {
 	// unlisted are the players this player hid, kept off its player list. Written by its
 	// region, read by the global owner when a player joins.
 	unlisted atomic.Pointer[map[uuid.UUID]struct{}]
-	// mobDebugState is the mobs the player watches with /mobdebug (mobdebug.go).
+	// mobDebugState is the mobs the player watches with /debug trace (mobdebug.go).
 	mobDebugState mobDebug
 	// tpsShow is the live tick rate readout of /tps live (tps.go).
 	tpsShow tpsLive
+	// debug is the player's debug view manager (debugview.go), nil until a view is first
+	// turned on.
+	debug *debugViews
 	// dim is the dimension the player is in; moving is the move to another dimension
 	// waiting for the region to take the entity out, and removed hands its last place
 	// to leave.
@@ -138,10 +141,10 @@ type Player struct {
 	effects    effect.List
 	// effectTable is the effects the player's were last matched with (effectsRedefined).
 	effectTable *map[int32]*Effect
-	// effectValued and effectMaxed mark the attributes whose value and maximum effect
-	// modifiers changed, so they go back when the effects go.
-	effectValued, effectMaxed uint32
-	brk                       breakState
+	// effectMods are the modifiers the player's effects put on its attributes, so they come
+	// off when the effects go; effectModsScratch is applyEffectModifiers' reused list.
+	effectMods, effectModsScratch []placedModifier
+	brk                           breakState
 	// attackCredits are the attacks the player may still make, one earned per server tick.
 	attackCredits int32
 	// lastInputTick is the highest input tick the client sent, badInputs how many of its
@@ -230,6 +233,9 @@ type Player struct {
 	// where a RespawnEvent listener brings the player back (lifeevents.go).
 	dying     deathChoice
 	respawnAt world.Location
+	// sculkTaken is set when a sculk catalyst took the player's last death, so no other
+	// catalyst takes it too; cleared as each death's entity_die event is posted.
+	sculkTaken bool
 	// brushSoundAt is the tick after which a brush may play its sound again
 	// (BDS's BrushEffectsCooldownComponent).
 	brushSoundAt int64
@@ -239,7 +245,9 @@ type Player struct {
 	// other players were last told it holds.
 	touching []*world.Entity
 	// frost is its Frost Walker's last tick (frostwalk.go).
-	frost     frostWalk
+	frost frostWalk
+	// armorKB is what its armour has put on its knockback resistance (armormods.go).
+	armorKB   armorKnockback
 	shownHeld ItemStack
 	shownSlot uint8
 	// shownArmor is the stack IDs of the armour those who see the player were shown.
@@ -363,6 +371,10 @@ func (p *Player) SetGameMode(mode int32) bool {
 		mode = e.Mode
 	}
 	p.gameMode = mode
+	// Helix's own rule, beyond BDS: a crack never outlives the game mode it was started in.
+	if p.entity != nil {
+		p.stopCrack(p.entity.Region())
+	}
 	p.abilities.SetGameMode(mode, p.s.level.GameMode)
 	abilities := &packet.UpdateAbilities{AbilityData: p.abilities.Data(p.uniqueID)}
 	update := &packet.UpdatePlayerGameType{GameType: mode, PlayerUniqueID: p.uniqueID}

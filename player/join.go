@@ -8,7 +8,7 @@ import (
 
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/google/uuid"
-	"github.com/helix-bedrock/helix/network"
+	"github.com/helix-bedrock/helix/server/network"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/conn"
@@ -45,6 +45,7 @@ func (p *Player) spawnPoint() (spawn mgl32.Vec3, worldSpawn protocol.BlockPos, r
 	} else if l, ok := p.firstSpawn(); ok {
 		p.dim, spawn, rot = l.Dimension, l.Position.Add(mgl32.Vec3{0, eyeHeight, 0}), l.Rotation
 	}
+	p.joinPermission()
 	p.abilities.SetGameMode(p.gameMode, p.s.level.GameMode)
 	return spawn, worldSpawn, rot
 }
@@ -109,7 +110,7 @@ func (p *Player) startGame(spawn mgl32.Vec3, worldSpawn protocol.BlockPos, rot w
 		Pitch: rot.Pitch, Yaw: rot.Yaw,
 		WorldSeed: lv.Seed, Generator: lv.Generator, WorldGameMode: lv.GameMode, Difficulty: s.Difficulty(), WorldSpawn: worldSpawn,
 		AchievementsDisabled: true, MultiPlayerGame: true, LANBroadcastEnabled: true, CommandsEnabled: true,
-		PlayerPermissions: packet.PermissionLevelMember, BaseGameVersion: baseGameVersion,
+		PlayerPermissions: p.abilities.Permission, BaseGameVersion: baseGameVersion,
 		WorldName: lv.Name, PlayerMovementSettings: protocol.PlayerMovementSettings{RewindHistorySize: 40, ServerAuthoritativeBlockBreaking: true},
 		MultiPlayerCorrelationID: uuid.NewString(), ServerAuthoritativeInventory: true, GameVersion: protocol.CurrentVersion,
 		UseBlockNetworkIDHashes: true, ChatRestrictionLevel: 0, Blocks: s.reg.Blocks.Definitions(),
@@ -245,6 +246,8 @@ func (p *Player) leaveEntity(e *world.Entity) {
 	p.dropLeashes(e.Region())
 	p.dropShoulderRiders()
 	p.mobDebugStop(e.Region())
+	// Helix's own rule, beyond BDS: a player leaving or changing dimension leaves no crack.
+	p.stopCrack(e.Region())
 }
 
 // currentViewer is the player's viewer; it changes when the player changes

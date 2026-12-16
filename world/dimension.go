@@ -18,7 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/world/chunk"
 	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/world/mcdb"
@@ -127,6 +127,12 @@ func DefaultConfig() Config {
 
 // TickDuration is the length of a tick: 20 ticks a second, as BDS.
 const TickDuration = 50 * time.Millisecond
+
+// MinTickLength is the shortest tick Scheduler.SetTickLength allows: 10000 ticks a second.
+// The world's tick counts at that rate whatever the machine manages; regions tick as often
+// as the system's timers and their own work let them, which Scheduler.TickTimes and the
+// regions' TPS show.
+const MinTickLength = 100 * time.Microsecond
 
 const (
 	// chunksPerTick is how many chunks a player may be sent or have asked
@@ -396,12 +402,29 @@ func (d *Dimension) Regions() []RegionInfo {
 	for _, r := range d.regions {
 		info := r.info
 		info.ID, info.Sections = r.id, len(r.sections)
-		info.TPS, info.MSPT = r.meter.TPS(now), r.meter.MSPT()
+		info.TPS, info.MSPT = r.meter.RateTPS(now, d.sched.TickLength()), r.meter.MSPT()
 		out = append(out, info)
 	}
 	slices.SortFunc(out, func(a, b RegionInfo) int { return cmp.Compare(a.ID, b.ID) })
 	return out
 }
+
+// RegionIDAt is the ID of the region that owns the chunk at pos, 0 when none does. Regions
+// own whole sections of SectionChunks by SectionChunks chunks, so the answer is the same
+// for every chunk of a section; it may change at any time as regions merge and split.
+// Runs: anywhere.
+func (d *Dimension) RegionIDAt(pos mcdb.ChunkPos) uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if o, ok := d.sections[d.sectionOf(pos)]; ok {
+		return o.id
+	}
+	return 0
+}
+
+// SectionChunks is how many chunks wide a section, the unit regions own, is. Runs:
+// anywhere.
+func (d *Dimension) SectionChunks() int32 { return 1 << d.conf.SectionShift }
 
 func (d *Dimension) sectionOf(pos mcdb.ChunkPos) sectionPos {
 	return sectionPos{pos[0] >> d.conf.SectionShift, pos[1] >> d.conf.SectionShift}

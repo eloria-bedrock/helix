@@ -4,10 +4,16 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/helix-bedrock/helix/direction"
+	"github.com/helix-bedrock/helix/game/direction"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/blockname"
+
+	"github.com/helix-bedrock/helix-data/itemname"
+	"github.com/helix-bedrock/helix-data/statename"
 )
 
 // Chiseled bookshelves as BDS 1.26.60 runs them: the block's use, the comparator signal
@@ -16,15 +22,9 @@ import (
 // tagged minecraft:bookshelf_books, LastInteractedSlot = slot + 1) and the books_stored update
 // (bit i for a book in slot i).
 const (
-	nameChiseledBookshelf = "minecraft:chiseled_bookshelf"
-	bookshelfEntityID     = "ChiseledBookshelf"
-	bookshelfSlots        = 6
-	bookshelfLastTag      = "LastInteractedSlot"
-	bookshelfItemsTag     = "Items"
-	stateBooksStored      = "books_stored"
-	stateBookshelfFacing  = "direction"
-	bookshelfBookTag      = "minecraft:bookshelf_books"
-	nameEnchantedBook     = "minecraft:enchanted_book"
+	bookshelfSlots   = 6
+	bookshelfLastTag = "LastInteractedSlot"
+	bookshelfBookTag = "minecraft:bookshelf_books"
 	// The front's columns end at these distances across; the top row starts half way up.
 	bookshelfFirst, bookshelfMiddle = 0.3125, 0.6875
 	bookshelfTop                    = 0.5
@@ -94,7 +94,7 @@ func (b *Bookshelf) showBooks(r *world.Region, pos cube.Pos) {
 			stored |= 1 << i
 		}
 	}
-	states[stateBooksStored] = stored
+	states[statename.BooksStored] = stored
 	if id, ok := blocks.StateID(blocks.Name(block), states); ok && id != block && r.SetBlock(pos, 0, id) {
 		r.UpdateNeighbours(pos)
 	}
@@ -115,14 +115,14 @@ func (b *Bookshelf) BindBlockEntity(h world.ChunkHandle) { b.chunk = h }
 
 // KeepBlockEntity keeps the books when only the block's state changes (books_stored).
 func (b *Bookshelf) KeepBlockEntity(block uint32) bool {
-	return b.s.reg.Blocks.Name(block) == nameChiseledBookshelf
+	return b.s.reg.Blocks.Name(block) == blockname.ChiseledBookshelf
 }
 
 // loadBookshelf brings back a saved chiseled bookshelf: Items in slot order, empty ones
 // included, and LastInteractedSlot.
 func (s *Host) loadBookshelf(saved map[string]any) *Bookshelf {
 	b := &Bookshelf{s: s, saved: maps.Clone(saved)}
-	list, _ := saved[bookshelfItemsTag].([]any)
+	list, _ := saved[nbtkey.Items].([]any)
 	for i, v := range list {
 		if i >= bookshelfSlots {
 			break
@@ -134,7 +134,7 @@ func (s *Host) loadBookshelf(saved map[string]any) *Bookshelf {
 		}
 	}
 	b.last, _ = saved[bookshelfLastTag].(int32)
-	delete(b.saved, bookshelfItemsTag)
+	delete(b.saved, nbtkey.Items)
 	delete(b.saved, bookshelfLastTag)
 	return b
 }
@@ -143,15 +143,15 @@ func (s *Host) loadBookshelf(saved map[string]any) *Bookshelf {
 func (b *Bookshelf) SaveData(pos cube.Pos) map[string]any {
 	m := maps.Clone(b.saved)
 	if m == nil {
-		m = map[string]any{"isMovable": uint8(1)}
+		m = map[string]any{nbtkey.IsMovable: uint8(1)}
 	}
-	m["id"] = bookshelfEntityID
-	m["x"], m["y"], m["z"] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
+	m[nbtkey.ID] = nbtkey.BlockEntityChiseledBookshelf
+	m[nbtkey.X], m[nbtkey.Y], m[nbtkey.Z] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
 	items := make([]any, bookshelfSlots)
 	for i, it := range b.items {
 		items[i] = it.nbt(0, false)
 	}
-	m[bookshelfItemsTag] = items
+	m[nbtkey.Items] = items
 	m[bookshelfLastTag] = b.last
 	return m
 }
@@ -159,7 +159,7 @@ func (b *Bookshelf) SaveData(pos cube.Pos) map[string]any {
 // NetworkData is the same, with the books as shown (shownNBT): their pages stay on the server.
 func (b *Bookshelf) NetworkData(pos cube.Pos) map[string]any {
 	m := b.SaveData(pos)
-	m[bookshelfItemsTag] = shownList(b.items[:])
+	m[nbtkey.Items] = shownList(b.items[:])
 	return m
 }
 
@@ -180,7 +180,7 @@ func (p *Player) useBookshelf(r *world.Region, u *BlockUse) bool {
 	if !ok {
 		return false
 	}
-	facing, _ := p.s.reg.Blocks.States(u.Block)[stateBookshelfFacing].(int32)
+	facing, _ := p.s.reg.Blocks.States(u.Block)[statename.Direction].(int32)
 	front := direction.Cardinal(facing).Face() //nolint:gosec // the state is 0 to 3
 	if cube.Face(u.Face) != front {
 		return false
@@ -204,7 +204,7 @@ func (p *Player) takeShelfBook(r *world.Region, u *BlockUse, b *Bookshelf, slot 
 		p.Drop(rest)
 	}
 	sound := packet.SoundEventPickup
-	if book.Name == nameEnchantedBook {
+	if book.Name == itemname.EnchantedBook {
 		sound = packet.SoundEventPickupEnchanted
 	}
 	playSound(r, u.Pos, p.s.blockSound(sound, blockCenter(u.Pos), u.Block), nil)
@@ -227,7 +227,7 @@ func (p *Player) putShelfBook(r *world.Region, u *BlockUse, b *Bookshelf, slot i
 		p.useHeld()
 	}
 	sound := packet.SoundEventInsert
-	if held.Name == nameEnchantedBook {
+	if held.Name == itemname.EnchantedBook {
 		sound = packet.SoundEventInsertEnchanted
 	}
 	playSound(r, u.Pos, p.s.blockSound(sound, blockCenter(u.Pos), u.Block), nil)

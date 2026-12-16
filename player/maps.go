@@ -13,7 +13,13 @@ import (
 	"github.com/helix-bedrock/protocol/nbt"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
+	"github.com/helix-bedrock/world/dbkey"
 	"github.com/helix-bedrock/world/mcdb"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/entityname"
+
+	"github.com/helix-bedrock/helix-data/itemname"
 )
 
 // Maps, from BDS 1.26.60: the map item's inventory tick, the map render, the saved map
@@ -21,9 +27,6 @@ import (
 // (create, expand, copy and lock). The research note is
 // private.
 const (
-	itemFilledMapName = "minecraft:filled_map"
-	itemEmptyMapName  = "minecraft:empty_map"
-
 	mapTagUUID      = "map_uuid"
 	mapTagNameIndex = "map_name_index"
 	mapTagScale     = "map_scale"
@@ -120,7 +123,7 @@ func newMapStore(store mcdb.WorldStore) *mapStore {
 }
 
 // mapKey is a map's level key.
-func mapKey(id int64) string { return mcdb.LevelPrefixMap + strconv.FormatInt(id, 10) }
+func mapKey(id int64) string { return dbkey.MapPrefix + strconv.FormatInt(id, 10) }
 
 // get returns the map with an ID, loading it from the world; nil if there is none.
 func (s *Host) mapByID(id int64) *mapData {
@@ -314,19 +317,19 @@ func (s *Host) mapDimension(d *world.Dimension) mcdb.Dimension {
 // useEmptyMap matches BDS: a filled map of the empty map's scale, centred on
 // the player, its name numbered by the player's maps, a locator if the empty map was one.
 func (p *Player) useEmptyMap(held ItemStack) bool {
-	if held.Name != itemEmptyMapName || p.entity == nil {
+	if held.Name != itemname.EmptyMap || p.entity == nil {
 		return false
 	}
 	r := p.entity.Region()
 	if r == nil {
 		return false
 	}
-	filled := ItemStack{Name: itemFilledMapName, Count: 1}
+	filled := ItemStack{Name: itemname.FilledMap, Count: 1}
 	if held.Meta == mapMetaLocator {
 		filled = withTag(filled, mapTagPlayers, uint8(1))
 	}
-	if display, ok := held.Tag["display"].(map[string]any); ok {
-		if name, ok := display["Name"].(string); ok {
+	if display, ok := held.Tag[nbtkey.Display].(map[string]any); ok {
+		if name, ok := display[nbtkey.Name].(string); ok {
 			filled = withName(filled, name)
 		}
 	}
@@ -348,7 +351,7 @@ func (p *Player) useEmptyMap(held ItemStack) bool {
 		*s = p.s.freshStack(filled)
 		p.sendHeld()
 	}
-	playSound(r, pos, soundEvent{name: packet.SoundEventUicartographyTableUse, pos: p.entity.Position(), extra: -1, entity: "minecraft:player"}, nil)
+	playSound(r, pos, soundEvent{name: packet.SoundEventUicartographyTableUse, pos: p.entity.Position(), extra: -1, entity: entityname.Player}, nil)
 	p.sendEquipment()
 	p.flush()
 	return true
@@ -362,11 +365,11 @@ func (p *Player) tickMaps() {
 	}
 	inv := &p.inventory
 	for i := range inv.main {
-		if inv.main[i].Name == itemFilledMapName {
+		if inv.main[i].Name == itemname.FilledMap {
 			p.tickMap(&inv.main[i], i == int(inv.held), func() { p.sendSlot(i) })
 		}
 	}
-	if inv.offhand[0].Name == itemFilledMapName {
+	if inv.offhand[0].Name == itemname.FilledMap {
 		p.tickMap(&inv.offhand[0], true, p.sendOffhand)
 	}
 }
@@ -630,7 +633,7 @@ func (p *Player) carriesMap(id int64) bool {
 	inv := &p.inventory
 	for _, l := range [][]ItemStack{inv.main[:], inv.offhand[:], inv.ui[:]} {
 		for _, s := range l {
-			if s.Name == itemFilledMapName && mapID(s) == id {
+			if s.Name == itemname.FilledMap && mapID(s) == id {
 				return true
 			}
 		}

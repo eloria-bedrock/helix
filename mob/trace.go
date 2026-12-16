@@ -1,6 +1,7 @@
 package mob
 
 import (
+	"encoding/json"
 	"math"
 	"strings"
 
@@ -35,6 +36,20 @@ func (m *Mob) RunningGoals(dst []string) []string {
 	return dst
 }
 
+// EachRunningGoal calls fn with the component name and priority of each running goal,
+// target goals first as they are listed. Runs: the mob's region.
+func (m *Mob) EachRunningGoal(fn func(name string, priority int32)) { m.sel.EachRunning(fn) }
+
+// GoalComponent is the raw JSON of the named goal component in the mob's current
+// definition (its parameters, as the entity file gives them), nil when it has none. The
+// bytes belong to the definition and must not be changed. Runs: the mob's region.
+func (m *Mob) GoalComponent(name string) json.RawMessage {
+	if m.inst == nil {
+		return nil
+	}
+	return m.inst.Components()[name]
+}
+
 // Wanted is the position the move control heads for, and whether it has one.
 func (m *Mob) Wanted() (behavior.Vec3, bool) {
 	return m.ctl.Wanted, m.ctl.HasWanted
@@ -47,7 +62,7 @@ func (m *Mob) traceTick() {
 	}
 	m.trace.SetTick(uint64(m.v.r.CurrentTick())) //nolint:gosec // ticks are positive
 	p := m.body.Pos
-	m.trace.Add(trace.Record{Kind: trace.KindTick, What: "tick", N: int64(m.target), V: [3]float32{p.X, p.Y, p.Z}, F: m.health})
+	m.trace.Add(trace.Record{Kind: trace.KindTick, What: "tick", N: int64(m.target), V: [3]float32{p.X, p.Y, p.Z}, F: m.hp.Value()})
 	m.traceLook()
 }
 

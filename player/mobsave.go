@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/go-gl/mathgl/mgl32"
+	"github.com/helix-bedrock/entity/attribute"
 	"github.com/helix-bedrock/entity/behavior"
 	"github.com/helix-bedrock/entity/definition"
 	"github.com/helix-bedrock/entity/state"
@@ -15,6 +16,9 @@ import (
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/world/chunk"
 	"github.com/helix-bedrock/world/mcdb"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/entityname"
 )
 
 // Mobs saved with their chunk, in BDS 1.26.60's actor format, so a BDS world's mobs load
@@ -39,12 +43,7 @@ import (
 
 // BDS's mob save keys that Helix reads back.
 const (
-	mobKeyCustomName        = "CustomName"
 	mobKeyCustomNameVisible = "CustomNameVisible"
-	mobKeyPersistent        = "Persistent"
-	mobKeyMainhand          = "Mainhand"
-	mobKeyOffhand           = "Offhand"
-	mobKeyArmor             = "Armor"
 	mobKeyFire              = "Fire"
 	mobKeySurface           = "Surface"
 	mobKeyNaturalSpawn      = "NaturalSpawn"
@@ -88,7 +87,6 @@ const mobKeyHorns = "GoatHornCount"
 // mobKeyBat is a bat's resting flag, saved for bats only.
 const (
 	mobKeyBat = "BatFlags"
-	typeBat   = "minecraft:bat"
 )
 
 // saveEntity is the mob as BDS saves it with its chunk. A dead or removed mob is not saved,
@@ -97,7 +95,7 @@ func (o *Mob) saveEntity(e *world.Entity) (chunk.Entity, bool) {
 	if o.gone || o.m.Dead() && (o.wither == nil || o.wither.dying <= 0) {
 		return chunk.Entity{}, false
 	}
-	prevAttrs := o.saved["Attributes"]
+	prevAttrs := o.saved[nbtkey.Attributes]
 	data := maps.Clone(o.saved)
 	if data == nil {
 		data = map[string]any{}
@@ -111,7 +109,7 @@ func (o *Mob) saveEntity(e *world.Entity) (chunk.Entity, bool) {
 	o.saveMobState(data)
 	o.saveEquipment(data)
 	o.saveMobItems(data)
-	data["Attributes"] = o.saveAttributes(prevAttrs)
+	data[nbtkey.Attributes] = o.saveAttributes(prevAttrs)
 	o.saveBreeding(data)
 	o.saveTrades(data)
 	o.saveDweller(data)
@@ -129,19 +127,19 @@ func (o *Mob) saveActor(e *world.Entity, data map[string]any) {
 	pos := e.Position()
 	pitch, yaw, _, _ := o.m.Rotation()
 	vel := o.m.Body().Vel
-	data["UniqueID"] = e.UniqueID()
-	data["Pos"] = []float32{pos[0], pos[1], pos[2]}
-	data["Rotation"] = []float32{yaw, pitch}
-	data["Motion"] = []float32{vel.X, vel.Y, vel.Z}
+	data[nbtkey.UniqueID] = e.UniqueID()
+	data[nbtkey.Pos] = []float32{pos[0], pos[1], pos[2]}
+	data[nbtkey.Rotation] = []float32{yaw, pitch}
+	data[nbtkey.Motion] = []float32{vel.X, vel.Y, vel.Z}
 	if name := o.m.NameTag(); name != "" {
-		data[mobKeyCustomName] = name
+		data[nbtkey.CustomName] = name
 	} else {
-		delete(data, mobKeyCustomName)
+		delete(data, nbtkey.CustomName)
 	}
 	data[mobKeyCustomNameVisible] = boolByte(o.m.Flags().Has(mob.FlagAlwaysShowName))
-	data["OnGround"] = boolByte(o.m.Body().OnGround)
-	if _, ok := data["FallDistance"]; !ok {
-		data["FallDistance"] = float32(0)
+	data[nbtkey.OnGround] = boolByte(o.m.Body().OnGround)
+	if _, ok := data[nbtkey.FallDistance]; !ok {
+		data[nbtkey.FallDistance] = float32(0)
 	}
 	if r := e.Region(); r != nil {
 		data["LastDimensionId"] = o.s.dimensionID(r.Dimension())
@@ -206,10 +204,10 @@ func (o *Mob) saveMobState(data map[string]any) {
 	if n, ok := o.m.IntData(protocol.EntityDataKeyGoatHornCount); ok {
 		data[mobKeyHorns] = n
 	}
-	if o.m.Type() == typeBat {
+	if o.m.Type() == entityname.Bat {
 		data[mobKeyBat] = boolByte(f.Has(behavior.FlagResting))
 	}
-	if o.m.Type() == typeVex {
+	if o.m.Type() == entityname.Vex {
 		data["SpawnedByNight"] = boolByte(o.surface)
 		delete(data, "ItemInHand")
 		if !o.items.stacks[mob.EquipMainhand].Empty() {
@@ -223,7 +221,7 @@ func (o *Mob) saveMobState(data map[string]any) {
 			data["AttachPos"] = []int32{pos.X, pos.Y, pos.Z}
 		}
 	}
-	data[mobKeyPersistent] = boolByte(o.m.Persistent())
+	data[nbtkey.Persistent] = boolByte(o.m.Persistent())
 	data[mobKeyFire] = int16(min(o.m.FireTicks(), math.MaxInt16)) //nolint:gosec // clamped
 	air, _ := o.m.Air()
 	data["Air"] = air
@@ -238,13 +236,13 @@ func (o *Mob) saveMobState(data map[string]any) {
 
 // saveEquipment writes the mob's hands and armour in BDS's lists.
 func (o *Mob) saveEquipment(data map[string]any) {
-	data[mobKeyMainhand] = []any{o.slotNBT(mob.EquipMainhand)}
-	data[mobKeyOffhand] = []any{o.slotNBT(mob.EquipOffhand)}
+	data[nbtkey.Mainhand] = []any{o.slotNBT(mob.EquipMainhand)}
+	data[nbtkey.Offhand] = []any{o.slotNBT(mob.EquipOffhand)}
 	armour := make([]any, 0, 5)
 	for _, slot := range []int{mob.EquipHead, mob.EquipChest, mob.EquipLegs, mob.EquipFeet, mob.EquipBody} {
 		armour = append(armour, o.slotNBT(slot))
 	}
-	data[mobKeyArmor] = armour
+	data[nbtkey.Armor] = armour
 }
 
 // itemKeyPickedUp is the saved item's flag for an item a mob picked up. BDS keeps it on
@@ -289,36 +287,36 @@ func (o *Mob) dataValue(key uint32, asByte bool) any {
 	return n
 }
 
-// saveAttributes writes health, movement and absorption over the saved attribute list,
-// keeping the others it holds.
+// saveAttributes writes the mob's attributes over the saved attribute list, keeping the
+// others it holds: the attribute instances (luck, health, knockback resistance, movement,
+// follow range, with their saved modifiers) as BDS writes them, then absorption and horse
+// jump strength.
 func (o *Mob) saveAttributes(prev any) []any {
 	if l, ok := prev.([]any); ok && !o.m.Read() {
 		// A mob saved before its first tick (loaded, but outside every simulation zone) still
 		// has the default health of 10: its saved attributes are kept as they were.
 		return l
 	}
-	health := map[string]any{
-		"Name": attrHealthName, "Base": o.m.MaxHealth(), "Current": o.m.HealthValue(), "Max": o.m.MaxHealth(),
-		"Min": float32(0), "DefaultMax": o.m.MaxHealth(), "DefaultMin": float32(0),
+	names := mob.InstanceNames()
+	out := make([]any, 0, len(names)+2)
+	for _, name := range names {
+		if a := o.m.AttributeInstance(name); a != nil {
+			out = append(out, attributeEntry(a))
+		}
 	}
-	movement := map[string]any{
-		"Name": attrMovementName, "Base": o.m.BaseSpeed(), "Current": o.m.MovementSpeed(), "Max": float32(math.MaxFloat32),
-		"Min": float32(0), "DefaultMax": float32(math.MaxFloat32), "DefaultMin": float32(0),
-	}
-	absorption := map[string]any{
-		"Name": attrAbsorptionName, "Base": float32(0), "Current": o.absorption, "Max": float32(mobAbsorptionMax),
-		"Min": float32(0), "DefaultMax": float32(mobAbsorptionMax), "DefaultMin": float32(0),
-	}
-	out := []any{health, movement, absorption}
+	out = append(out, map[string]any{
+		nbtkey.Name: attrAbsorptionName, nbtkey.Base: float32(0), nbtkey.Current: o.absorption, nbtkey.Max: float32(mobAbsorptionMax),
+		nbtkey.Min: float32(0), nbtkey.DefaultMax: float32(mobAbsorptionMax), nbtkey.DefaultMin: float32(0),
+	})
 	if v, mx, ok := o.m.JumpStrength(); ok {
 		out = append(out, map[string]any{
-			"Name": attrJumpName, "Base": v, "Current": v, "Max": mx,
-			"Min": float32(0), "DefaultMax": mx, "DefaultMin": float32(0),
+			nbtkey.Name: attrJumpName, nbtkey.Base: v, nbtkey.Current: v, nbtkey.Max: mx,
+			nbtkey.Min: float32(0), nbtkey.DefaultMax: mx, nbtkey.DefaultMin: float32(0),
 		})
 	}
 	if l, ok := prev.([]any); ok {
 		for _, a := range l {
-			if m, ok := a.(map[string]any); ok && !ownAttribute(m["Name"]) {
+			if m, ok := a.(map[string]any); ok && !ownAttribute(m[nbtkey.Name]) {
 				out = append(out, a)
 			}
 		}
@@ -346,12 +344,12 @@ func (s *Host) loadMob(r *world.Region, at mcdb.ChunkPos, saved chunk.Entity, ty
 // where its feet are and how it faces. False when the save has no position or the type is
 // unknown.
 func (s *Host) restoreMob(saved chunk.Entity, typ string) (*Mob, mgl32.Vec3, world.Rotation, bool) {
-	pos, ok := floats(saved.Data["Pos"])
+	pos, ok := floats(saved.Data[nbtkey.Pos])
 	if !ok || len(pos) != 3 {
 		return nil, mgl32.Vec3{}, world.Rotation{}, false
 	}
 	var yaw, pitch float32
-	if v, isList := floats(saved.Data["Rotation"]); isList && len(v) == 2 {
+	if v, isList := floats(saved.Data[nbtkey.Rotation]); isList && len(v) == 2 {
 		yaw, pitch = v[0], v[1]
 	}
 	feet := mgl32.Vec3{pos[0], pos[1], pos[2]}
@@ -364,16 +362,16 @@ func (s *Host) restoreMob(saved chunk.Entity, typ string) (*Mob, mgl32.Vec3, wor
 	o.loadProperties(saved.Data)
 	o.loadPortalArrival(saved.Data)
 	o.m.SetRotation(yaw, pitch)
-	if v, isList := floats(saved.Data["Motion"]); isList && len(v) == 3 {
+	if v, isList := floats(saved.Data[nbtkey.Motion]); isList && len(v) == 3 {
 		o.m.SetVelocity(behavior.Vec3{X: v[0], Y: v[1], Z: v[2]})
 	}
 	if fire, _ := saved.Data[mobKeyFire].(int16); fire > 0 {
 		o.m.SetFireTicks(int32(fire))
 	}
-	if p, _ := saved.Data[mobKeyPersistent].(uint8); p != 0 {
+	if p, _ := saved.Data[nbtkey.Persistent].(uint8); p != 0 {
 		o.m.SetPersistent()
 	}
-	if name, _ := saved.Data[mobKeyCustomName].(string); name != "" {
+	if name, _ := saved.Data[nbtkey.CustomName].(string); name != "" {
 		o.m.SetNameTag(name)
 	}
 	if v, _ := saved.Data[mobKeyCustomNameVisible].(uint8); v != 0 {
@@ -388,10 +386,10 @@ func (s *Host) restoreMob(saved chunk.Entity, typ string) (*Mob, mgl32.Vec3, wor
 		o.m.RestoreColor(int32(c))
 	}
 	// An inherited coat differs from the definition's, so the saved one wins.
-	if v, has := saved.Data["Variant"].(int32); has {
+	if v, has := saved.Data[nbtkey.Variant].(int32); has {
 		o.m.RestoreIntData(protocol.EntityDataKeyVariant, v)
 	}
-	if v, has := saved.Data["MarkVariant"].(int32); has {
+	if v, has := saved.Data[nbtkey.MarkVariant].(int32); has {
 		o.m.RestoreIntData(protocol.EntityDataKeyMarkVariant, v)
 	}
 	if o.m.IsShulker() {
@@ -408,7 +406,7 @@ func (s *Host) restoreMob(saved chunk.Entity, typ string) (*Mob, mgl32.Vec3, wor
 			o.m.RestoreIntData(k.data, v)
 		}
 	}
-	if o.m.Type() == typeBat {
+	if o.m.Type() == entityname.Bat {
 		v, _ := saved.Data[mobKeyBat].(uint8)
 		o.m.SetFlag(behavior.FlagResting, v != 0)
 	}
@@ -423,8 +421,9 @@ func (s *Host) restoreMob(saved chunk.Entity, typ string) (*Mob, mgl32.Vec3, wor
 	o.loadCarriedBlock(saved.Data)
 	o.loadMobItems(saved.Data)
 	o.loadEffects(saved.Data)
-	o.absorption = savedAbsorption(saved.Data["Attributes"])
-	o.loadRolled(saved.Data["Attributes"])
+	o.absorption = savedAbsorption(saved.Data[nbtkey.Attributes])
+	o.loadRolled(saved.Data[nbtkey.Attributes])
+	o.loadInstances(saved.Data[nbtkey.Attributes])
 	if o.stand != nil {
 		o.loadArmorStand(saved.Data)
 	}
@@ -439,6 +438,11 @@ func (s *Host) restoreMob(saved chunk.Entity, typ string) (*Mob, mgl32.Vec3, wor
 	o.moves.head = true
 	o.loadHome(saved.Data)
 	o.m.SetLifespan(loadLimitedLife(saved.Data))
+	if o.isWither() {
+		// Restore the phase before the first viewer snapshots flags and attributes.
+		o.wither = o.newWither()
+		o.witherLoad()
+	}
 	return o, feet, rot, true
 }
 
@@ -454,15 +458,15 @@ func (o *Mob) loadEquipment(data map[string]any) {
 		o.s.offload(it)
 		return it, loadedPicked(m)
 	}
-	if it, picked := first(mobKeyMainhand); !it.Empty() {
+	if it, picked := first(nbtkey.Mainhand); !it.Empty() {
 		o.setItem(mob.EquipMainhand, it)
 		o.items.picked[mob.EquipMainhand] = picked
 	}
-	if it, picked := first(mobKeyOffhand); !it.Empty() {
+	if it, picked := first(nbtkey.Offhand); !it.Empty() {
 		o.setItem(mob.EquipOffhand, it)
 		o.items.picked[mob.EquipOffhand] = picked
 	}
-	armour, _ := data[mobKeyArmor].([]any)
+	armour, _ := data[nbtkey.Armor].([]any)
 	for i, slot := range []int{mob.EquipHead, mob.EquipChest, mob.EquipLegs, mob.EquipFeet, mob.EquipBody} {
 		if i >= len(armour) {
 			break
@@ -485,12 +489,12 @@ const mobKeyCarriedBlock = "carriedBlock"
 // has no numeric block ID table, as it cannot load those worlds' chunks either.
 func (o *Mob) loadCarriedBlock(data map[string]any) {
 	b, ok := data[mobKeyCarriedBlock].(map[string]any)
-	if !ok || o.m.Type() != endermanType {
+	if !ok || o.m.Type() != entityname.Enderman {
 		return
 	}
 	delete(o.saved, mobKeyCarriedBlock)
-	name, _ := b["name"].(string)
-	states, _ := b["states"].(map[string]any)
+	name, _ := b[nbtkey.BlockName].(string)
+	states, _ := b[nbtkey.States].(map[string]any)
 	id, ok := o.s.reg.Blocks.StateID(name, states)
 	if !ok || id == o.s.reg.Blocks.Air() {
 		return
@@ -503,7 +507,6 @@ func (o *Mob) loadCarriedBlock(data map[string]any) {
 // GrowthPaused, minecraft:breedable's InLove, LoveCause and BreedCooldown, written while the
 // mob has the component, and the actor's LeasherID, the holder's unique ID, -1 for none.
 const (
-	mobKeyAge          = "Age"
 	mobKeyGrowthPaused = "GrowthPaused"
 	mobKeyInLove       = "InLove"
 	mobKeyLoveCause    = "LoveCause"
@@ -518,10 +521,10 @@ const (
 func (o *Mob) saveBreeding(data map[string]any) {
 	st := o.m.SaveState()
 	if st.HasAge {
-		data[mobKeyAge] = st.Age
+		data[nbtkey.Age] = st.Age
 		data[mobKeyGrowthPaused] = boolByte(st.GrowthPaused)
 	} else {
-		delete(data, mobKeyAge)
+		delete(data, nbtkey.Age)
 		delete(data, mobKeyGrowthPaused)
 	}
 	if st.HasBreed {
@@ -542,7 +545,7 @@ func (o *Mob) saveBreeding(data map[string]any) {
 
 func (o *Mob) loadBreeding(data map[string]any) {
 	var st mob.SavedState
-	st.Age, st.HasAge = data[mobKeyAge].(int32)
+	st.Age, st.HasAge = data[nbtkey.Age].(int32)
 	paused, _ := data[mobKeyGrowthPaused].(uint8)
 	st.GrowthPaused = paused != 0
 	st.InLove, st.HasBreed = data[mobKeyInLove].(int32)
@@ -600,7 +603,7 @@ func (o *Mob) loadMobItems(data map[string]any) {
 	var slots []behavior.Item
 	for _, e := range list {
 		m, _ := e.(map[string]any)
-		slot, _ := m["Slot"].(uint8)
+		slot, _ := m[nbtkey.Slot].(uint8)
 		it := itemFromNBT(m)
 		if it.Empty() || int(slot) >= maxMobInventory {
 			continue
@@ -633,12 +636,6 @@ const (
 	mobKeyElder   = "Elder"
 )
 
-// The types BDS makes Guardian actors, whose save writes Elder.
-const (
-	typeGuardian      = "minecraft:guardian"
-	typeElderGuardian = "minecraft:elder_guardian"
-)
-
 // mobKeySpawnedByNight is the enderman's saved surface-mob flag.
 const mobKeySpawnedByNight = "SpawnedByNight"
 
@@ -649,12 +646,12 @@ func (o *Mob) saveCaptainAndElder(data map[string]any) {
 	} else {
 		delete(data, mobKeyCaptain)
 	}
-	if _, ok := data[mobKeySpawnedByNight]; !ok && o.m.Type() == endermanType {
+	if _, ok := data[mobKeySpawnedByNight]; !ok && o.m.Type() == entityname.Enderman {
 		// BDS's enderman always writes its surface-mob flag, false from its constructor;
 		// a loaded one keeps the value it came with.
 		data[mobKeySpawnedByNight] = uint8(0)
 	}
-	if t := o.m.Type(); t == typeGuardian || t == typeElderGuardian {
+	if t := o.m.Type(); t == entityname.Guardian || t == entityname.ElderGuardian {
 		var elder uint8
 		if o.m.Flag(behavior.FlagElder) {
 			elder = 1
@@ -791,7 +788,34 @@ const attrJumpName = "minecraft:horse.jump_strength"
 
 // ownAttribute reports an attribute saveAttributes writes itself.
 func ownAttribute(name any) bool {
-	return name == attrHealthName || name == attrMovementName || name == attrAbsorptionName || name == attrJumpName
+	if name == attrAbsorptionName || name == attrJumpName {
+		return true
+	}
+	s, _ := name.(string)
+	return slices.Contains(mob.InstanceNames(), s)
+}
+
+// loadInstances puts back the saved attribute instances: luck, follow range and knockback
+// resistance whole (their bases come again from the mob's components when it first reads
+// them), and the saved modifiers of health and movement, whose values Restore and the rolls
+// bring back.
+func (o *Mob) loadInstances(list any) {
+	for _, name := range mob.InstanceNames() {
+		a := o.m.AttributeInstance(name)
+		m, ok := savedEntry(list, name)
+		if a == nil || !ok {
+			continue
+		}
+		s := savedAttribute(m)
+		if name == attrHealthName || name == attrMovementName {
+			s = attribute.Saved{Modifiers: s.Modifiers}
+		}
+		if name == attrMovementName {
+			// Freezing and boosting come back from the mob's own state, not the save.
+			s.Modifiers = slices.DeleteFunc(s.Modifiers, func(m attribute.Modifier) bool { return mob.Rebuilt(m.ID) })
+		}
+		a.Restore(s)
+	}
 }
 
 // loadRolled puts back the saved base movement speed and horse jump strength, so a loaded
@@ -800,11 +824,11 @@ func (o *Mob) loadRolled(list any) {
 	l, _ := list.([]any)
 	for _, a := range l {
 		m, ok := a.(map[string]any)
-		if !ok || m["Name"] != attrMovementName && m["Name"] != attrJumpName {
+		if !ok || m[nbtkey.Name] != attrMovementName && m[nbtkey.Name] != attrJumpName {
 			continue
 		}
-		if v, ok := m["Base"].(float32); ok && v >= 0 {
-			name, _ := m["Name"].(string)
+		if v, ok := m[nbtkey.Base].(float32); ok && v >= 0 {
+			name, _ := m[nbtkey.Name].(string)
 			o.m.RestoreAttribute(name, v)
 		}
 	}
@@ -813,8 +837,8 @@ func (o *Mob) loadRolled(list any) {
 func savedAbsorption(list any) float32 {
 	l, _ := list.([]any)
 	for _, a := range l {
-		if m, ok := a.(map[string]any); ok && m["Name"] == attrAbsorptionName {
-			v, _ := m["Current"].(float32)
+		if m, ok := a.(map[string]any); ok && m[nbtkey.Name] == attrAbsorptionName {
+			v, _ := m[nbtkey.Current].(float32)
 			return min(max(v, 0), mobAbsorptionMax)
 		}
 	}

@@ -7,10 +7,11 @@ import (
 	"github.com/helix-bedrock/helix/mob"
 	"github.com/helix-bedrock/helix/ride"
 
+	"github.com/helix-bedrock/helix-data/blockname"
 	"github.com/helix-bedrock/helix-data/data"
-	"github.com/helix-bedrock/helix/loot"
-	"github.com/helix-bedrock/helix/plugin"
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix/game/loot"
+	"github.com/helix-bedrock/helix/server/plugin"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/world/cube"
@@ -206,11 +207,16 @@ type eventLists struct {
 	itemSpawnEv   listeners[ItemSpawnEvent]
 	itemDespawnEv listeners[ItemDespawnEvent]
 	itemMergeEv   listeners[ItemMergeEvent]
+
+	// entityRemoveEv fires as an entity leaves the world without dying (removeevents.go).
+	entityRemoveEv listeners[EntityRemoveEvent]
 	// The world: lightning, the night skipped, rain and thunder.
 	lightningEv listeners[LightningStrikeEvent]
 	timeSkipEv  listeners[TimeSkipEvent]
 	weatherEv   listeners[WeatherChangeEvent]
 	thunderEv   listeners[ThunderChangeEvent]
+	// tickStateEv fires before the world's ticks are frozen, stepped or sprinted (tickstate.go).
+	tickStateEv listeners[TickStateEvent]
 	// Blocks growing, spreading and wasting on their own, and bone meal.
 	blockGrowEv     listeners[BlockGrowEvent]
 	blockSpreadEv   listeners[BlockSpreadEvent]
@@ -251,10 +257,11 @@ type eventLists struct {
 	vehicleDestroyEv listeners[VehicleDestroyEvent]
 	hangingBreakEv   listeners[HangingBreakEvent]
 	hangingPlaceEv   listeners[HangingPlaceEvent]
-	// Life: dying, respawning and the game mode.
-	deathEv    listeners[DeathEvent]
-	respawnEv  listeners[RespawnEvent]
-	gameModeEv listeners[GameModeEvent]
+	// Life: dying, respawning, the game mode and the permission level.
+	deathEv      listeners[DeathEvent]
+	respawnEv    listeners[RespawnEvent]
+	gameModeEv   listeners[GameModeEvent]
+	permissionEv listeners[PermissionEvent]
 	// Moving.
 	moveEv     listeners[MoveEvent]
 	moveFlagEv listeners[MoveFlagEvent]
@@ -329,16 +336,16 @@ type gameplay struct {
 	blocks       *plugin.Changes[map[string]BlockBehaviour]
 	mining       *mining
 	// durability, replaceables and notReplacedBy are helix-data's
-	// bds/break_place.json.
+	// the break_place table of items.json.
 	durability map[string]data.Durability
 	// fireResistant are the items whose dropped item fire and lava do not hurt (helix-data's
-	// bds/item_flags.json).
+	// the item_flags table of items.json).
 	fireResistant map[string]bool
 	replaceables  map[string]bool
 	notReplacedBy map[string]map[string]bool
-	// placement is helix-data's bds/placement.json.
+	// placement is helix-data's blocks.json (placement).
 	placement map[string]data.Placement
-	// combat is helix-data's bds/item_combat.json.
+	// combat is helix-data's item_combat table of items.json.
 	combat *combatTable
 	// kinetic is each item's minecraft:kinetic_weapon, piercing its minecraft:piercing_weapon,
 	// swing its minecraft:swing_sounds and attackCooldown its attack minecraft:cooldown
@@ -397,7 +404,7 @@ type gameState struct {
 }
 
 func newGameState() *gameState {
-	return &gameState{itemLifetime: plugin.Value[int32](itemLifetime), enchantRules: rulesChanges(newEnchanting()), enchants: plugin.Map[int16, *Enchantment](nil), effects: plugin.Map[int32, *Effect](nil), potions: plugin.Map[int32, *Potion](nil), blocks: plugin.Map(map[string]BlockBehaviour{nameTNT: tntBlock{}, nameRespawnAnchor: &respawnAnchorBlock{}}), dropRules: plugin.Map[string, loot.Rule](nil), breathable: plugin.Value(state.BreathableConfig{}), tuning: plugin.Value(vanillaTuning(exhaustionValues{})), motives: plugin.Value(motiveList{List: slices.Clone(vanillaMotives[:])}), out: &gameplay{}}
+	return &gameState{itemLifetime: plugin.Value[int32](itemLifetime), enchantRules: rulesChanges(newEnchanting()), enchants: plugin.Map[int16, *Enchantment](nil), effects: plugin.Map[int32, *Effect](nil), potions: plugin.Map[int32, *Potion](nil), blocks: plugin.Map(map[string]BlockBehaviour{nameTNT: tntBlock{}, blockname.RespawnAnchor: &respawnAnchorBlock{}}), dropRules: plugin.Map[string, loot.Rule](nil), breathable: plugin.Value(state.BreathableConfig{}), tuning: plugin.Value(vanillaTuning(exhaustionValues{})), motives: plugin.Value(motiveList{List: slices.Clone(vanillaMotives[:])}), out: &gameplay{}}
 }
 
 // RegisterEnchantment adds an enchantment or replaces the one with its ID.

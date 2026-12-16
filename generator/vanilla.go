@@ -8,13 +8,16 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/world/chunk"
 	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/world/mcdb"
 	"github.com/helix-bedrock/worldgen/blocks"
 	"github.com/helix-bedrock/worldgen/overworld"
+	"github.com/helix-bedrock/worldgen/structure"
+
+	"github.com/helix-bedrock/helix-data/blockname"
 )
 
 // cacheChunks is how many chunks of undecorated terrain and structure
@@ -47,6 +50,21 @@ var (
 // TakeMobs is world.MobGenerator's: the villagers, golems, animals, pillagers and
 // other mobs the chunk's structures placed.
 func (v *Vanilla) TakeMobs(pos mcdb.ChunkPos) []world.GeneratedMob { return v.mobs.take(pos) }
+
+// SpawnAreas implements world.SpawnAreaGenerator with worldgen's structure spawn areas.
+func (v *Vanilla) SpawnAreas(pos mcdb.ChunkPos, dst []chunk.SpawnArea) []chunk.SpawnArea {
+	return appendSpawnAreas(dst, v.gen.SpawnAreas(pos[0], pos[1], nil))
+}
+
+// appendSpawnAreas appends worldgen's spawn areas to dst as the world format's.
+func appendSpawnAreas(dst []chunk.SpawnArea, areas []structure.SpawnArea) []chunk.SpawnArea {
+	for _, a := range areas {
+		b := a.Box
+		dst = append(dst, chunk.SpawnArea{MinX: b.X0, MinY: b.Y0, MinZ: b.Z0, MaxX: b.X1, MaxY: b.Y1, MaxZ: b.Z1,
+			Type: chunk.SpawnAreaType(a.Type)})
+	}
+	return dst
+}
 
 // RestoreMobs is world.MobRestorer's: it generates the chunk again for its mobs.
 func (v *Vanilla) RestoreMobs(pos mcdb.ChunkPos) {
@@ -81,7 +99,7 @@ func NewVanilla(reg *registry.Registry, seed int64, conf *overworld.Config) (*Va
 	if err != nil {
 		return nil, fmt.Errorf("generator: vanilla: %w", err)
 	}
-	water, ok := reg.Blocks.Block("minecraft:water")
+	water, ok := reg.Blocks.Block(blockname.Water)
 	if !ok {
 		return nil, fmt.Errorf("generator: vanilla: minecraft:water is not registered")
 	}

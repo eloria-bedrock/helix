@@ -5,7 +5,8 @@ import (
 	"math/rand/v2"
 
 	"github.com/go-gl/mathgl/mgl32"
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix-data/statename"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/world/cube"
 )
@@ -108,12 +109,21 @@ func (b *Boat) plan(r *world.Region, e *world.Entity) thought {
 	m.timer += float64((float32(math.Sqrt(float64(m.vel[0]*m.vel[0]+m.vel[2]*m.vel[2])))*boatTimerSpeed + 1) * b.bigWave() * boatTimerStep)
 	at := world.BlockAt(pos)
 	floats, resurface := b.s.boatFloat(r, at, pos[1])
+	buoyant, waving := b.groups.buoyant()
+	if !buoyant {
+		// Sunk: no buoyant component, so nothing floats it. Its gravity is kept as the
+		// buoyant one's; what BDS pulls a boat without it down by is not read.
+		floats, resurface = false, false
+	}
 	m.vel[1] = (m.vel[1] - boatGravity) * boatGravityDrag
 	if floats || resurface {
 		sub, waves := float32(1), float32(0)
 		if floats {
 			sub = min(max((boatBuoyancy-(pos[1]-float32(math.Floor(float64(pos[1])))))*boatFloatScale+boatFloatLift, 0), 1)
-			waves = float32(math.Sin(m.timer)+1) * boatWaveHeight
+			if waving {
+				// movement_type waves; a column group's none floats it flat.
+				waves = float32(math.Sin(m.timer)+1) * boatWaveHeight
+			}
 		}
 		if sub != 0 {
 			m.vel[1] = min((sub-waves-boatFloatLift)*boatFloatRate, m.vel[1]*boatFloatKeep+boatFloatSpeed)
@@ -144,6 +154,9 @@ func (b *Boat) plan(r *world.Region, e *world.Entity) thought {
 	if hitY {
 		m.vel[1] = 0
 	}
+	// The entity inside system after the move: the bubble column cells under a column's
+	// top push the boat as they push anything else.
+	m.vel[1], _ = b.s.bubblePushCells(r, lo, hi, m.vel[1], true)
 	return thought{pos: pos, hitY: onGround, ok: true}
 }
 
@@ -215,7 +228,7 @@ func (s *Host) boatFloat(r *world.Region, at cube.Pos, y float32) (floats, resur
 func (s *Host) liquidHeight(r *world.Region, pos cube.Pos) float32 {
 	depth := int32(0)
 	if b, ok := r.Block(pos, 0); ok {
-		depth, _ = s.reg.Blocks.States(b)["liquid_depth"].(int32)
+		depth, _ = s.reg.Blocks.States(b)[statename.LiquidDepth].(int32)
 	}
 	if depth >= liquidFalling {
 		depth = 0

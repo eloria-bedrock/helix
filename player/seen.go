@@ -9,6 +9,7 @@ import (
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol/packet"
+	"github.com/helix-bedrock/world/nbtkey"
 )
 
 // PlayerState is what anything may read about a player from any region: where it is and
@@ -178,7 +179,7 @@ func (s *Host) NewItem(name string, count int, meta int16) (ItemStack, bool) {
 			continue
 		}
 		if id, ok := s.reg.Blocks.HashToRuntimeID(uint32(c.Item.BlockRuntimeID)); ok { //nolint:gosec // hashes are sent as int32
-			it.Block = map[string]any{"name": s.reg.Blocks.Name(id), "states": s.reg.Blocks.States(id), "version": s.reg.Blocks.Version(id)}
+			it.Block = map[string]any{nbtkey.BlockName: s.reg.Blocks.Name(id), nbtkey.States: s.reg.Blocks.States(id), nbtkey.Version: s.reg.Blocks.Version(id)}
 		}
 		break
 	}
@@ -213,11 +214,21 @@ func (p *Player) MessageTranslated(key string, params ...string) {
 
 // SetPermission sets the player's permission level (PermissionVisitor, Member, Operator
 // or Custom) and the command level that comes with it, as BDS does, and sends the player
-// its new abilities and the commands it may now run. Runs: the player's region.
+// its new abilities and the commands it may now run. A player left below the operators'
+// command level loses its debug views, which only operators may turn on (/debug). Fires
+// PermissionEvent when the level changed. Runs: the player's region.
 func (p *Player) SetPermission(level uint8) {
+	old := p.abilities.Permission
 	p.abilities.SetPermission(level)
+	if p.abilities.CommandPermission < CommandPermissionGameDirectors {
+		p.StopDebugViews()
+	}
 	abilities := &packet.UpdateAbilities{AbilityData: p.abilities.Data(p.uniqueID)}
 	p.send(abilities, p.commandsPacket())
 	p.flush()
 	p.broadcast(abilities)
+	if g := p.s.game; g != nil && old != level && g.permissionEv.Has() {
+		e := PermissionEvent{Player: p, Old: old, New: level}
+		g.permissionEv.fire(&e)
+	}
 }

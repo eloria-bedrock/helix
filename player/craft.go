@@ -3,9 +3,10 @@ package player
 import (
 	"slices"
 
-	"github.com/helix-bedrock/helix/crafting"
+	"github.com/helix-bedrock/helix/game/crafting"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
+	"github.com/helix-bedrock/world/nbtkey"
 )
 
 // The crafting grids, as slots of the UI container in BDS 1.26.60.
@@ -16,8 +17,6 @@ const (
 	largeGridStart = 32
 	largeGridSize  = 9
 	largeGridWidth = 3
-	// craftingTable is the block that opens the large grid.
-	craftingTable = "minecraft:crafting_table"
 	// craftingTableRecipes is the block tag of the recipes the grids make.
 	craftingTableRecipes = "crafting_table"
 )
@@ -398,7 +397,7 @@ func (p *Player) consumedAnywhere(src slotRef, used ItemStack) uint8 {
 	}
 	found := false
 	item := p.craftItem(used)
-	if _, enchanted := used.Tag["ench"]; !enchanted && itemDamage(used) == 0 && !itemLocked(used) {
+	if _, enchanted := used.Tag[nbtkey.Ench]; !enchanted && itemDamage(used) == 0 && !itemLocked(used) {
 		for i := range c.anywhere {
 			e := &c.anywhere[i]
 			if !e.ingredient.Matches(item) {

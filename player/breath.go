@@ -11,11 +11,14 @@ import (
 	"github.com/helix-bedrock/entity/behavior"
 	"github.com/helix-bedrock/entity/state"
 	"github.com/helix-bedrock/helix-data/data"
-	"github.com/helix-bedrock/helix/plugin"
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix/server/plugin"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/world/cube"
+
+	"github.com/helix-bedrock/helix-data/entityname"
+	"github.com/helix-bedrock/helix-data/statename"
 )
 
 // Breathing and drowning. A player runs the entity library's minecraft:breathable component,
@@ -102,7 +105,7 @@ func vanillaBreathable() (state.BreathableConfig, error) {
 			} `json:"components"`
 		} `json:"minecraft:entity"`
 	}
-	if err := json.Unmarshal(defs["minecraft:player"], &def); err != nil {
+	if err := json.Unmarshal(defs[entityname.Player], &def); err != nil {
 		return c, fmt.Errorf("player: breathable: %w", err)
 	}
 	b := def.Entity.Components.Breathable
@@ -183,7 +186,7 @@ type breather struct {
 func (b breather) Alive() bool { return !b.p.dead() }
 
 // Breath is BDS's medium at the player's breathing point: the definition's
-// block lists, then water or lava in either layer, then a block BDS's breathing check calls
+// block lists, then a bubble column as air, then water or lava in either layer, then a block BDS's breathing check calls
 // solid (registry Suffocates: not glass, ice, leaves or slabs) whose collision bounds, one box
 // around all of its boxes as BDS takes them, hold the point. A crawling or swimming player's
 // breathing point stays at standing eye height, as BDS's does.
@@ -201,6 +204,11 @@ func (b breather) Breath(breathe, nonBreathe []string) state.Medium {
 		return state.MediumBreathable
 	case descriptorsHave(nonBreathe, name):
 		return state.MediumNotBreathable
+	}
+	if _, column := s.bubbleColumn(block); column {
+		// BDS counts a bubble column as air before it looks at the water it holds:
+		// a column refills air.
+		return state.MediumAir
 	}
 	if liq, ok := s.liquidIn(b.r, pos); ok {
 		switch s.reg.Blocks.Properties(liq).Material {
@@ -311,6 +319,11 @@ func (b breather) SetAirSupply(air, maxAir int16) {
 	p.send(pk)
 }
 
+// LevelEventData sends the breathable component's bubbles to those near the player.
+func (b breather) LevelEventData(id int32, at behavior.Vec3, data int32) {
+	levelEvent(b.r, b.p.eyeBlock(), mgl32.Vec3{at.X, at.Y, at.Z}, id, data)
+}
+
 // breathWorld is the world as the breathable component sees it from a player.
 type breathWorld struct {
 	p *Player
@@ -339,13 +352,6 @@ func (breathRandom) NextBool() bool { return rand.IntN(2) == 0 } //nolint:gosec 
 // NextGaussian returns a normally spread number.
 func (breathRandom) NextGaussian() float32 { return float32(rand.NormFloat64()) } //nolint:gosec // gameplay randomness
 
-func (w breathWorld) LevelEvent(id int32, at behavior.Vec3, _ string) {
-	levelEvent(w.r, w.p.eyeBlock(), mgl32.Vec3{at.X, at.Y, at.Z}, id, bubbleData)
-}
-
-// bubbleData is the data of BDS's bubble level event from the breathable tick.
-const bubbleData = 8
-
 // liquidIn returns the liquid at pos: the block itself, else its second layer.
 func (s *Host) liquidIn(r *world.Region, pos cube.Pos) (uint32, bool) {
 	for layer := uint8(0); layer < 2; layer++ {
@@ -363,7 +369,7 @@ func (s *Host) liquidIn(r *world.Region, pos cube.Pos) (uint32, bool) {
 
 // liquidHeightOf matches BDS of liquid block liq at pos.
 func (s *Host) liquidHeightOf(liq uint32, pos cube.Pos) float32 {
-	depth, _ := s.reg.Blocks.States(liq)["liquid_depth"].(int32)
+	depth, _ := s.reg.Blocks.States(liq)[statename.LiquidDepth].(int32)
 	if depth >= liquidFalling {
 		depth = 0
 	}

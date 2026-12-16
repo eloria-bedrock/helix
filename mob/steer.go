@@ -3,8 +3,11 @@ package mob
 import (
 	"math"
 
+	"github.com/helix-bedrock/entity/attribute"
+
 	"github.com/helix-bedrock/entity/behavior"
 	"github.com/helix-bedrock/entity/state"
+	"github.com/helix-bedrock/helix-data/statename"
 )
 
 // Steering a ridden mob with an item, as BDS 1.26.60: controlled_by_player (entity's goal)
@@ -19,12 +22,6 @@ var _ behavior.PlayerControlled = (*Mob)(nil)
 // qword).
 const rideAirFriction = 0.6
 
-// The stairs states WalkThrough reads.
-const (
-	stateStairsDirection = "weirdo_direction"
-	stateUpsideDown      = "upside_down_bit"
-)
-
 // The facings BDS 1.26.60 compares: the side of the stairs the mob is on, and a
 // stairs' facing, 5 minus its weirdo_direction.
 const (
@@ -36,8 +33,10 @@ const (
 )
 
 // boostModifier is minecraft:boostable's movement modifier, "Boosting speed boost", on the
-// base value; its UUID is made at BDS's start, so Helix names it.
-var boostModifier = attrModifier{id: "helix:boosting_speed_boost", op: modMultiplyBase}
+// base value, with BDS's UUID; never saved (see Rebuilt).
+func boostModifier(amount float32) attribute.Modifier {
+	return attribute.Modifier{ID: boostID, Name: "Boosting speed boost", Amount: amount, Operation: attribute.OperationMultiplyBase, Operand: attribute.OperandValue}
+}
 
 // boosting is BoostableComponent's state: on while boosted, the ticks so far and in all.
 type boosting struct {
@@ -74,8 +73,9 @@ func (m *Mob) YawOf(id behavior.ID) float32 {
 func (m *Mob) SetSpeed(s float32) { m.speedSetting = s }
 
 // ResetMovement implements behavior.PlayerControlled: the movement attribute is worked out
-// again from its base value and modifiers.
-func (m *Mob) ResetMovement() { m.applySpeed() }
+// again from its base value and modifiers. The attribute already does that whenever either
+// changes, so there is nothing left to do.
+func (m *Mob) ResetMovement() {}
 
 // RideFriction implements behavior.PlayerControlled: 0.6 for air, else the block's
 // friction.
@@ -98,8 +98,8 @@ func (m *Mob) MoveRelativeSpeed() float32 { return m.body.RelativeSpeed(physWorl
 // without jumping.
 func (m *Mob) WalkThrough(p behavior.Pos) bool {
 	st := m.rt.Blocks.reg.States(m.v.block(p, 0))
-	dir, ok := st[stateStairsDirection].(int32)
-	if !ok || stateSet(st[stateUpsideDown]) || dir < 0 || dir >= stairsDirections {
+	dir, ok := st[statename.WeirdoDirection].(int32)
+	if !ok || stateSet(st[statename.UpsideDownBit]) || dir < 0 || dir >= stairsDirections {
 		return false
 	}
 	dx := m.body.Pos.X - (float32(p.X) + 0.5)
@@ -145,11 +145,9 @@ func (m *Mob) Boost(it behavior.Item) (state.BoostItem, bool) {
 		}
 		m.boost = boosting{on: true, total: b.Duration}
 		m.PlaySound(soundBoost)
-		mod := boostModifier
 		// speed_multiplier is the boosted speed over the base; the modifier adds the
 		// part above 1 (1.35 adds 0.35 of the base).
-		mod.amount = b.SpeedMultiplier - 1
-		m.addSpeedModifier(mod)
+		m.speedAttr.AddModifier(boostModifier(b.SpeedMultiplier - 1))
 		return bi, true
 	}
 	return state.BoostItem{}, false
@@ -167,7 +165,7 @@ func (m *Mob) boostTick() {
 	t := m.boost.time
 	if t >= m.boost.total {
 		m.boost.on = false
-		m.removeSpeedModifier(boostModifier.id)
+		m.speedAttr.RemoveModifier(boostID)
 	}
 	m.boost.time = t + 1
 	m.SetSprinting(t < m.boost.total)

@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"github.com/helix-bedrock/helix"
-	"github.com/helix-bedrock/helix/internal/memwatch"
+	"github.com/helix-bedrock/helix/debug/memwatch"
 	"github.com/helix-bedrock/world/convert"
 )
 
@@ -109,8 +109,14 @@ func main() {
 		}
 	})
 	var testServer atomic.Pointer[helix.Server]
-	if *testcmds {
-		conf.Setup = testCommands(&testServer)
+	conf.Setup = func(s *helix.Setup) error {
+		if err := registerToolCommands(s.As(toolOwner).Player, &testServer); err != nil {
+			return err
+		}
+		if *testcmds {
+			return setUpTestCommands(s, &testServer)
+		}
+		return nil
 	}
 	srv, err := helix.New(conf)
 	if err != nil {
@@ -118,6 +124,8 @@ func main() {
 		return
 	}
 	testServer.Store(srv)
+	// What is typed on the console runs as the server's owner.
+	go readConsole(ctx, log.With("part", "console"), srv, os.Stdin)
 	if err := srv.Run(ctx); err != nil {
 		log.Error("server stopped", "err", err)
 	}

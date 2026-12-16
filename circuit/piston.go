@@ -6,18 +6,19 @@ import (
 	"slices"
 
 	"github.com/go-gl/mathgl/mgl32"
+	"github.com/helix-bedrock/helix-data/blockname"
 	"github.com/helix-bedrock/helix-data/data"
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix-data/statename"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/redstone"
 	"github.com/helix-bedrock/world/cube"
+	"github.com/helix-bedrock/world/nbtkey"
 )
 
 // Piston rules from BDS 1.26.60.
 const (
-	pistonEntityID = "PistonArm"
-	movingEntityID = "MovingBlock"
 	// pistonCarryHeight is how far above a moving block an entity still rides on it.
 	pistonCarryHeight = 0.05
 	// pistonChainDepth is how many blocks on an arm's push is passed along.
@@ -43,7 +44,6 @@ const (
 	tagSticky       = "Sticky"
 	tagAttached     = "AttachedBlocks"
 	tagBreaks       = "BreakBlocks"
-	tagMovable      = "isMovable"
 	tagMovingBlock  = "movingBlock"
 	tagMovingExtra  = "movingBlockExtra"
 	tagMovingEntity = "movingEntity"
@@ -93,7 +93,7 @@ func nameSet(names []string) map[string]bool {
 
 // facingOf is the way a piston or arm block points.
 func (t *Ticker) facingOf(block uint32) pistonFacing {
-	f := intState(t.blocks.States(block), stateFacing)
+	f := intState(t.blocks.States(block), statename.FacingDirection)
 	if f < 0 || f >= int32(len(pistonFaces)) {
 		return 0
 	}
@@ -129,9 +129,9 @@ func (e *pistonEntity) SaveData(pos cube.Pos) map[string]any {
 	if m == nil {
 		m = map[string]any{}
 	}
-	m["id"] = pistonEntityID
-	m["x"], m["y"], m["z"] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
-	m[tagMovable] = flag(e.state == pistonRetracted)
+	m[nbtkey.ID] = nbtkey.BlockEntityPistonArm
+	m[nbtkey.X], m[nbtkey.Y], m[nbtkey.Z] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
+	m[nbtkey.IsMovable] = flag(e.state == pistonRetracted)
 	m[tagProgress], m[tagLastProgress] = e.progress, e.last
 	m[tagState], m[tagNewState] = e.state, e.newState
 	m[tagSticky] = flag(e.sticky)
@@ -196,6 +196,10 @@ func (e *pistonEntity) TickBlockEntity(r *world.Region, pos cube.Pos) {
 	if e.newState == pistonExpanding && e.state != pistonExpanding && strength == 0 {
 		e.newState = e.state
 	}
+	// As BDS, while it stays extended it keeps projectiles in its arm's block on the ground.
+	if e.state == pistonExpanded && e.lastState == pistonExpanded {
+		e.groundProjectiles(r, pos, dir, true)
+	}
 	if e.lastState != e.state {
 		e.moveSound(r, pos)
 		e.lastState = e.state
@@ -220,6 +224,25 @@ func (e *pistonEntity) TickBlockEntity(r *world.Region, pos cube.Pos) {
 	e.step()
 	if e.state == pistonExpanding || e.state == pistonRetracting {
 		e.pushEntities(r, pos, dir)
+	}
+}
+
+// groundProjectiles sets the projectiles touching the arm's block on or off the ground: the
+// whole block at the piston plus its facing times the progress, as BDS. Runs: owner of the
+// piston's region.
+func (e *pistonEntity) groundProjectiles(r *world.Region, pos cube.Pos, dir pistonFacing, on bool) {
+	ground := e.t.ground.get()
+	if ground == nil {
+		return
+	}
+	front := pos.Side(pistonFaces[dir])
+	lo := mgl32.Vec3{float32(pos[0]), float32(pos[1]), float32(pos[2])}
+	lo = lo.Add(mgl32.Vec3{float32(front[0] - pos[0]), float32(front[1] - pos[1]), float32(front[2] - pos[2])}.Mul(e.progress))
+	hi := lo.Add(mgl32.Vec3{1, 1, 1})
+	c := e.t.circuitOf(r)
+	c.found = r.AppendEntitiesIn(c.found[:0], lo[0]-plateReach, lo[2]-plateReach, hi[0]+plateReach, hi[2]+plateReach)
+	for _, o := range c.found {
+		ground(r, o, lo, hi, on)
 	}
 }
 
@@ -342,7 +365,7 @@ func (e *pistonEntity) armPush(c *regionCircuit, lo, travel mgl32.Vec3, skip *wo
 // blockPush moves entities out of the block that started at base and has gone this far
 // along travel, moved of it this tick. Its box is the block's own shape, so a slab pushes
 // only what is in its half, and a block with no shape pushes nothing. A block also takes
-// along what rides on it and what is stuck in it, and slime throws what it pushes.
+// along what rides on it, and slime throws what it pushes.
 func (e *pistonEntity) blockPush(c *regionCircuit, base cube.Pos, travel mgl32.Vec3, gone, moved float32) {
 	box := e.pistonBox()
 	if box == nil {
@@ -379,18 +402,17 @@ func (e *pistonEntity) blockPush(c *regionCircuit, base cube.Pos, travel mgl32.V
 	}
 	c.found = c.r.AppendEntitiesIn(c.found[:0], lo[0]-plateReach, lo[2]-plateReach, hi[0]+plateReach, hi[2]+plateReach)
 	for _, o := range c.found {
-		if e.carriesStuck(c.r, o, base, travel.Mul(moved)) {
-			continue
-		}
 		eLo, eHi, _, ok := box(o)
 		if !ok {
 			continue
 		}
 		if travel[1] == 0 && eLo[1] >= hi[1] && eLo[1] < hi[1]+pistonCarryHeight {
-			// A rider steps with the block only on ticks the block moves, not on the push
-			// as a move starts, so it goes as far as the block does.
+			// As BDS, a rider steps half a block on each of the move's three pushes, the one
+			// as it starts too, while it stands over the block's whole block at the start of
+			// the tick (faces count): measured, a trident stuck in the middle of the top of
+			// pushed packed ice goes 1.5 blocks, one a quarter in from the side it leaves 1.
 			x, z := (eLo[0]+eHi[0])/2, (eLo[2]+eHi[2])/2
-			if top := at.Add(travel.Mul(gone)); moved != 0 && x >= top[0]+sLo[0] && x <= top[0]+sHi[0] && z >= top[2]+sLo[2] && z <= top[2]+sHi[2] {
+			if x >= was[0]+sLo[0] && x <= was[0]+sHi[0] && z >= was[2]+sLo[2] && z <= was[2]+sHi[2] {
 				e.moveEntity(c.r, o, Push{By: travel.Mul(e.t.settings.Get().Piston.Step)})
 			}
 			continue
@@ -404,24 +426,6 @@ func (e *pistonEntity) blockPush(c *regionCircuit, base cube.Pos, travel mgl32.V
 // wholeBlock is the corner of the block p is in.
 func wholeBlock(p mgl32.Vec3) mgl32.Vec3 {
 	return mgl32.Vec3{float32(math.Floor(float64(p[0]))), float32(math.Floor(float64(p[1]))), float32(math.Floor(float64(p[2])))}
-}
-
-// carriesStuck moves an entity stuck in the block that started at base along with it, as
-// BDS's moving block moves every actor in its box: an arrow or trident in a pushed or
-// pulled block goes with it instead of falling. True if o was stuck in that block.
-func (e *pistonEntity) carriesStuck(r *world.Region, o *world.Entity, base cube.Pos, by mgl32.Vec3) bool {
-	stuckIn := e.t.stuckIn.get()
-	if stuckIn == nil {
-		return false
-	}
-	at, stuck := stuckIn(o)
-	if !stuck || at != base {
-		return false
-	}
-	if by != (mgl32.Vec3{}) {
-		e.moveEntity(r, o, Push{By: by})
-	}
-	return true
 }
 
 // moveEntity moves an entity through the engine's hook, which knows how each kind moves;
@@ -480,6 +484,9 @@ func (e *pistonEntity) change(r *world.Region, pos cube.Pos, block uint32, dir p
 		if b, ok := r.Block(front, 0); ok && t.isArm(b) && r.SetBlock(front, 0, t.blocks.Air()) {
 			r.UpdateNeighbours(front)
 		}
+		// As BDS, after the arm is gone, stuck projectiles in the arm's block fly for a
+		// tick: one lying in a mob hits it.
+		e.groundProjectiles(r, pos, dir, false)
 		if pull {
 			e.spawnMoving(r, pos, back, false)
 		}
@@ -730,8 +737,8 @@ func (m *movingEntity) NetworkData(pos cube.Pos) map[string]any {
 func (m *movingEntity) fields(pos cube.Pos) map[string]any {
 	blocks := m.t.blocks
 	return map[string]any{
-		"id": movingEntityID, tagMovable: uint8(0), tagExpanding: flag(m.expanding),
-		"x": int32(pos[0]), "y": int32(pos[1]), "z": int32(pos[2]), //nolint:gosec // block coordinates fit int32
+		nbtkey.ID: nbtkey.BlockEntityMovingBlock, nbtkey.IsMovable: uint8(0), tagExpanding: flag(m.expanding),
+		nbtkey.X: int32(pos[0]), nbtkey.Y: int32(pos[1]), nbtkey.Z: int32(pos[2]), //nolint:gosec // block coordinates fit int32
 		tagMovingBlock: blockCompound(blocks, m.block),
 		tagMovingExtra: blockCompound(blocks, blocks.Air()),
 		tagPistonX:     int32(m.piston[0]), tagPistonY: int32(m.piston[1]), tagPistonZ: int32(m.piston[2]), //nolint:gosec // block coordinates fit int32
@@ -758,7 +765,7 @@ func (m *movingEntity) place(r *world.Region, pos cube.Pos) {
 	r.UpdateNeighbours(pos)
 	// An observer that was moved fires.
 	if m.t.kind(m.block) == kindObserver {
-		m.t.turnObserver(m.t.circuitOf(r), pos, m.t.with(m.block, statePowered, flag(false)), true)
+		m.t.turnObserver(m.t.circuitOf(r), pos, m.t.with(m.block, statename.PoweredBit, flag(false)), true)
 	}
 }
 
@@ -780,7 +787,7 @@ func (m *movingEntity) setDown(r *world.Region, pos cube.Pos) {
 		return
 	}
 	restore := maps.Clone(c.saved)
-	restore["x"], restore["y"], restore["z"] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
+	restore[nbtkey.X], restore[nbtkey.Y], restore[nbtkey.Z] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
 	if maker := r.Dimension().BlockEntityMaker(); maker != nil {
 		if be, ok := maker.Load(pos, restore); ok {
 			r.SetBlockEntity(pos, be)
@@ -791,15 +798,15 @@ func (m *movingEntity) setDown(r *world.Region, pos cube.Pos) {
 
 // blockCompound is a block as BDS saves one inside another.
 func blockCompound(blocks *registry.Blocks, block uint32) map[string]any {
-	return map[string]any{"name": blocks.Name(block), "states": blocks.States(block), "version": blocks.Version(block)}
+	return map[string]any{nbtkey.BlockName: blocks.Name(block), nbtkey.States: blocks.States(block), nbtkey.Version: blocks.Version(block)}
 }
 
 // loadMoving brings back a saved moving block.
 func (t *Ticker) loadMoving(saved map[string]any) *movingEntity {
 	m := &movingEntity{t: t, block: t.blocks.Air()}
 	if c, ok := saved[tagMovingBlock].(map[string]any); ok {
-		name, _ := c["name"].(string)
-		states, _ := c["states"].(map[string]any)
+		name, _ := c[nbtkey.BlockName].(string)
+		states, _ := c[nbtkey.States].(map[string]any)
 		if id, ok := t.blocks.StateID(name, states); ok {
 			m.block = id
 		}
@@ -816,9 +823,9 @@ func (t *Ticker) loadMoving(saved map[string]any) *movingEntity {
 
 // armOf is the arm of a piston block, facing as it does.
 func (t *Ticker) armOf(piston uint32) uint32 {
-	name := nameArm
-	if t.blocks.Name(piston) == nameStickyPiston {
-		name = nameStickyArm
+	name := blockname.PistonArmCollision
+	if t.blocks.Name(piston) == blockname.StickyPiston {
+		name = blockname.StickyPistonArmCollision
 	}
 	return t.named(name, piston)
 }
@@ -826,7 +833,7 @@ func (t *Ticker) armOf(piston uint32) uint32 {
 // isArm reports whether block is a piston's arm.
 func (t *Ticker) isArm(block uint32) bool {
 	n := t.blocks.Name(block)
-	return n == nameArm || n == nameStickyArm
+	return n == blockname.PistonArmCollision || n == blockname.StickyPistonArmCollision
 }
 
 // armNeighbour removes an arm whose piston is gone and breaks a piston whose arm is

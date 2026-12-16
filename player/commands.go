@@ -9,7 +9,7 @@ import (
 
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/helix/command"
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
 )
@@ -46,6 +46,12 @@ func (s *CommandSource) Name() string { return s.p.name }
 // Permission is the player's command permission level.
 func (s *CommandSource) Permission() command.Permission {
 	return command.Permission(s.p.abilities.CommandPermission)
+}
+
+// CommandPermission is the player's command level, the one commands check:
+// command.GameDirectors for an operator, command.Any below. Runs: the player's region.
+func (p *Player) CommandPermission() command.Permission {
+	return command.Permission(p.abilities.CommandPermission)
 }
 
 // Position is the player's feet.

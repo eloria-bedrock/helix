@@ -1,29 +1,21 @@
 package mob
 
 import (
-	"encoding/json"
 	"fmt"
-	"io/fs"
 	"strings"
 
 	"github.com/helix-bedrock/entity/spawn"
-	files "github.com/helix-bedrock/helix-data/data/files"
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix-data/data"
+	"github.com/helix-bedrock/helix/server/registry"
+
+	"github.com/helix-bedrock/helix-data/blockname"
+	"github.com/helix-bedrock/helix-data/statename"
 )
 
 // SpawnBlocks is what the natural spawner knows about every block state, built once from
 // the registry and BDS's material table. Runs: read from any goroutine once built.
 type SpawnBlocks struct {
 	blocks []spawn.Block
-}
-
-// materialFlags are the flag bytes of one BDS MaterialType (helix-data's
-// bds/block_materials.json, read from BDS at runtime).
-type materialFlags struct {
-	Type         uint8 `json:"type"`
-	Translucent  bool  `json:"translucent"`
-	BlocksMotion bool  `json:"blocks_motion"`
-	Solid        bool  `json:"solid"`
 }
 
 // NewSpawnBlocks builds the table for every state in reg.
@@ -33,18 +25,14 @@ type materialFlags struct {
 // material's solid flag on a state whose collision is one whole block, as the mob tables
 // do; blocks whose own class changes isSolid are not compared with BDS.
 func NewSpawnBlocks(reg *registry.Blocks) (*SpawnBlocks, error) {
-	raw, err := fs.ReadFile(files.Files(), "bds/block_materials.json")
+	// BDS's material types with their flags (helix-data's block_materials
+	// table, read from BDS at runtime).
+	materials, err := data.Materials()
 	if err != nil {
 		return nil, fmt.Errorf("mob: read block materials: %w", err)
 	}
-	var doc struct {
-		Materials []materialFlags `json:"materials"`
-	}
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, fmt.Errorf("mob: decode block materials: %w", err)
-	}
-	var mats [256]materialFlags
-	for _, m := range doc.Materials {
+	var mats [256]data.Material
+	for _, m := range materials {
 		mats[m.Type] = m
 	}
 	n := reg.Count()
@@ -55,7 +43,7 @@ func NewSpawnBlocks(reg *registry.Blocks) (*SpawnBlocks, error) {
 	return b, nil
 }
 
-func spawnBlock(reg *registry.Blocks, id uint32, mats *[256]materialFlags) spawn.Block {
+func spawnBlock(reg *registry.Blocks, id uint32, mats *[256]data.Material) spawn.Block {
 	props := reg.Properties(id)
 	full := reg.Name(id)
 	name := strings.TrimPrefix(full, "minecraft:")
@@ -76,12 +64,12 @@ func spawnBlock(reg *registry.Blocks, id uint32, mats *[256]materialFlags) spawn
 	}
 	if props.HalfSlab {
 		f |= spawn.FlagSlab
-		if half, _ := states["minecraft:vertical_half"].(string); half == "bottom" {
+		if half, _ := states[statename.VerticalHalf].(string); half == "bottom" {
 			f |= spawn.FlagBottom
 		}
 	}
 	if props.Material == materialWater || props.Material == materialLava {
-		if depth, _ := states["liquid_depth"].(int32); depth == 0 {
+		if depth, _ := states[statename.LiquidDepth].(int32); depth == 0 {
 			f |= spawn.FlagSource
 		}
 	}
@@ -103,7 +91,7 @@ func spawnBlock(reg *registry.Blocks, id uint32, mats *[256]materialFlags) spawn
 // Block returns the spawner's facts for a state.
 func (b *SpawnBlocks) Block(id uint32) spawn.Block {
 	if int(id) >= len(b.blocks) {
-		return spawn.Block{Name: "minecraft:air"}
+		return spawn.Block{Name: blockname.Air}
 	}
 	return b.blocks[id]
 }

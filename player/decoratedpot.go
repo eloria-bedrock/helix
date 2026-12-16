@@ -6,10 +6,15 @@ import (
 
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/helix/circuit"
-	"github.com/helix-bedrock/helix/loot"
+	"github.com/helix-bedrock/helix/game/loot"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/blockname"
+
+	"github.com/helix-bedrock/helix-data/itemname"
 )
 
 // Decorated pots as BDS 1.26.60: DecoratedPotBlockActor (saved as "DecoratedPot") with its
@@ -26,13 +31,10 @@ import (
 // names build: use adds the held item, onRemove drops what is inside, the dropped pot item
 // keeps the sherds.
 const (
-	decoratedPotBlock     = "minecraft:decorated_pot"
-	decoratedPotEntityID  = "DecoratedPot"
 	decoratedPotSherdsTag = "sherds"
 	decoratedPotItemTag   = "item"
 	decoratedPotAnimTag   = "animation"
 	decoratedPotSherds    = 4
-	decoratedPotBrick     = "minecraft:brick"
 
 	// The animations: none, the wobble of a refused item, the insert of an added one.
 	potAnimNone   = 0
@@ -54,8 +56,6 @@ const (
 	silkTouchID = 16
 	// potContainerMax is the most the pot's container holds of anything.
 	potContainerMax = 64
-	potLootTag      = "LootTable"
-	potLootSeedTag  = "LootTableSeed"
 	tagTrident      = "minecraft:is_trident"
 	tagTool         = "minecraft:is_tool"
 )
@@ -90,7 +90,7 @@ func DecoratedPotAt(r *world.Region, pos cube.Pos) (*DecoratedPot, bool) {
 func (s *Host) newDecoratedPot() *DecoratedPot {
 	dp := &DecoratedPot{s: s}
 	for i := range dp.sherds {
-		dp.sherds[i] = decoratedPotBrick
+		dp.sherds[i] = itemname.Brick
 	}
 	return dp
 }
@@ -157,7 +157,7 @@ func (dp *DecoratedPot) setSherds(tag map[string]any) {
 
 // defaultSherds reports whether every side is a brick.
 func (dp *DecoratedPot) defaultSherds() bool {
-	return !slices.ContainsFunc(dp.sherds[:], func(s string) bool { return s != decoratedPotBrick })
+	return !slices.ContainsFunc(dp.sherds[:], func(s string) bool { return s != itemname.Brick })
 }
 
 // sherdList is the sherds as BDS saves them.
@@ -173,10 +173,10 @@ func (dp *DecoratedPot) sherdList() []any {
 func (dp *DecoratedPot) SaveData(pos cube.Pos) map[string]any {
 	m := maps.Clone(dp.saved)
 	if m == nil {
-		m = map[string]any{"isMovable": uint8(1)}
+		m = map[string]any{nbtkey.IsMovable: uint8(1)}
 	}
-	m["id"] = decoratedPotEntityID
-	m["x"], m["y"], m["z"] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
+	m[nbtkey.ID] = nbtkey.BlockEntityDecoratedPot
+	m[nbtkey.X], m[nbtkey.Y], m[nbtkey.Z] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
 	if !dp.defaultSherds() {
 		m[decoratedPotSherdsTag] = dp.sherdList()
 	}
@@ -225,7 +225,7 @@ func decoratedPotDrops(r *world.Region, pos cube.Pos, items []ItemStack) []ItemS
 		return items
 	}
 	for i, it := range items {
-		if it.Name == decoratedPotBlock {
+		if it.Name == blockname.DecoratedPot {
 			items[i] = withTag(it, decoratedPotSherdsTag, dp.sherdList())
 		}
 	}
@@ -284,12 +284,12 @@ func (dp *DecoratedPot) hopperTake(r *world.Region, pos cube.Pos, to *Chest) boo
 // unpack rolls a generated pot's loot table into its slot, as RandomizableBlockActorContainer's
 // unpackLootTable: the table is used once and forgotten. A one-slot pot keeps the first stack.
 func (dp *DecoratedPot) unpack(r *world.Region, pos cube.Pos) {
-	table, _ := dp.saved[potLootTag].(string)
+	table, _ := dp.saved[nbtkey.LootTable].(string)
 	if table == "" {
 		return
 	}
-	delete(dp.saved, potLootTag)
-	delete(dp.saved, potLootSeedTag)
+	delete(dp.saved, nbtkey.LootTable)
+	delete(dp.saved, nbtkey.LootTableSeed)
 	dp.chunk.Changed()
 	s := dp.s
 	if s.entityLoot == nil || !s.entityLoot.Has(table) {
@@ -309,13 +309,13 @@ func (dp *DecoratedPot) unpack(r *world.Region, pos cube.Pos) {
 func (dp *DecoratedPot) shards(items []ItemStack) []ItemStack {
 	out := make([]ItemStack, 0, len(items)+decoratedPotSherds)
 	for _, it := range items {
-		if it.Name != decoratedPotBlock {
+		if it.Name != blockname.DecoratedPot {
 			out = append(out, it)
 		}
 	}
 	for _, name := range dp.sherds {
 		if _, ok := dp.s.reg.Items.ByName(name); !ok {
-			name = decoratedPotBrick
+			name = itemname.Brick
 		}
 		out = append(out, ItemStack{Name: name, Count: 1})
 	}

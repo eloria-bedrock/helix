@@ -5,12 +5,13 @@ import (
 	"time"
 
 	"github.com/go-gl/mathgl/mgl32"
-	"github.com/helix-bedrock/helix/loot"
+	"github.com/helix-bedrock/helix/game/loot"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/world/chunk"
 	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/world/mcdb"
+	"github.com/helix-bedrock/world/nbtkey"
 )
 
 // runIn runs fn on the region owning the chunk and waits for it.
@@ -169,7 +170,7 @@ func TestEnderChest(t *testing.T) {
 		t.Fatal("ender chest not known")
 	}
 	saved := (&Chest{ender: true, lead: true}).SaveData(cube.Pos{1, 2, 3})
-	if saved["id"] != enderChestEntityID {
+	if saved["id"] != nbtkey.BlockEntityEnderChest {
 		t.Fatalf("saved %+v", saved)
 	}
 	be, ok := chestEntities{s: p.s}.Load(cube.Pos{1, 2, 3}, saved)

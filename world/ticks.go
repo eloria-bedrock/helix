@@ -340,7 +340,7 @@ func (r *Region) loadTicks(c *Chunk, col *chunk.Column) {
 		return false
 	}
 	c.ticks.load(col.ScheduledBlocks, col.Tick, r.blockType, present)
-	c.ticks.rebase(r.d.sched.CurrentTick())
+	c.ticks.rebase(r.CurrentTick())
 	c.randomTicks.load(col.RandomTicks, col.RandomTick, r.blockType, present)
 }
 
@@ -385,8 +385,14 @@ func (r *Region) AppendTickDelays(dst []int32, pos cube.Pos) []int32 {
 	return dst
 }
 
-// CurrentTick returns the world's tick. Runs: anywhere.
-func (r *Region) CurrentTick() int64 { return r.d.sched.CurrentTick() }
+// CurrentTick returns the world's tick as this region has it: the world's while it runs
+// normally, and while the ticks are frozen, stepped or sprinted the last tick this region
+// simulated. Runs: anywhere.
+func (r *Region) CurrentTick() int64 { return r.d.sched.TickOf(&r.gate) }
+
+// Simulating reports whether the region's current tick simulates the world: false while the
+// world's ticks are frozen (Scheduler.Freeze), when only its players are served. Runs: owner.
+func (r *Region) Simulating() bool { return r.simulating }
 
 // CancelTick removes every tick for block's type waiting at pos on the ticking
 // queue, as a lamp that gets power again does. Runs: owner.
@@ -497,7 +503,7 @@ func (r *Region) runQueue(c *Chunk, q *tickQueue, now int64) {
 // ticking ticket once, in the order of the players and their zones, then
 // of the tickets.
 func (r *Region) tickBlocks() {
-	now := r.d.sched.CurrentTick()
+	now := r.simTick
 	pass := int64(r.ticks) //nolint:gosec // a tick count
 	speed := r.d.randomTickSpeed.Load()
 	r.planRandomTicks(pass, speed)
@@ -731,4 +737,77 @@ func (r *Region) ColumnTop(x, z int, stop func(layer0, layer1 uint32) bool) (int
 		}
 	}
 	return r.d.r[0], true
+}
+
+// FindBlocksIn calls fn for each block on layer 0 with lo <= pos <= hi, in the chunks this
+// region holds, that want accepts. want is asked once per palette entry of each sub-chunk
+// the box touches, so sub-chunks holding none of the blocks are skipped without reading
+// them; nothing outside the box is read. fn must not change blocks. Runs: owner.
+func (r *Region) FindBlocksIn(lo, hi cube.Pos, want func(block uint32) bool, fn func(p cube.Pos, block uint32)) {
+	if !r.ticking.Load() {
+		return
+	}
+	lo[1], hi[1] = max(lo[1], r.d.r[0]), min(hi[1], r.d.r[1])
+	for cx := lo[0] >> 4; cx <= hi[0]>>4; cx++ {
+		for cz := lo[2] >> 4; cz <= hi[2]>>4; cz++ {
+			c, ok := r.chunks[mcdb.ChunkPos{int32(cx), int32(cz)}] //nolint:gosec // block X and Z fit int32 chunks
+			if !ok {
+				continue
+			}
+			subs := c.col.Chunk.Sub()
+			for si := (lo[1] - r.d.r[0]) >> 4; si <= (hi[1]-r.d.r[0])>>4 && si < len(subs); si++ {
+				sub := subs[si]
+				if si < 0 || sub == nil || len(sub.Layers()) == 0 {
+					continue
+				}
+				layer := sub.Layers()[0]
+				palette := layer.Palette()
+				found := false
+				for j := range palette.Len() {
+					if want(palette.Value(uint16(j))) { //nolint:gosec // palettes are small
+						found = true
+						break
+					}
+				}
+				if !found {
+					continue
+				}
+				baseY := r.d.r[0] + si<<4
+				for x := max(lo[0], cx<<4); x <= min(hi[0], cx<<4+15); x++ {
+					for z := max(lo[2], cz<<4); z <= min(hi[2], cz<<4+15); z++ {
+						for y := max(lo[1], baseY); y <= min(hi[1], baseY+15); y++ {
+							if b := layer.At(byte(x&15), byte(y-baseY), byte(z&15)); want(b) { //nolint:gosec // masked to a sub-chunk
+								fn(cube.Pos{x, y, z}, b)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// EachTickIn calls fn for each block tick waiting in the chunks this region holds with
+// lo <= pos <= hi, on both queues (ticks and random-delay ticks), with the block it is for
+// and how many ticks from now it runs. fn must not change the world. Runs: owner.
+func (r *Region) EachTickIn(lo, hi cube.Pos, fn func(pos cube.Pos, block uint32, left int64)) {
+	if !r.ticking.Load() {
+		return
+	}
+	for cx := lo[0] >> 4; cx <= hi[0]>>4; cx++ {
+		for cz := lo[2] >> 4; cz <= hi[2]>>4; cz++ {
+			c, ok := r.chunks[mcdb.ChunkPos{int32(cx), int32(cz)}] //nolint:gosec // block X and Z fit int32 chunks
+			if !ok {
+				continue
+			}
+			for _, q := range [...]*tickQueue{&c.ticks, &c.randomTicks} {
+				for i := range q.ticks {
+					t := &q.ticks[i]
+					if p := t.pos; p[0] >= lo[0] && p[0] <= hi[0] && p[1] >= lo[1] && p[1] <= hi[1] && p[2] >= lo[2] && p[2] <= hi[2] {
+						fn(p, t.block, max(t.time-q.clock, 0))
+					}
+				}
+			}
+		}
+	}
 }

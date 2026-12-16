@@ -7,25 +7,18 @@ import (
 
 	"github.com/helix-bedrock/helix-data/data"
 	"github.com/helix-bedrock/helix/effect"
-	"github.com/helix-bedrock/helix/plugin"
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix/server/plugin"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/protocol/packet"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/itemname"
 )
 
 // BDS 1.26.60's enchantment numbers.
 const (
 	// enchantActivations is how many lists an item keeps its enchantments in.
 	enchantActivations = 3
-	// enchantTag, enchantID and enchantLevel are how an item saves them.
-	enchantTag   = "ench"
-	enchantID    = "id"
-	enchantLevel = "lvl"
-	// repairCostTag is what using an anvil has added to the item's price.
-	repairCostTag = "RepairCost"
-	// itemBook becomes itemEnchantedBook once it has an enchantment.
-	itemBook          = "minecraft:book"
-	itemEnchantedBook = "minecraft:enchanted_book"
-	itemLapis         = "minecraft:lapis_lazuli"
 	// allSlots is the slot of an item that takes any enchantment.
 	allSlots = 0xFFFFFFFF
 
@@ -134,7 +127,7 @@ type Enchantment struct {
 	StaysWorn bool
 	// VanishesOnDeath destroys an item with it when the player dies keeping its items.
 	VanishesOnDeath bool
-	// Curse stays on through a grindstone and pays nothing back.
+	// Curse stays on through a blockname.Grindstone and pays nothing back.
 	Curse bool
 }
 
@@ -374,7 +367,7 @@ func vanillaEnchanting(s *Setup) error {
 		return err
 	}
 	s.h.game.enchantRules = rulesChanges(&enchanting{
-		items: d.Items, repair: rep, transmit: set(d.Transmit), bookshelf: d.Bookshelf, words: d.OptionWords, repairable: rules, material: itemLapis,
+		items: d.Items, repair: rep, transmit: set(d.Transmit), bookshelf: d.Bookshelf, words: d.OptionWords, repairable: rules, material: itemname.LapisLazuli,
 	})
 	for _, v := range d.Enchantments {
 		e := enchantmentFromData(v)
@@ -646,13 +639,13 @@ func writeEnchants(s *ItemStack, l enchantList) {
 	var saved []any
 	for _, list := range l.lists {
 		for _, v := range list {
-			saved = append(saved, map[string]any{enchantID: v.ID, enchantLevel: v.Level})
+			saved = append(saved, map[string]any{nbtkey.ID: v.ID, nbtkey.EnchLevel: v.Level})
 		}
 	}
 	if len(saved) == 0 {
-		delete(tag, enchantTag)
+		delete(tag, nbtkey.Ench)
 	} else {
-		tag[enchantTag] = saved
+		tag[nbtkey.Ench] = saved
 	}
 	s.Tag = tag
 }
@@ -669,8 +662,8 @@ func (g *gameplay) applyEnchants(s *ItemStack, from enchantList) {
 		}
 	}
 	if added > 0 {
-		if s.Name == itemBook {
-			s.Name = itemEnchantedBook
+		if s.Name == itemname.Book {
+			s.Name = itemname.EnchantedBook
 		}
 		writeEnchants(s, l)
 	}
@@ -736,7 +729,7 @@ func (s ItemStack) WithoutEnchant(id int16) ItemStack {
 func (s ItemStack) RepairCost() int32 { return repairCost(s) }
 
 // WithRepairCost returns the item with that price.
-func (s ItemStack) WithRepairCost(cost int32) ItemStack { return withTag(s, repairCostTag, cost) }
+func (s ItemStack) WithRepairCost(cost int32) ItemStack { return withTag(s, nbtkey.RepairCost, cost) }
 
 // AddEnchant adds an enchantment by the rules a table's own go by, and reports whether
 // it went on. A book becomes an enchanted book. Runs: anywhere.

@@ -13,13 +13,15 @@ import (
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/chunk"
 	"github.com/helix-bedrock/world/mcdb"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/entityname"
 )
 
 // The evoker's summons: its fangs and vexes, matching BDS 1.26.60.
 
 const (
 	nameEvokerFang = "minecraft:evocation_fang"
-	typeVex        = "minecraft:vex"
 	familyIllager  = "illager"
 
 	fangWidth  = 1
@@ -59,7 +61,9 @@ func (s *Host) SpawnEvokerFang(d *world.Dimension, pos mgl32.Vec3, owner behavio
 	}
 	f := &EvokerFang{s: s, owner: owner, life: life}
 	uid := itemUniqueIDBase | rand.Int64N(itemUniqueIDBase) //nolint:gosec // an entity ID, not a secret
-	f.entity = d.AddEntity(f.config(uid, pos))
+	// Set before the entity goes live: its region may tick it before Add returns.
+	f.entity = d.NewEntity(f.config(uid, pos))
+	d.Add(f.entity)
 	return f
 }
 
@@ -77,11 +81,11 @@ func (f *EvokerFang) saveEntity(e *world.Entity) (chunk.Entity, bool) {
 		data = map[string]any{}
 	}
 	pos := e.Position()
-	data["identifier"] = nameEvokerFang
-	data["UniqueID"] = e.UniqueID()
-	data["Pos"] = []float32{pos[0], pos[1], pos[2]}
-	data["Rotation"] = []float32{0, 0}
-	data["Motion"] = []float32{0, 0, 0}
+	data[nbtkey.Identifier] = nameEvokerFang
+	data[nbtkey.UniqueID] = e.UniqueID()
+	data[nbtkey.Pos] = []float32{pos[0], pos[1], pos[2]}
+	data[nbtkey.Rotation] = []float32{0, 0}
+	data[nbtkey.Motion] = []float32{0, 0, 0}
 	data[mobKeyOwner] = int64(f.owner)
 	saveLimitedLife(data, f.life)
 	return chunk.Entity{ID: e.UniqueID(), Data: data}, true
@@ -89,7 +93,7 @@ func (f *EvokerFang) saveEntity(e *world.Entity) (chunk.Entity, bool) {
 
 // loadFang brings a saved fang back with the life it had left.
 func (s *Host) loadFang(r *world.Region, at mcdb.ChunkPos, saved chunk.Entity) bool {
-	pos, ok := floats(saved.Data["Pos"])
+	pos, ok := floats(saved.Data[nbtkey.Pos])
 	if !ok || len(pos) != 3 {
 		return false
 	}
@@ -104,16 +108,30 @@ func (s *Host) loadFang(r *world.Region, at mcdb.ChunkPos, saved chunk.Entity) b
 	return f.entity != nil
 }
 
-// CanSummon reports a type Summon makes: every mob, and the evoker's fang.
-func (s *Host) CanSummon(typ string) bool { return typ == nameEvokerFang || s.CanSpawnMob(typ) }
+// CanSummon reports a type Summon makes: every mob, the evoker's fang, and the projectiles
+// whose definition is summonable (an arrow, not a wither skull).
+func (s *Host) CanSummon(typ string) bool {
+	if s.isProjectile(typ) {
+		t, ok := s.reg.EntityTypes.ByName(typ)
+		return ok && t.Summonable
+	}
+	return typ == nameEvokerFang || s.CanSpawnMob(typ)
+}
 
 // Summon adds what /summon names at pos, with event run in place of minecraft:entity_spawned when
-// it is not empty (a fang has no events). A mob is /summon's: its MobSpawnEvent (SpawnCommand)
+// it is not empty (a fang and a projectile have no events). A projectile starts at rest. A mob is /summon's: its MobSpawnEvent (SpawnCommand)
 // fires on the region of its chunk once Summon has returned. False for a type it cannot make.
 // Runs: anywhere.
 func (s *Host) Summon(d *world.Dimension, typ string, pos mgl32.Vec3, yaw float32, event string) bool {
 	if typ == nameEvokerFang {
 		s.SpawnEvokerFang(d, pos, behavior.NoID, 0)
+		return true
+	}
+	if spec, ok := s.projectileSpec(typ, ""); ok {
+		if !s.CanSummon(typ) {
+			return false
+		}
+		s.SpawnProjectile(d, spec, pos, mgl32.Vec3{}, 0, nil)
 		return true
 	}
 	method := definition.InitSpawned
@@ -238,15 +256,15 @@ func (f *EvokerFang) hitAlone(at mgl32.Vec3, l Living) {
 // alliedTo is who an evoker counts as its own: illagers, and a vex whose owner it does.
 // Other mobs have no allies.
 func (m *Mob) alliedTo(r *world.Region, o *Mob) bool {
-	if m.m.Type() != evokerType || o == nil || o.gone {
+	if m.m.Type() != entityname.EvocationIllager || o == nil || o.gone {
 		return false
 	}
 	if o == m {
 		return true
 	}
-	if o.m.Type() == typeVex {
+	if o.m.Type() == entityname.Vex {
 		v, _ := m.s.entityByID(r, o.m.Owner()).(*Mob)
-		return v != nil && v.m.Type() != typeVex && m.alliedTo(r, v)
+		return v != nil && v.m.Type() != entityname.Vex && m.alliedTo(r, v)
 	}
 	for _, f := range o.m.Families() {
 		if f == familyIllager {

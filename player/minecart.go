@@ -15,6 +15,10 @@ import (
 	"github.com/helix-bedrock/world/chunk"
 	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/world/mcdb"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/blockname"
+	"github.com/helix-bedrock/helix-data/statename"
 )
 
 // Minecarts, from BDS 1.26.60's Minecart classes and movement systems, and their
@@ -24,13 +28,6 @@ const (
 	nameChestMinecart  = "minecraft:chest_minecart"
 	nameHopperMinecart = "minecraft:hopper_minecart"
 	nameTNTMinecart    = "minecraft:tnt_minecart"
-	nameRail           = "minecraft:rail"
-	nameGoldenRail     = "minecraft:golden_rail"
-	nameDetectorRail   = "minecraft:detector_rail"
-	nameActivatorRail  = "minecraft:activator_rail"
-
-	stateRailDirection = "rail_direction"
-	stateRailData      = "rail_data_bit"
 
 	// cartHalfWidth is half its 0.98 box, cartHeight its height, cartOffset how far above
 	// the bottom of its box its position is.
@@ -116,9 +113,8 @@ const (
 
 	cartFlags = 1<<protocol.EntityDataFlagHasGravity | 1<<protocol.EntityDataFlagHasCollision | 1<<protocol.EntityDataFlagStackable
 
-	cartKeyItems = "Items"
-	cartKeyFuse  = "Fuse"
-	cartKeyLit   = "IsFuseLit"
+	cartKeyFuse = "Fuse"
+	cartKeyLit  = "IsFuseLit"
 )
 
 // railExits are BDS's rail table: for each direction, the two ends of a rail, as x, y, z.
@@ -152,8 +148,8 @@ type cartSpec struct {
 
 var cartSpecs = map[string]*cartSpec{
 	nameMinecart:      {id: nameMinecart, rides: true},
-	nameChestMinecart: {id: nameChestMinecart, block: "minecraft:chest", opens: byte(protocol.ContainerTypeContainer), machine: &machineSpec{id: "Chest", size: chestSize, window: byte(protocol.ContainerTypeCartChest)}},
-	nameHopperMinecart: {id: nameHopperMinecart, block: "minecraft:hopper", hopper: true, opens: byte(protocol.ContainerTypeHopper),
+	nameChestMinecart: {id: nameChestMinecart, block: blockname.Chest, opens: byte(protocol.ContainerTypeContainer), machine: &machineSpec{id: "Chest", size: chestSize, window: byte(protocol.ContainerTypeCartChest)}},
+	nameHopperMinecart: {id: nameHopperMinecart, block: blockname.Hopper, hopper: true, opens: byte(protocol.ContainerTypeHopper),
 		machine: &machineSpec{id: "Hopper", size: 5, window: byte(protocol.ContainerTypeCartHopper)}},
 	nameTNTMinecart: {id: nameTNTMinecart, block: nameTNT, tnt: true},
 }
@@ -234,7 +230,9 @@ func (s *Host) SpawnMinecart(d *world.Dimension, id string, pos mgl32.Vec3) *Min
 	if m == nil {
 		return nil
 	}
-	m.entity = d.AddEntity(m.config(itemUniqueIDBase|rand.Int64N(itemUniqueIDBase), s.runtimeIDs.Add(1), pos, world.Rotation{})) //nolint:gosec // an entity ID, not a secret
+	// Set before the entity goes live: its region may tick it before Add returns.
+	m.entity = d.NewEntity(m.config(itemUniqueIDBase|rand.Int64N(itemUniqueIDBase), s.runtimeIDs.Add(1), pos, world.Rotation{})) //nolint:gosec // an entity ID, not a secret
+	d.Add(m.entity)
 	return m
 }
 
@@ -413,7 +411,7 @@ func (s *Host) railBlock(r *world.Region, pos cube.Pos) bool {
 }
 
 func isRailName(name string) bool {
-	return name == nameRail || name == nameGoldenRail || name == nameDetectorRail || name == nameActivatorRail
+	return name == blockname.Rail || name == blockname.GoldenRail || name == blockname.DetectorRail || name == blockname.ActivatorRail
 }
 
 // findRail is MinecartCanSnapOnRailSystem: the rail under the cart, looking as far down as
@@ -462,7 +460,7 @@ func (m *Minecart) move(r *world.Region, start mgl32.Vec3) mgl32.Vec3 {
 	states := blocks.States(block)
 	dir := railDir(states)
 	pos := railLine(rail, dir, start)
-	golden := blocks.Name(block) == nameGoldenRail
+	golden := blocks.Name(block) == blockname.GoldenRail
 	powered := golden && railBit(states)
 	brake := golden && !powered
 	step := m.railSpeed(dir, &brake)
@@ -476,7 +474,7 @@ func (m *Minecart) move(r *world.Region, start mgl32.Vec3) mgl32.Vec3 {
 
 // railDir is the direction of a rail state, held to the table.
 func railDir(states map[string]any) int {
-	v, _ := states[stateRailDirection].(int32)
+	v, _ := states[statename.RailDirection].(int32)
 	if v < 0 || int(v) >= len(railExits) {
 		return 0
 	}
@@ -485,7 +483,7 @@ func railDir(states map[string]any) int {
 
 // railBit is whether a rail state is on.
 func railBit(states map[string]any) bool {
-	v, _ := states[stateRailData].(uint8)
+	v, _ := states[statename.RailDataBit].(uint8)
 	return v != 0
 }
 
@@ -690,7 +688,7 @@ func (s *Host) railKickOff(r *world.Region, pos cube.Pos) bool {
 		return false
 	}
 	switch s.reg.Blocks.Name(b) {
-	case "minecraft:redstone_block", "minecraft:observer", "minecraft:target":
+	case blockname.RedstoneBlock, blockname.Observer, blockname.Target:
 		return false
 	}
 	return true
@@ -840,7 +838,7 @@ func (m *Minecart) railSensor(r *world.Region, pos mgl32.Vec3) {
 		at = at.Side(cube.FaceDown)
 	}
 	b, ok := r.Block(at, 0)
-	if !ok || m.s.reg.Blocks.Name(b) != nameActivatorRail {
+	if !ok || m.s.reg.Blocks.Name(b) != blockname.ActivatorRail {
 		return
 	}
 	on := railBit(m.s.reg.Blocks.States(b))
@@ -848,6 +846,7 @@ func (m *Minecart) railSensor(r *world.Region, pos mgl32.Vec3) {
 	case m.spec.rides:
 		if on {
 			letOffAll(m)
+			m.activatorShake()
 		}
 	case m.spec.hopper:
 		m.hopperOff = on
@@ -856,6 +855,22 @@ func (m *Minecart) railSensor(r *world.Region, pos mgl32.Vec3) {
 			m.prime(cartTNTFuse)
 		}
 	}
+}
+
+// activatorShake is BDS's wobble of a rideable cart on a powered activator rail, after its
+// riders are let off: when it is not shaking already it shakes the other way for
+// cartHurtTime ticks, so it shakes again about every 10 ticks while the rail stays powered.
+// Its integrity is left alone (BDS writes a value there whose effect was not confirmed).
+func (m *Minecart) activatorShake() {
+	if m.hurtTime > 0 {
+		return
+	}
+	m.hurtSide = -m.hurtSide
+	if m.hurtSide == 0 {
+		m.hurtSide = 1
+	}
+	m.hurtTime = cartHurtTime
+	m.sendHurt(m.entity)
 }
 
 // tickHopper matches BDS, on HopperSystem's timer: the same pull as a
@@ -1305,10 +1320,10 @@ func (m *Minecart) saveEntity(e *world.Entity) (chunk.Entity, bool) {
 		data = map[string]any{}
 	}
 	pos, rot := e.Position(), e.Rotation()
-	data["identifier"] = m.spec.id
-	data["Pos"] = []float32{pos[0], pos[1], pos[2]}
-	data["Motion"] = []float32{m.vel[0], m.vel[1], m.vel[2]}
-	data["Rotation"] = []float32{rot.Yaw, rot.Pitch}
+	data[nbtkey.Identifier] = m.spec.id
+	data[nbtkey.Pos] = []float32{pos[0], pos[1], pos[2]}
+	data[nbtkey.Motion] = []float32{m.vel[0], m.vel[1], m.vel[2]}
+	data[nbtkey.Rotation] = []float32{rot.Yaw, rot.Pitch}
 	if m.chest != nil {
 		items := []any{}
 		for i, s := range m.chest.items {
@@ -1316,7 +1331,7 @@ func (m *Minecart) saveEntity(e *world.Entity) (chunk.Entity, bool) {
 				items = append(items, s.nbt(i, true))
 			}
 		}
-		data[cartKeyItems] = items
+		data[nbtkey.Items] = items
 	}
 	if m.spec.tnt {
 		data[cartKeyFuse] = uint8(min(max(m.fuse, 0), math.MaxUint8)) //nolint:gosec // clamped
@@ -1341,7 +1356,7 @@ func (m *Minecart) saveEntity(e *world.Entity) (chunk.Entity, bool) {
 
 // loadCart brings back a saved minecart.
 func (s *Host) loadCart(r *world.Region, at mcdb.ChunkPos, saved chunk.Entity, id string) bool {
-	pos, ok := floats(saved.Data["Pos"])
+	pos, ok := floats(saved.Data[nbtkey.Pos])
 	if !ok || len(pos) != 3 {
 		return false
 	}
@@ -1353,21 +1368,21 @@ func (s *Host) loadCart(r *world.Region, at mcdb.ChunkPos, saved chunk.Entity, i
 	if m.seats != nil {
 		m.awayIDs, m.awayTicks = loadLinks(saved.Data), reseatTicks
 	}
-	if v, isList := floats(saved.Data["Motion"]); isList && len(v) == 3 {
+	if v, isList := floats(saved.Data[nbtkey.Motion]); isList && len(v) == 3 {
 		m.vel = mgl32.Vec3{v[0], v[1], v[2]}
 	}
 	var rot world.Rotation
-	if v, isList := floats(saved.Data["Rotation"]); isList && len(v) == 2 {
+	if v, isList := floats(saved.Data[nbtkey.Rotation]); isList && len(v) == 2 {
 		rot = world.Rotation{Yaw: v[0], Pitch: v[1], HeadYaw: v[0]}
 	}
 	if m.chest != nil {
-		for _, item := range compounds(saved.Data[cartKeyItems]) {
-			slot, _ := item["Slot"].(uint8)
+		for _, item := range compounds(saved.Data[nbtkey.Items]) {
+			slot, _ := item[nbtkey.Slot].(uint8)
 			if int(slot) < m.chest.halfSize() {
 				m.chest.items[slot] = s.loadedItem(item)
 			}
 		}
-		delete(m.saved, cartKeyItems)
+		delete(m.saved, nbtkey.Items)
 	}
 	if m.spec.tnt {
 		fuse, _ := saved.Data[cartKeyFuse].(uint8)

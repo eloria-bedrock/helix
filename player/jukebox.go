@@ -7,17 +7,16 @@ import (
 
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/helix-data/data"
-	"github.com/helix-bedrock/helix/particle"
+	"github.com/helix-bedrock/helix/server/particle"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
+	"github.com/helix-bedrock/world/nbtkey"
 )
 
 // BDS's names for a jukebox.
 const (
-	jukeboxBlock    = "minecraft:jukebox"
-	jukeboxEntityID = "Jukebox"
 	recordItemTag   = "RecordItem"
 	finishedTag     = "FinishedRecording"
 	ticksPlayingTag = "TicksPlaying"
@@ -84,10 +83,10 @@ func (s *Host) loadJukebox(saved map[string]any) *jukeboxEntity {
 func (e *jukeboxEntity) SaveData(pos cube.Pos) map[string]any {
 	m := maps.Clone(e.saved)
 	if m == nil {
-		m = map[string]any{"isMovable": uint8(1)}
+		m = map[string]any{nbtkey.IsMovable: uint8(1)}
 	}
-	m["id"] = jukeboxEntityID
-	m["x"], m["y"], m["z"] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
+	m[nbtkey.ID] = nbtkey.BlockEntityJukebox
+	m[nbtkey.X], m[nbtkey.Y], m[nbtkey.Z] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
 	if !e.record.Empty() {
 		m[recordItemTag] = e.record.nbt(0, false)
 	}

@@ -6,12 +6,18 @@ import (
 	"time"
 
 	"github.com/go-gl/mathgl/mgl32"
-	"github.com/helix-bedrock/helix/blockuse"
-	"github.com/helix-bedrock/helix/fall"
+	"github.com/helix-bedrock/helix/block/blockuse"
+	"github.com/helix-bedrock/helix/block/fall"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/blockname"
+
+	"github.com/helix-bedrock/helix-data/itemname"
+	"github.com/helix-bedrock/helix-data/statename"
 )
 
 // Placement is a player placing a block: where it clicked, where the block
@@ -102,7 +108,7 @@ func (p *Player) handleClickBlock(d *protocol.UseItemTransactionData) {
 		}
 		p.resendPlace(toCube(d.BlockPosition), d.BlockFace)
 		// What is thrown or drawn does not need the air: aimed at a block it still goes.
-		if held := p.inventory.Held(); first && (throwable(held.Name) != "" || held.Name == nameBow || held.Name == nameCrossbow || held.Name == nameFishingRod) {
+		if held := p.inventory.Held(); first && (throwable(held.Name) != "" || held.Name == itemname.Bow || held.Name == itemname.Crossbow || held.Name == itemname.FishingRod) {
 			p.s.game.sys.UseItem(p, held)
 		}
 	}
@@ -164,7 +170,7 @@ func (p *Player) useItemOn(clicked cube.Pos, face int32, click mgl32.Vec3, first
 		return false
 	}
 	// BDS refuses every item's use on a block while the player's eyes are in powder snow.
-	if eyes, ok := r.Block(world.BlockAt(p.entity.Position()), 0); ok && p.s.reg.Blocks.Name(eyes) == namePowderSnow {
+	if eyes, ok := r.Block(world.BlockAt(p.entity.Position()), 0); ok && p.s.reg.Blocks.Name(eyes) == blockname.PowderSnow {
 		return false
 	}
 	if !p.useHeldOn(r, clicked, face, click, held) {
@@ -234,7 +240,7 @@ const snapFlags = 1<<0 | 1<<1 | 1<<8 | worldBuilderBlockFlag
 // So a sneaking player still strips a log, tills dirt, makes a path, shears a hive and
 // waxes copper.
 func (p *Player) usesBlockSneaking(held ItemStack) bool {
-	return held.Name == nameShears || held.Name == nameHoneycomb || p.s.axe(held.Name) || p.holdsHoe(held) || p.holdsTagged(held, tagShovel)
+	return held.Name == itemname.Shears || held.Name == itemname.Honeycomb || p.s.axe(held.Name) || p.holdsHoe(held) || p.holdsTagged(held, tagShovel)
 }
 
 // holdsTagged reports whether s is an item with the tag.
@@ -267,44 +273,44 @@ func (p *Player) useHeldOn(r *world.Region, clicked cube.Pos, face int32, click 
 // buckets, spawn eggs, entities placed as items, signs, beds and the like. ok is false
 // if held has no such use; used is whether it did something.
 func (p *Player) useSpecialOn(r *world.Region, clicked cube.Pos, face int32, click mgl32.Vec3, held ItemStack) (used, ok bool) {
-	if held.Name == nameFlintSteel {
+	if held.Name == itemname.FlintAndSteel {
 		return p.lightFire(r, clicked, face), true
 	}
-	if held.Name == nameFireworkRocket {
+	if held.Name == itemname.FireworkRocket {
 		p.useFireworkOn(r, clicked, click, held)
 		return true, true
 	}
-	if held.Name == brushItem {
+	if held.Name == itemname.Brush {
 		return p.useBrushOn(r, clicked, face), true
 	}
-	if held.Name == nameShears {
+	if held.Name == itemname.Shears {
 		return p.useShearsOn(r, clicked, face), true
 	}
 	if spawnEggMob(held.Name) != "" {
 		return p.useSpawnEgg(r, clicked, face, held), true
 	}
-	if held.Name == nameEnderEye {
+	if held.Name == itemname.EnderEye {
 		return p.useEnderEye(r, clicked), true
 	}
-	if held.Name == nameBoneMeal {
+	if held.Name == itemname.BoneMeal {
 		return p.useBoneMeal(r, clicked, click, held), true
 	}
 	if _, ok := bucketLiquids[held.Name]; ok {
 		return p.pourBucket(clicked, face, held), true
 	}
-	if held.Name == emptyBucket {
+	if held.Name == itemname.Bucket {
 		return p.fillBucket(clicked), true
 	}
 	if b, ok := mobBucketItem(held.Name); ok {
 		return p.pourMobBucket(clicked, face, held, b), true
 	}
-	if held.Name == namePowderSnowBucket {
+	if held.Name == itemname.PowderSnowBucket {
 		return p.pourPowderSnow(clicked, face), true
 	}
-	if held.Name == nameEndCrystalItem {
+	if held.Name == itemname.EndCrystal {
 		return p.placeEndCrystal(r, clicked), true
 	}
-	if held.Name == paintingID {
+	if held.Name == itemname.Painting {
 		return p.placePainting(r, clicked, face), true
 	}
 	if held.Name == armorStandID {
@@ -316,7 +322,7 @@ func (p *Player) useSpecialOn(r *world.Region, clicked cube.Pos, face int32, cli
 	if isBedItem(held.Name) {
 		return p.placeBed(r, clicked, face, held), true
 	}
-	if held.Name == bannerItem {
+	if held.Name == itemname.Banner {
 		return p.placeBanner(r, clicked, face, held), true
 	}
 	if isHangingSignName(held.Name) {
@@ -331,7 +337,7 @@ func (p *Player) useSpecialOn(r *world.Region, clicked cube.Pos, face int32, cli
 	if IsBoatItem(held.Name) {
 		return p.placeBoat(r, clicked, face, click, held), true
 	}
-	if held.Name == scaffoldingItem {
+	if held.Name == blockname.Scaffolding {
 		return p.placeScaffolding(r, clicked, face, click, held), true
 	}
 	return false, false
@@ -374,22 +380,22 @@ func (p *Player) placeHeld(r *world.Region, clicked cube.Pos, face int32, click 
 // Signs are not here: their block depends on the face clicked and their block
 // entities are not built. Banners place in banner.go.
 var plantedBlocks = map[string]string{
-	"minecraft:redstone":          "minecraft:redstone_wire",
-	"minecraft:repeater":          "minecraft:unpowered_repeater",
-	"minecraft:comparator":        "minecraft:unpowered_comparator",
-	"minecraft:string":            "minecraft:trip_wire",
-	"minecraft:sugar_cane":        "minecraft:reeds",
-	"minecraft:wheat_seeds":       "minecraft:wheat",
-	"minecraft:beetroot_seeds":    "minecraft:beetroot",
-	"minecraft:carrot":            "minecraft:carrots",
-	"minecraft:potato":            "minecraft:potatoes",
-	"minecraft:melon_seeds":       "minecraft:melon_stem",
-	"minecraft:pumpkin_seeds":     "minecraft:pumpkin_stem",
-	"minecraft:torchflower_seeds": "minecraft:torchflower_crop",
-	"minecraft:pitcher_pod":       "minecraft:pitcher_crop",
-	"minecraft:sweet_berries":     "minecraft:sweet_berry_bush",
-	"minecraft:glow_berries":      "minecraft:cave_vines",
-	"minecraft:cocoa_beans":       "minecraft:cocoa",
+	itemname.Redstone:         blockname.RedstoneWire,
+	itemname.Repeater:         blockname.UnpoweredRepeater,
+	itemname.Comparator:       blockname.UnpoweredComparator,
+	itemname.String:           blockname.TripWire,
+	itemname.SugarCane:        blockname.Reeds,
+	itemname.WheatSeeds:       blockname.Wheat,
+	itemname.BeetrootSeeds:    blockname.Beetroot,
+	itemname.Carrot:           blockname.Carrots,
+	itemname.Potato:           blockname.Potatoes,
+	itemname.MelonSeeds:       blockname.MelonStem,
+	itemname.PumpkinSeeds:     blockname.PumpkinStem,
+	itemname.TorchflowerSeeds: blockname.TorchflowerCrop,
+	itemname.PitcherPod:       blockname.PitcherCrop,
+	itemname.SweetBerries:     blockname.SweetBerryBush,
+	itemname.GlowBerries:      blockname.CaveVines,
+	itemname.CocoaBeans:       blockname.Cocoa,
 }
 
 // spawned notes an entity the player just placed: the region takes it in only when it runs
@@ -448,8 +454,8 @@ func (p *Player) itemBlock(s ItemStack) (uint32, bool) { return p.s.itemBlock(s)
 func (h *Host) itemBlock(s ItemStack) (uint32, bool) {
 	blocks := h.reg.Blocks
 	if s.Block != nil {
-		name, _ := s.Block["name"].(string)
-		states, _ := s.Block["states"].(map[string]any)
+		name, _ := s.Block[nbtkey.BlockName].(string)
+		states, _ := s.Block[nbtkey.States].(map[string]any)
 		if id, ok := blocks.StateID(name, states); ok {
 			return id, true
 		}
@@ -478,7 +484,7 @@ func (g *gameplay) replaceableIn(s *Host, r *world.Region, pos cube.Pos, b, bloc
 	if flowerBeds[name] && !g.replaceables[name] {
 		return flowerBedBuiltOver(blocks, b, block)
 	}
-	if name == nameSeaPickle {
+	if name == blockname.SeaPickle {
 		return seaPickleBuiltOver(blocks, b, block)
 	}
 	if isCandleBlock(name) {
@@ -487,7 +493,7 @@ func (g *gameplay) replaceableIn(s *Host, r *world.Region, pos cube.Pos, b, bloc
 	if !g.replaceables[name] || g.notReplacedBy[name][blocks.Name(block)] {
 		return false
 	}
-	if name == nameSnowLayer {
+	if name == blockname.SnowLayer {
 		return g.snowReplaceable(s, r, pos, b, block)
 	}
 	return true
@@ -495,9 +501,6 @@ func (g *gameplay) replaceableIn(s *Host, r *world.Region, pos cube.Pos, b, bloc
 
 // Snow layer states read by snowReplaceable.
 const (
-	nameSnowLayer    = "minecraft:snow_layer"
-	nameAir          = "minecraft:air"
-	stateSnowHeight  = "height"
 	snowHeightFilled = 7
 )
 
@@ -506,12 +509,12 @@ const (
 // only snow below its full height (8 layers, which looks like a snow block) is built over.
 func (g *gameplay) snowReplaceable(s *Host, r *world.Region, pos cube.Pos, b, block uint32) bool {
 	blocks := s.reg.Blocks
-	if blocks.Name(block) != nameSnowLayer && r != nil {
-		if covered, ok := r.Block(pos, 1); ok && blocks.Name(covered) != nameAir {
+	if blocks.Name(block) != blockname.SnowLayer && r != nil {
+		if covered, ok := r.Block(pos, 1); ok && blocks.Name(covered) != blockname.Air {
 			return g.replaceableIn(s, r, pos, covered, block)
 		}
 	}
-	h, _ := blocks.States(b)[stateSnowHeight].(int32)
+	h, _ := blocks.States(b)[statename.Height].(int32)
 	return h < snowHeightFilled
 }
 
@@ -658,15 +661,16 @@ func vanillaPlace(pl *Placement) bool {
 		}
 		if c := p.s.chestAt(r, pl.Pos); c != nil && c.shulker {
 			c.placedFrom(r, pl)
-		}
-		if dp, ok := DecoratedPotAt(r, pl.Pos); ok {
+		} else if dp, ok := DecoratedPotAt(r, pl.Pos); ok {
 			dp.placedFrom(pl)
+		} else {
+			p.s.placeBlockData(r, pl)
 		}
 		r.UpdateNeighbours(pl.Pos)
 	}
 	playSound(r, pl.Pos, p.s.blockSound(packet.SoundEventPlace, blockCenter(pl.Pos), pl.Block), nil)
 	p.s.postBlockGameEvent(r, gameEventBlockPlace, pl.Pos, p, pl.Block, true)
-	if p.s.reg.Blocks.Name(pl.Block) == nameRespawnAnchor {
+	if p.s.reg.Blocks.Name(pl.Block) == blockname.RespawnAnchor {
 		p.anchorPlaced(r, pl.Pos)
 	}
 	if !p.creative() {

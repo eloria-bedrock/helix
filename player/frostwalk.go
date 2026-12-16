@@ -6,10 +6,15 @@ import (
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/entity/behavior"
 	"github.com/helix-bedrock/helix-data/data"
-	"github.com/helix-bedrock/helix/frostedice"
+	"github.com/helix-bedrock/helix/block/frostedice"
 	"github.com/helix-bedrock/helix/mob"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/world/cube"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/blockname"
+	"github.com/helix-bedrock/helix-data/itemname"
+	"github.com/helix-bedrock/helix-data/statename"
 )
 
 // Frost Walker, matching BDS 1.26.70: boots with it freeze still water under a mob or player
@@ -27,7 +32,6 @@ import (
 
 const (
 	nameFrostedIce = frostedice.Name
-	nameIce        = "minecraft:ice"
 	// frostWalkMaxRadius is the largest radius, whatever the level.
 	frostWalkMaxRadius = 16
 	// frostWalkBaseRadius is added to the level.
@@ -106,20 +110,20 @@ func (s *Host) stillWater(b uint32) bool {
 	if s.reg.Blocks.Properties(b).Material != materialWater {
 		return false
 	}
-	depth, _ := s.reg.Blocks.States(b)["liquid_depth"].(int32)
+	depth, _ := s.reg.Blocks.States(b)[statename.LiquidDepth].(int32)
 	return depth == 0
 }
 
 // firstEnchantLevel is the level of the first enchantment id on s, ok false without it.
 func firstEnchantLevel(s ItemStack, id int16) (int16, bool) {
-	l, _ := unpacked(s.Tag["ench"]).([]any)
+	l, _ := unpacked(s.Tag[nbtkey.Ench]).([]any)
 	for _, x := range l {
 		e, ok := x.(map[string]any)
 		if !ok {
 			continue
 		}
-		if v, _ := e["id"].(int16); v == id {
-			lvl, _ := e["lvl"].(int16)
+		if v, _ := e[nbtkey.ID].(int16); v == id {
+			lvl, _ := e[nbtkey.EnchLevel].(int16)
 			return lvl, true
 		}
 	}
@@ -133,7 +137,7 @@ func (s *Host) CrackFrostedIce(r *world.Region, pos cube.Pos, block uint32) {
 	if !ok {
 		return
 	}
-	water, ok := s.reg.Blocks.Block(nameWater)
+	water, ok := s.reg.Blocks.Block(blockname.Water)
 	if !ok {
 		return
 	}
@@ -146,10 +150,10 @@ func (s *Host) CrackFrostedIce(r *world.Region, pos cube.Pos, block uint32) {
 // motion. ok is false when it leaves the usual air.
 func (p *Player) iceLeft(r *world.Region, pos cube.Pos, block uint32) (water uint32, ok bool) {
 	blocks := p.s.reg.Blocks
-	if name := blocks.Name(block); name != nameFrostedIce && name != nameIce || p.creative() {
+	if name := blocks.Name(block); name != nameFrostedIce && name != blockname.Ice || p.creative() {
 		return 0, false
 	}
-	if held := p.inventory.main[p.inventory.held]; held.Name != nameEnchBook && hasEnchant(held, enchantSilkTouch) {
+	if held := p.inventory.main[p.inventory.held]; held.Name != itemname.EnchantedBook && hasEnchant(held, enchantSilkTouch) {
 		return 0, false
 	}
 	if r.Dimension() == p.s.nether {
@@ -159,7 +163,7 @@ func (p *Player) iceLeft(r *world.Region, pos cube.Pos, block uint32) (water uin
 	if !ok || blocks.Properties(below).MaterialFlags&(data.MaterialLiquid|data.MaterialBlocksMotion) == 0 {
 		return 0, false
 	}
-	return blocks.Block(nameWater)
+	return blocks.Block(blockname.Water)
 }
 
 // tickFrostWalk is a player's Frost Walker. A spectator (by its own or the default game

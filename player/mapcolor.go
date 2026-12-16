@@ -8,9 +8,11 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/helix-bedrock/helix-data/data"
 	"github.com/helix-bedrock/helix-data/data/files"
-	"github.com/helix-bedrock/helix/blockuse"
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix-data/statename"
+	"github.com/helix-bedrock/helix/block/blockuse"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/worldgen/noise"
@@ -18,9 +20,8 @@ import (
 )
 
 // Map colours as BDS 1.26.60's map render reads them (MapItem render): each block's
-// minecraft:map_color component or BlockType colour, from helix-data's bds/map_colors.json,
-// times the biome tint its tint method names.
-const mapColoursFile = "bds/map_colors.json"
+// minecraft:map_color component or BlockType colour, from helix-data's map_colors table
+// (data.MapColors), times the biome tint its tint method names.
 
 // The tint methods, BDS's order.
 const (
@@ -81,35 +82,21 @@ type mapPalette struct {
 	swamp  *noise.SimplexOctaves
 }
 
-type mapColoursDoc struct {
-	Blocks map[string]struct {
-		Colour [4]float32 `json:"colour"`
-		Tint   uint8      `json:"tint"`
-		Top    *[4]float32
-		Side   *[4]float32
-		Bed    bool `json:"bed"`
-	} `json:"blocks"`
-}
-
 func byteColour(c [4]float32) mapColour {
 	return mapColour{c[0] / 255, c[1] / 255, c[2] / 255, c[3] / 255}
 }
 
 // loadMapPalette reads the map colours of the registry's blocks and the tints of its biomes.
 func loadMapPalette(reg *registry.Registry) (*mapPalette, error) {
-	raw, err := fs.ReadFile(files.Files(), mapColoursFile)
+	colours, err := data.MapColors()
 	if err != nil {
-		return nil, fmt.Errorf("player: map colours: %w", err)
-	}
-	var doc mapColoursDoc
-	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, fmt.Errorf("player: map colours: %w", err)
 	}
 	n := reg.Blocks.Count()
 	p := &mapPalette{states: make([]blockMapColour, n), water: make([]bool, n), biomes: map[int16]biomeTint{}}
 	for id := range uint32(n) {
 		p.water[id] = reg.Blocks.Properties(id).Material == registry.MaterialWater
-		e, ok := doc.Blocks[reg.Blocks.Name(id)]
+		e, ok := colours[reg.Blocks.Name(id)]
 		if !ok {
 			continue
 		}
@@ -299,7 +286,7 @@ func (s *Host) colourAt(r *world.Region, pos cube.Pos, state uint32) mapColour {
 	e := p.states[state]
 	switch {
 	case e.log:
-		if axis, _ := s.reg.Blocks.States(state)["pillar_axis"].(string); axis == "y" {
+		if axis, _ := s.reg.Blocks.States(state)[statename.PillarAxis].(string); axis == "y" {
 			return e.top
 		}
 		return e.side

@@ -7,32 +7,17 @@ import (
 
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/helix-data/data"
-	"github.com/helix-bedrock/helix/particle"
+	"github.com/helix-bedrock/helix/server/particle"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/redstone"
 	"github.com/helix-bedrock/world/cube"
-)
 
-// Blocks that sense something rather than take power.
-const (
-	nameObserver         = "minecraft:observer"
-	nameJukebox          = "minecraft:jukebox"
-	nameNote             = "minecraft:noteblock"
-	nameTarget           = "minecraft:target"
-	nameTrapped          = "minecraft:trapped_chest"
-	nameDripleaf         = "minecraft:big_dripleaf"
-	nameDaylight         = "minecraft:daylight_detector"
-	nameDaylightInverted = "minecraft:daylight_detector_inverted"
-	nameLightPlate       = "minecraft:light_weighted_pressure_plate"
-	nameHeavyPlate       = "minecraft:heavy_weighted_pressure_plate"
-	nameStonePlate       = "minecraft:stone_pressure_plate"
-	nameBlackstonePlate  = "minecraft:polished_blackstone_pressure_plate"
+	"github.com/helix-bedrock/helix-data/blockname"
+	"github.com/helix-bedrock/helix-data/statename"
+	"github.com/helix-bedrock/world/nbtkey"
 )
-
-// statePowered is an observer's state.
-const statePowered = "powered_bit"
 
 // EntityBoxFunc returns what plates see of an entity: its box, whether it is a mob, and
 // false if plates do not see it at all. Runs: owner of the entity's region.
@@ -91,17 +76,19 @@ type MovedShapeFunc func(r *world.Region, pos cube.Pos, block uint32) (lo, hi mg
 // time. Without it every moved block pushes as a whole block.
 func (t *Ticker) SetMovedShape(fn MovedShapeFunc) { t.movedShape.set(fn) }
 
-// StuckInFunc returns the block an entity is stuck in (an arrow or trident in a block), and
-// false if it is not stuck in one. Runs: owner of the entity's region.
-type StuckInFunc func(e *world.Entity) (cube.Pos, bool)
+// GroundFunc sets the on ground state of e if it is a projectile whose box touches lo..hi
+// (faces count), as BDS's piston sets its flag: off as the piston starts to retract, so a
+// stuck one flies for a tick and hits what it is in; on every tick the piston stays
+// extended. Runs: owner of the entity's region.
+type GroundFunc func(r *world.Region, e *world.Entity, lo, hi mgl32.Vec3, onGround bool)
 
-// SetStuckIn sets how pistons find entities stuck in the blocks they move, which go along
-// with their block. Call it before any player joins.
-func (t *Ticker) SetStuckIn(fn StuckInFunc) { t.stuckIn.set(fn) }
+// SetGround sets what pistons do to projectiles in their arm's block, at any time. Without
+// it they leave projectiles alone.
+func (t *Ticker) SetGround(fn GroundFunc) { t.ground.set(fn) }
 
 // observerFace is the way an observer looks.
 func observerFace(states map[string]any) redstone.Face {
-	v, _ := states[stateFacingNamed].(string)
+	v, _ := states[statename.MinecraftFacingDirection].(string)
 	switch v {
 	case "up":
 		return redstone.Up
@@ -120,7 +107,7 @@ func observerFace(states map[string]any) redstone.Face {
 // observerHeard has an observer react when the block it looks at changed.
 func (t *Ticker) observerHeard(r *world.Region, pos, from cube.Pos, block uint32) {
 	states := t.blocks.States(block)
-	if from != fromPos(toPos(pos).Side(observerFace(states))) || bitState(states, statePowered) {
+	if from != fromPos(toPos(pos).Side(observerFace(states))) || bitState(states, statename.PoweredBit) {
 		return
 	}
 	if t.circuitOf(r).sys.Component(toPos(pos), redstone.KindPulse) == nil || r.HasScheduledTick(pos, block) {
@@ -136,7 +123,7 @@ func (t *Ticker) observerTick(c *regionCircuit, pos cube.Pos, block uint32) {
 		c.r.ScheduleTick(pos, block, t.settings.Get().Observer.Retry, 0)
 		return
 	}
-	t.turnObserver(c, pos, block, !bitState(t.blocks.States(block), statePowered))
+	t.turnObserver(c, pos, block, !bitState(t.blocks.States(block), statename.PoweredBit))
 }
 
 // turnObserver sets an observer's state. Turning on gives one pulse and asks for the
@@ -146,7 +133,7 @@ func (t *Ticker) turnObserver(c *regionCircuit, pos cube.Pos, block uint32, on b
 	if comp == nil {
 		return
 	}
-	next := t.with(block, statePowered, flag(on))
+	next := t.with(block, statename.PoweredBit, flag(on))
 	t.setByCircuit(c, pos, next)
 	if !on {
 		return
@@ -188,11 +175,11 @@ type plateRule struct {
 func (t *Ticker) plateRuleOf(name string) plateRule {
 	conf := t.settings.Get()
 	switch name {
-	case nameLightPlate:
+	case blockname.LightWeightedPressurePlate:
 		return plateRule{weight: conf.Plate.LightWeight, wait: conf.Plate.WeightedDelay}
-	case nameHeavyPlate:
+	case blockname.HeavyWeightedPressurePlate:
 		return plateRule{weight: conf.Plate.HeavyWeight, wait: conf.Plate.WeightedDelay}
-	case nameStonePlate, nameBlackstonePlate:
+	case blockname.StonePressurePlate, blockname.PolishedBlackstonePressurePlate:
 		return plateRule{mobs: true, wait: conf.Plate.Delay}
 	}
 	return plateRule{wait: conf.Plate.Delay}
@@ -216,7 +203,7 @@ func (p plateRule) valueOf(power int32) int32 {
 
 // plateState is the power the plate in this state gives.
 func (t *Ticker) plateState(block uint32) int32 {
-	return t.plateRuleOf(t.blocks.Name(block)).signalOf(intState(t.blocks.States(block), stateSignal))
+	return t.plateRuleOf(t.blocks.Name(block)).signalOf(intState(t.blocks.States(block), statename.RedstoneSignal))
 }
 
 // plateSignal is the power a plate should give for what stands on it now.
@@ -247,7 +234,7 @@ func (t *Ticker) plateSignal(c *regionCircuit, pos cube.Pos, rule plateRule) int
 // updatePlate sets a plate's state, clicks if it went on or off, and while it gives
 // power has it look again later.
 func (t *Ticker) updatePlate(c *regionCircuit, pos cube.Pos, block uint32, rule plateRule, old, now int32) {
-	next := t.with(block, stateSignal, rule.valueOf(now))
+	next := t.with(block, statename.RedstoneSignal, rule.valueOf(now))
 	if next != block && c.r.SetBlock(pos, 0, next) {
 		c.r.UpdateNeighbours(pos)
 	}
@@ -291,7 +278,7 @@ func (t *Ticker) stepOn(c *regionCircuit, pos cube.Pos, block uint32) {
 		c.r.CancelTick(pos, block)
 		t.updatePlate(c, pos, block, rule, old, now)
 	default:
-		if c.r.SetBlock(pos, 0, t.with(block, stateSignal, rule.valueOf(now))) {
+		if c.r.SetBlock(pos, 0, t.with(block, statename.RedstoneSignal, rule.valueOf(now))) {
 			c.r.UpdateNeighbours(pos)
 		}
 	}
@@ -322,7 +309,7 @@ func (t *Ticker) entitiesOnPlates(c *regionCircuit) {
 					case kindButton:
 						t.arrowHitsButton(c, e, pos, b)
 					case kindTripWire:
-						if !bitState(t.blocks.States(b), statePowered) {
+						if !bitState(t.blocks.States(b), statename.PoweredBit) {
 							t.wireUpdate(c, pos, b)
 						}
 					}
@@ -352,8 +339,7 @@ func (t *Ticker) SetChestViewers(r *world.Region, pos cube.Pos, n int32) {
 
 // BDS's names in a note block's block entity.
 const (
-	noteEntityID = "Music"
-	noteTag      = "note"
+	noteTag = "note"
 )
 
 // BDS's numbers for a note block.
@@ -421,10 +407,10 @@ type noteEntity struct {
 func (e *noteEntity) SaveData(pos cube.Pos) map[string]any {
 	m := maps.Clone(e.saved)
 	if m == nil {
-		m = map[string]any{"isMovable": uint8(1)}
+		m = map[string]any{nbtkey.IsMovable: uint8(1)}
 	}
-	m["id"] = noteEntityID
-	m["x"], m["y"], m["z"] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
+	m[nbtkey.ID] = nbtkey.BlockEntityMusic
+	m[nbtkey.X], m[nbtkey.Y], m[nbtkey.Z] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
 	m[noteTag] = e.note
 	return m
 }
@@ -487,9 +473,6 @@ func (t *Ticker) playNote(r *world.Region, pos cube.Pos, note uint8) {
 // nameTNT is the block redstone lights.
 const nameTNT = "minecraft:tnt"
 
-// nameStructure is the structure block, run by redstone as BDS: on the rising edge of power.
-const nameStructure = "minecraft:structure_block"
-
 // SetPowerDripleaf sets what power reaching a big dripleaf does (as in BDS: a tilted
 // head goes back up). Call it before the world ticks.
 func (t *Ticker) SetPowerDripleaf(fn func(r *world.Region, pos cube.Pos)) { t.powerDripleaf = fn }
@@ -501,6 +484,13 @@ func (t *Ticker) Powered(r *world.Region, pos cube.Pos) bool { return t.Signal(r
 // Call it before the world ticks.
 func (t *Ticker) SetPowerStructure(fn func(r *world.Region, pos cube.Pos, on bool)) {
 	t.powerStructure = fn
+}
+
+// SetCommandBlocks sets what power reaching (on) or leaving (off) a command block does and
+// what its scheduled tick does: the circuit only reports power and passes the tick on, the
+// block entity decides. Call it before the world ticks.
+func (t *Ticker) SetCommandBlocks(power func(r *world.Region, pos cube.Pos, on bool), tick func(r *world.Region, pos cube.Pos, block uint32)) {
+	t.powerCommand, t.tickCommand = power, tick
 }
 
 // SetPowerTNT sets what power reaching a TNT block does. Call it before the world ticks.
@@ -530,7 +520,7 @@ func (t *Ticker) UseBlock(r *world.Region, pos cube.Pos, block uint32) bool {
 		t.playNote(r, pos, e.note)
 		return true
 	case kindDaylight:
-		next := choose(t.blocks.Name(block) == nameDaylight, nameDaylightInverted, nameDaylight)
+		next := choose(t.blocks.Name(block) == blockname.DaylightDetector, blockname.DaylightDetectorInverted, blockname.DaylightDetector)
 		if r.SetBlock(pos, 0, t.named(next, block)) {
 			r.UpdateNeighbours(pos)
 		}
@@ -559,3 +549,8 @@ func (t *Ticker) RedstoneTick(r *world.Region) bool {
 func (t *Ticker) Signal(r *world.Region, pos cube.Pos) int32 {
 	return int32(t.circuitOf(r).sys.Strength(toPos(pos)))
 }
+
+// IsComponent reports whether the block state is one redstone deals with: wire, torches,
+// repeaters, comparators, sources such as levers, buttons and plates, and the blocks power
+// works on such as lamps, pistons, doors, rails and note blocks. Runs: anywhere.
+func (t *Ticker) IsComponent(block uint32) bool { return t.isRedstone(block) }

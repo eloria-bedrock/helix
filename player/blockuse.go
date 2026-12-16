@@ -5,13 +5,12 @@ import (
 	"strings"
 
 	"github.com/go-gl/mathgl/mgl32"
-	"github.com/helix-bedrock/helix/blockuse"
+	"github.com/helix-bedrock/helix/block/blockuse"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/world/cube"
-)
 
-// bellBlock rings when clicked from the right side.
-const bellBlock = "minecraft:bell"
+	"github.com/helix-bedrock/helix-data/blockname"
+)
 
 // What the first click of a held use did, as BDS keeps it for the repeats: nothing yet, the
 // clicked block's own use, or a snapping block item placed (snapsWhenHeld).
@@ -64,7 +63,7 @@ func vanillaUseBlock(u *BlockUse) bool {
 	}
 	blocks := p.s.reg.Blocks
 	name := blocks.Name(u.Block)
-	if p.useGolemStatue(r, u) || p.useOnCopper(r, u) {
+	if p.useGolemStatue(r, u) || p.useOnCopper(r, u) || p.useCompassOnLodestone(r, u) {
 		return true
 	}
 	if b, ok := p.s.game.blocks.Get()[name].(Usable); ok {
@@ -82,46 +81,52 @@ func vanillaUseBlock(u *BlockUse) bool {
 	switch name {
 	case blockuse.Bed, blockuse.StrawBed:
 		return p.useBed(r, u)
-	case jukeboxBlock:
+	case blockname.Jukebox:
 		return p.useJukebox(r, u)
-	case nameCampfire, nameSoulCampfire:
+	case blockname.Campfire, blockname.SoulCampfire:
 		return p.useCampfire(r, u)
-	case frameBlock, glowFrameBlock:
+	case blockname.Frame, blockname.GlowFrame:
 		return p.useFrame(r, u)
-	case craftingTable:
+	case blockname.CraftingTable:
 		return p.useCraftingTable(r, u)
-	case smithingTable:
+	case blockname.SmithingTable:
 		return p.useSmithingTable(r, u)
-	case enchantingTable:
+	case blockname.EnchantingTable:
 		return p.useEnchantingTable(r, u)
-	case grindstone:
+	case blockname.Grindstone:
 		return p.useGrindstone(r, u)
-	case loomBlock:
+	case blockname.Loom:
 		return p.useLoom(r, u)
-	case stonecutterBlock:
+	case blockname.StonecutterBlock:
 		return p.useStonecutter(r, u)
-	case cartographyBlock:
+	case blockname.CartographyTable:
 		return p.useCartography(r, u)
-	case nameChiseledBookshelf:
+	case blockname.ChiseledBookshelf:
 		return p.useBookshelf(r, u)
-	case lecternBlock:
+	case blockname.Lectern:
 		return p.useLectern(r, u)
-	case nameBeacon:
+	case blockname.StructureBlock:
+		return p.useStructureBlock(r, u)
+	case blockname.CommandBlock, blockname.RepeatingCommandBlock, blockname.ChainCommandBlock:
+		return p.useCommandBlock(r, u)
+	case blockname.Beacon:
 		return p.useBeacon(r, u)
-	case nameCauldron:
+	case blockname.Cauldron:
 		return p.useCauldron(r, u)
-	case nameBeehive, nameBeeNest:
+	case blockname.Beehive, blockname.BeeNest:
 		return p.useBeehive(r, u)
 	case nameTurtleEgg:
 		return p.useTurtleEgg(r, u)
-	case nameCake:
+	case blockname.Cake:
 		return p.useCake(r, u)
-	case anvilBlock, anvilChipped, anvilDamaged, anvilDeprecated:
+	case blockname.Anvil, blockname.ChippedAnvil, blockname.DamagedAnvil, blockname.DeprecatedAnvil:
 		return p.useAnvil(r, u)
-	case flowerPotBlock:
+	case blockname.FlowerPot:
 		return p.useFlowerPot(r, u)
-	case decoratedPotBlock:
+	case blockname.DecoratedPot:
 		return p.useDecoratedPot(r, u)
+	case blockname.Vault:
+		return p.useVault(r, u)
 	}
 	if isSignBlock(name) {
 		return p.useSign(r, u)
@@ -138,7 +143,7 @@ func vanillaUseBlock(u *BlockUse) bool {
 	if !p.abilities.Flag(AbilityDoorsAndSwitches) {
 		return blockuse.Usable(blocks, u.Block)
 	}
-	if ring := p.s.circuits.RingBell; ring != nil && name == bellBlock {
+	if ring := p.s.circuits.RingBell; ring != nil && name == blockname.Bell {
 		return ring(r, u.Pos, u.Block, p.entity.Rotation().Yaw)
 	}
 	if use := p.s.circuits.Use; use != nil && use(r, u.Pos, u.Block) {

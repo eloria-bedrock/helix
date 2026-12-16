@@ -1,8 +1,9 @@
 package player
 
 import (
+	"github.com/helix-bedrock/helix-data/statename"
 	"github.com/helix-bedrock/helix/circuit"
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/world/mcdb"
@@ -84,7 +85,7 @@ var pistonArmShapes = [6][]registry.Box{
 // its block entity the arm has no boxes. A fully out arm, the usual case, returns the
 // shared boxes; a moving one makes new ones.
 func pistonArmBoxes(r *world.Region, pos cube.Pos, states map[string]any) []registry.Box {
-	f, _ := states[stateFacingDirection].(int32)
+	f, _ := states[statename.FacingDirection].(int32)
 	if f < 0 || int(f) >= len(pistonArmDirs) {
 		f = 0
 	}

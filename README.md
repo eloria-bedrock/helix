@@ -44,6 +44,9 @@ tick on many cores at once, so large servers stay smooth.
 go run ./command/cmd/helix
 ```
 
+Building a program, the options, working on the libraries and platform notes (Android) are in
+[`BUILDING.md`](BUILDING.md).
+
 Settings are in `server.properties`, written with the defaults if missing. The server opens the world
 in `worlds/Bedrock level`. Add `-testcmds` for stand-in
 commands while real ones are built: `/gamemode`, `/damageitem` (wear the held item, to try repairs),

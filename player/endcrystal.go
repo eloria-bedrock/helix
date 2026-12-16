@@ -11,6 +11,11 @@ import (
 	"github.com/helix-bedrock/world/chunk"
 	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/world/mcdb"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/blockname"
+
+	"github.com/helix-bedrock/helix-data/entityname"
 )
 
 // End crystals as BDS 1.26.60 runs them: the item's use on a block ,
@@ -19,10 +24,6 @@ import (
 // on_hurt -> explode power 6, no fire, breaking blocks only with mobGriefing, fuse 0).
 // The research note is private.
 const (
-	nameEndCrystalItem = "minecraft:end_crystal"
-	nameEnderCrystal   = "minecraft:ender_crystal"
-	nameObsidian       = "minecraft:obsidian"
-	nameBedrock        = "minecraft:bedrock"
 
 	// crystalSize is its collision box's width and height.
 	crystalSize = 2
@@ -51,7 +52,9 @@ func (c *EndCrystal) Entity() *world.Entity { return c.entity }
 // SpawnEndCrystal adds an end crystal with its feet at feet.
 func (s *Host) SpawnEndCrystal(d *world.Dimension, feet mgl32.Vec3) *EndCrystal {
 	c := &EndCrystal{s: s}
-	c.entity = d.AddEntity(c.config(itemUniqueIDBase|rand.Int64N(itemUniqueIDBase), s.runtimeIDs.Add(1), feet, world.Rotation{})) //nolint:gosec // an entity ID, not a secret
+	// Set before the entity goes live: its region may tick it before Add returns.
+	c.entity = d.NewEntity(c.config(itemUniqueIDBase|rand.Int64N(itemUniqueIDBase), s.runtimeIDs.Add(1), feet, world.Rotation{})) //nolint:gosec // an entity ID, not a secret
+	d.Add(c.entity)
 	return c
 }
 
@@ -71,7 +74,7 @@ func (c *EndCrystal) spawnPackets(e *world.Entity) []packet.Packet {
 		protocol.EntityDataKeyScale:  float32(1),
 	}
 	return []packet.Packet{&packet.AddActor{
-		EntityUniqueID: e.UniqueID(), EntityRuntimeID: e.RuntimeID(), EntityType: nameEnderCrystal,
+		EntityUniqueID: e.UniqueID(), EntityRuntimeID: e.RuntimeID(), EntityType: entityname.EnderCrystal,
 		Position: e.Position(), EntityMetadata: meta,
 	}}
 }
@@ -105,7 +108,7 @@ func (c *EndCrystal) tick(e *world.Entity) {
 	if below == blocks.Air() || here != blocks.Air() {
 		return
 	}
-	if fire, ok := blocks.Block(nameFire); ok && r.SetBlock(pos, 0, fire) {
+	if fire, ok := blocks.Block(blockname.Fire); ok && r.SetBlock(pos, 0, fire) {
 		r.UpdateNeighbours(pos)
 	}
 }
@@ -154,22 +157,22 @@ func (c *EndCrystal) saveEntity(e *world.Entity) (chunk.Entity, bool) {
 		data = map[string]any{}
 	}
 	pos, rot := e.Position(), e.Rotation()
-	data["identifier"] = nameEnderCrystal
-	data["Pos"] = []float32{pos[0], pos[1], pos[2]}
-	data["Motion"] = []float32{0, 0, 0}
-	data["Rotation"] = []float32{rot.Yaw, rot.Pitch}
+	data[nbtkey.Identifier] = entityname.EnderCrystal
+	data[nbtkey.Pos] = []float32{pos[0], pos[1], pos[2]}
+	data[nbtkey.Motion] = []float32{0, 0, 0}
+	data[nbtkey.Rotation] = []float32{rot.Yaw, rot.Pitch}
 	return chunk.Entity{ID: e.UniqueID(), Data: data}, true
 }
 
 // loadEndCrystal brings back a saved crystal; its beam target is kept as saved.
 func (s *Host) loadEndCrystal(r *world.Region, at mcdb.ChunkPos, saved chunk.Entity) bool {
-	pos, ok := floats(saved.Data["Pos"])
+	pos, ok := floats(saved.Data[nbtkey.Pos])
 	if !ok || len(pos) != 3 {
 		return false
 	}
 	c := &EndCrystal{s: s, saved: saved.Data}
 	var rot world.Rotation
-	if v, isList := floats(saved.Data["Rotation"]); isList && len(v) == 2 {
+	if v, isList := floats(saved.Data[nbtkey.Rotation]); isList && len(v) == 2 {
 		rot = world.Rotation{Yaw: v[0], Pitch: v[1], HeadYaw: v[0]}
 	}
 	c.entity = r.AddLoadedEntity(at, c.config(saved.ID, s.runtimeIDs.Add(1), mgl32.Vec3{pos[0], pos[1], pos[2]}, rot))
@@ -220,7 +223,7 @@ func (p *Player) useOnEndCrystal(d *protocol.UseItemOnEntityTransactionData) boo
 func (p *Player) placeEndCrystal(r *world.Region, clicked cube.Pos) bool {
 	blocks := p.s.reg.Blocks
 	b, _ := r.Block(clicked, 0)
-	if name := blocks.Name(b); name != nameObsidian && name != nameBedrock {
+	if name := blocks.Name(b); name != blockname.Obsidian && name != blockname.Bedrock {
 		return false
 	}
 	for dy := 1; dy <= crystalClearHeight; dy++ {

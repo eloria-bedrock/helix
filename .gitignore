@@ -38,3 +38,15 @@ Thumbs.db
 server.properties
 # /mobdebug dumps
 /mobdebug/
+
+# Memory watch dumps
+/memwatch/
+
+# Server operator list
+/permissions.json
+
+# Server structure files (local only)
+/structures/
+
+# Written by the load test server
+/debug/sim/permissions.json

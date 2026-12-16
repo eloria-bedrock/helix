@@ -84,6 +84,7 @@ func TestEveryEventFires(t *testing.T) {
 	must("OnItemBreak", OnItemBreak(ps, func(*ItemBreakEvent) { ran["OnItemBreak"]++ }, Normal))
 	must("OnItemDamage", OnItemDamage(ps, func(*ItemDamageEvent) { ran["OnItemDamage"]++ }, Normal))
 	must("OnItemDespawn", OnItemDespawn(ps, func(*ItemDespawnEvent) { ran["OnItemDespawn"]++ }, Normal))
+	must("OnEntityRemove", OnEntityRemove(ps, func(*EntityRemoveEvent) { ran["OnEntityRemove"]++ }, Normal))
 	must("OnItemDrop", OnItemDrop(ps, func(*ItemDropEvent) { ran["OnItemDrop"]++ }, Normal))
 	must("OnItemEat", OnItemEat(ps, func(*ItemEatEvent) { ran["OnItemEat"]++ }, Normal))
 	must("OnItemLoad", OnItemLoad(ps, func(*ItemLoadEvent) { ran["OnItemLoad"]++ }, Normal))
@@ -93,6 +94,7 @@ func TestEveryEventFires(t *testing.T) {
 	must("OnItemUse", OnItemUse(ps, func(*ItemUseEvent) { ran["OnItemUse"]++ }, Normal))
 	must("OnJoin", OnJoin(ps, func(*JoinEvent) { ran["OnJoin"]++ }, Normal))
 	must("OnJump", OnJump(ps, func(*JumpEvent) { ran["OnJump"]++ }, Normal))
+	must("OnPermission", OnPermission(ps, func(*PermissionEvent) { ran["OnPermission"]++ }, Normal))
 	must("OnKick", OnKick(ps, func(*KickEvent) { ran["OnKick"]++ }, Normal))
 	must("OnLeash", OnLeash(ps, func(*LeashEvent) { ran["OnLeash"]++ }, Normal))
 	must("OnLightningStrike", OnLightningStrike(ps, func(*LightningStrikeEvent) { ran["OnLightningStrike"]++ }, Normal))
@@ -126,6 +128,7 @@ func TestEveryEventFires(t *testing.T) {
 	must("OnTame", OnTame(ps, func(*TameEvent) { ran["OnTame"]++ }, Normal))
 	must("OnTeleport", OnTeleport(ps, func(*TeleportEvent) { ran["OnTeleport"]++ }, Normal))
 	must("OnThunderChange", OnThunderChange(ps, func(*ThunderChangeEvent) { ran["OnThunderChange"]++ }, Normal))
+	must("OnTickState", OnTickState(ps, func(*TickStateEvent) { ran["OnTickState"]++ }, Normal))
 	must("OnTimeSkip", OnTimeSkip(ps, func(*TimeSkipEvent) { ran["OnTimeSkip"]++ }, Normal))
 	must("OnTrade", OnTrade(ps, func(*TradeEvent) { ran["OnTrade"]++ }, Normal))
 	must("OnUnleash", OnUnleash(ps, func(*UnleashEvent) { ran["OnUnleash"]++ }, Normal))
@@ -168,6 +171,7 @@ func TestEveryEventFires(t *testing.T) {
 		g.furnaceBurnEv.fire(&FurnaceBurnEvent{})
 		g.furnaceSmeltEv.fire(&FurnaceSmeltEvent{})
 		g.gameModeEv.fire(&GameModeEvent{})
+		g.permissionEv.fire(&PermissionEvent{})
 		g.glideEv.fire(&GlideEvent{})
 		g.grindstoneEv.fire(&GrindstoneEvent{})
 		g.hitEv.fire(&HitEvent{})
@@ -219,9 +223,11 @@ func TestEveryEventFires(t *testing.T) {
 		g.projectileHitEv.fire(&ProjectileHitEvent{})
 		g.itemSpawnEv.fire(&ItemSpawnEvent{})
 		g.itemDespawnEv.fire(&ItemDespawnEvent{})
+		g.entityRemoveEv.fire(&EntityRemoveEvent{})
 		g.itemMergeEv.fire(&ItemMergeEvent{})
 		g.lightningEv.fire(&LightningStrikeEvent{})
 		g.timeSkipEv.fire(&TimeSkipEvent{})
+		g.tickStateEv.fire(&TickStateEvent{})
 		g.weatherEv.fire(&WeatherChangeEvent{})
 		g.thunderEv.fire(&ThunderChangeEvent{})
 		g.blockGrowEv.fire(&BlockGrowEvent{})
@@ -257,16 +263,16 @@ func TestEveryEventFires(t *testing.T) {
 		g.combustEv.fire(&CombustEvent{})
 	}
 	fire()
-	if len(ran) != 116 {
-		t.Errorf("%d events fired, want 116", len(ran))
+	if len(ran) != 119 {
+		t.Errorf("%d events fired, want 119", len(ran))
 	}
 	for name, n := range ran {
 		if n != 1 {
 			t.Errorf("%s: listener ran %d times, want 1", name, n)
 		}
 	}
-	if len(g.events) != 116 {
-		t.Errorf("%d event lists frozen, want 116", len(g.events))
+	if len(g.events) != 119 {
+		t.Errorf("%d event lists frozen, want 119", len(g.events))
 	}
 	s.h.owners.SetEnabled("test", false)
 	fire()
@@ -325,6 +331,7 @@ var _ = []Located{
 	(*EnchantEvent)(nil),
 	(*EnchantOptionsEvent)(nil),
 	(*EntityInteractEvent)(nil),
+	(*EntityRemoveEvent)(nil),
 	(*ExperienceEvent)(nil),
 	(*ExplosionEvent)(nil),
 	(*ExplosionHitEvent)(nil),

@@ -6,6 +6,9 @@ import (
 
 	"github.com/helix-bedrock/helix-data/data"
 	"github.com/helix-bedrock/world/cube"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/blockname"
 )
 
 // BreakInfo is what the break speed of a block is worked out from. The
@@ -82,7 +85,7 @@ func fatigueSpeed(_ *BreakInfo, amplifier int32, speed float32) float32 {
 	return float32(float64(speed) * math.Pow(0.30000001192092896, float64(amplifier+1)))
 }
 
-// mining is BDS's mining table (helix-data bds/mining.json) in the form
+// mining is BDS's mining table (helix-data's mining table of items.json) in the form
 // the tool rule reads.
 type mining struct {
 	tierTags []string
@@ -152,7 +155,7 @@ func (m *mining) toolSpeed(b *BreakInfo) float32 {
 		b.Harvest = b.Harvest || m.tierAllows(b.Name, it.Tier)
 		return it.Speed
 	case "sword":
-		b.Harvest = b.Harvest || b.Name == "minecraft:web" || m.hasTag(b.Name, m.sword.tag)
+		b.Harvest = b.Harvest || b.Name == blockname.Web || m.hasTag(b.Name, m.sword.tag)
 		switch {
 		case m.sword.speed15[b.Name]:
 			return 15
@@ -195,9 +198,9 @@ func (m *mining) tierAllows(block string, tier int) bool {
 
 // enchantLevels calls fn for each enchantment saved on s.
 func enchantLevels(s ItemStack, fn func(id, level int16)) {
-	for _, e := range compounds(s.Tag["ench"]) {
-		id, _ := e["id"].(int16)
-		lvl, _ := e["lvl"].(int16)
+	for _, e := range compounds(s.Tag[nbtkey.Ench]) {
+		id, _ := e[nbtkey.ID].(int16)
+		lvl, _ := e[nbtkey.EnchLevel].(int16)
 		fn(id, lvl)
 	}
 }

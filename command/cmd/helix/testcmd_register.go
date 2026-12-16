@@ -5,7 +5,7 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"github.com/helix-bedrock/helix/daytime"
+	"github.com/helix-bedrock/helix/game/daytime"
 
 	"github.com/helix-bedrock/helix"
 	"github.com/helix-bedrock/helix/command"
@@ -30,9 +30,12 @@ func number(name string) command.Arg  { return command.Param(name, int32(0)) }
 func decimal(name string) command.Arg { return command.Param(name, float32(0)) }
 func word(name string) command.Arg    { return command.Param(name, "") }
 
-// testCommand is a stand-in command: run gets the words of whichever form was typed.
-func testCommand(name, description string, forms []testForm, run testRun) (*command.Command, error) {
-	b := command.NewBuilder(name, description)
+// testCommand is a stand-in command: run gets the words of whichever form was typed. perm is
+// the command level a player needs to see and run it (command.Any for everyone,
+// command.GameDirectors for operators only): the command manager leaves it out of the list a
+// player below it gets and answers it as an unknown command, as BDS does for its op commands.
+func testCommand(name, description string, perm command.Permission, forms []testForm, run testRun) (*command.Command, error) {
+	b := command.NewBuilder(name, description).Permission(perm)
 	if len(forms) == 0 {
 		forms = []testForm{nil}
 	}
@@ -101,6 +104,7 @@ func registerTestCommands(setup *player.Setup, srv *atomic.Pointer[helix.Server]
 		}
 		return "/chesttest " + args[0]
 	}
+	// entry is one test command: its name and description, its forms and its body.
 	type entry struct {
 		name, description string
 		forms             []testForm
@@ -155,14 +159,6 @@ func registerTestCommands(setup *player.Setup, srv *atomic.Pointer[helix.Server]
 			}
 			return damageTest(p, args)
 		}},
-		{"optest", "Makes you an operator, or a member with off (test stand-in until there is an ops list).", []testForm{form(command.Choice("state", "off").AsOptional())}, func(p *player.Player, args []string) string {
-			if len(args) == 1 && args[0] == "off" {
-				p.SetPermission(player.PermissionMember)
-				return "You are a member now."
-			}
-			p.SetPermission(player.PermissionOperator)
-			return "You are an operator now."
-		}},
 		{tickSpeedCommand, "Sets the random tick speed until the server stops (BDS's default is 1).", []testForm{form(number("speed"))}, func(_ *player.Player, args []string) string {
 			if !registry() {
 				return ""
@@ -186,27 +182,6 @@ func registerTestCommands(setup *player.Setup, srv *atomic.Pointer[helix.Server]
 				return ""
 			}
 			return lightning(srv.Load(), p, args)
-		}},
-		{"mobdebug", "Watches mobs: (look at one), near [r], type <id> [r], list, level 1-3, pause, resume, step [n], dump, off.", []testForm{form(command.Choice("action", "list", "pause", "resume", "dump", "off").AsOptional()), form(command.Choice("count", "near", "step"), command.Opt("amount", float32(0))), form(command.Lit("level"), number("level")), form(command.Lit("type"), command.Param("type", command.EntityType("")), command.Opt("radius", float32(0)))}, func(p *player.Player, args []string) string {
-			if !registry() {
-				return ""
-			}
-			if !p.MobDebug(args) {
-				return "Could not reach your region."
-			}
-			return ""
-		}},
-		{mobGroupCommand, "Adds a component group to the mobs near you: <group> [radius], e.g. minecraft:can_break_doors.", []testForm{form(word("group"), command.Opt("radius", float32(0)))}, func(p *player.Player, args []string) string {
-			if !registry() {
-				return ""
-			}
-			return mobGroup(p, args)
-		}},
-		{mobEventCommand, "Runs an event of their own file on the mobs near you: <event> [radius], e.g. minecraft:oxidize_copper.", []testForm{form(word("event"), command.Opt("radius", float32(0)))}, func(p *player.Player, args []string) string {
-			if !registry() {
-				return ""
-			}
-			return mobEvent(p, args)
 		}},
 		{transformFastCommand, "Hurries the transforming mobs near you, such as a zombie villager being cured: [seconds left, default 5] [radius].", []testForm{form(command.Opt("seconds", float32(0)), command.Opt("radius", float32(0)))}, func(p *player.Player, args []string) string {
 			if !registry() {
@@ -234,11 +209,62 @@ func registerTestCommands(setup *player.Setup, srv *atomic.Pointer[helix.Server]
 		}},
 	}
 	for _, e := range entries {
-		c, err := testCommand(e.name, e.description, e.forms, e.run)
+		c, err := testCommand(e.name, e.description, command.Any, e.forms, e.run)
 		if err != nil {
 			return err
 		}
 		player.Commands(setup).Register(testOwner, c)
 	}
+	return nil
+}
+
+// toolOwner is the owner Helix's own operator tools are registered for.
+const toolOwner = "helix"
+
+// registerToolCommands puts Helix's own operator tools on the command manager, whatever
+// the -testcmds flag says: /debug (debug views), /tick (tick rate, freeze, step, sprint),
+// /nbt (saved data) and /remove (takes an entity out without a death), and the stick click that pins redstone panels. Only
+// operators see and run them. srv holds the server once it is built.
+func registerToolCommands(setup *player.Setup, srv *atomic.Pointer[helix.Server]) error {
+	if err := registerRedstonePinClick(setup); err != nil {
+		return err
+	}
+	registry := func() bool { return srv.Load() != nil }
+	entries := []struct {
+		name, description string
+		forms             []testForm
+		run               testRun
+	}{
+		{debugCommand, "Debug views drawn for you: <view> [radius|off], off, list, texttest, tab <tab> (mob info), colour <role> <colour>, pin, unpin [all], pins (redstone), light mode <mode>, spawns stats, group <group> [radius] (adds a component group to mobs near you), trace [action] (watches mobs: near [r], type <id> [r], list, level 1-3, pause, resume, step [n], dump, off), or nothing for the menu.", append([]testForm{form(), form(command.Lit("off")), form(command.Lit("list")), form(command.Lit("texttest")), form(command.Lit(debugLight), command.Lit("mode"), command.Choice("mode", player.LightModes()...)), debugWordsForm(debugSpawns, "stats"), form(command.Lit("tab"), command.Choice("tab", player.MobInfoTabs()...)), debugRedstoneColourForm(), debugWordsForm("pin"), debugWordsForm("unpin"), debugWordsForm("unpin", "all"), debugWordsForm("pins"), form(command.Choice("view", debugViewNames()...), command.Opt("radius", float32(0))), form(command.Choice("view", debugViewNames()...), command.Lit("off"))}, debugMobForms()...), func(p *player.Player, args []string) string {
+			if !registry() {
+				return ""
+			}
+			return debugRun(p, args)
+		}},
+		{tickCommand, "The world's ticks: query, rate <1-10000>, freeze, unfreeze, step [time|stop], sprint <time|stop>; a time is ticks (20, 20t), seconds (5s) or days (1d).", tickForms(), func(p *player.Player, args []string) string {
+			if !registry() {
+				return ""
+			}
+			return tickRun(p, args)
+		}},
+		{nbtCommand, "Shows saved NBT, like /data get: [hand|block|self] [path] [copy]; nothing for what you look at.", nbtForms(), func(p *player.Player, args []string) string {
+			if !registry() {
+				return ""
+			}
+			return nbtRun(p, args)
+		}},
+	}
+	for _, e := range entries {
+		c, err := testCommand(e.name, e.description, command.GameDirectors, e.forms, e.run)
+		if err != nil {
+			return err
+		}
+		player.Commands(setup).Register(toolOwner, c)
+	}
+	remove, err := command.Define(removeSpec())
+	if err != nil {
+		return fmt.Errorf("define /%s: %w", removeCommand, err)
+	}
+	player.Commands(setup).Register(toolOwner, remove)
 	return nil
 }

@@ -5,9 +5,12 @@ import (
 
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/helix-data/data"
-	"github.com/helix-bedrock/helix/direction"
+	"github.com/helix-bedrock/helix/game/direction"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
+
+	"github.com/helix-bedrock/helix-data/entityname"
+	"github.com/helix-bedrock/helix-data/itemname"
 )
 
 // Numbers of BDS 1.26.60's attack.
@@ -78,7 +81,7 @@ type AttackFunc func(p, target *Player) bool
 // of the hit.
 type KnockbackFunc func(target, attacker *Player, extra float32)
 
-// combatTable is helix-data's bds/item_combat.json by item name.
+// combatTable is helix-data's item_combat table of items.json by item name.
 type combatTable struct {
 	damage  map[string]int32
 	armor   map[string]data.ArmorValue
@@ -184,14 +187,14 @@ func vanillaAttack(p, target *Player) bool {
 		}
 	}
 	// The attacker's client has played the sound already.
-	playSound(r, p.eyeBlock(), soundEvent{name: sound, pos: p.entity.Position(), extra: -1, entity: "minecraft:player"}, p.viewer)
+	playSound(r, p.eyeBlock(), soundEvent{name: sound, pos: p.entity.Position(), extra: -1, entity: entityname.Player}, p.viewer)
 	p.flush()
 	return true
 }
 
 // hitWear is what one hit wears item by.
 func (g *gameplay) hitWear(item string) int32 {
-	if g.combat.wearOne[item] || item == nameMace {
+	if g.combat.wearOne[item] || item == itemname.Mace {
 		return hitWearWeapon
 	}
 	return hitWearDefault

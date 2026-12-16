@@ -5,29 +5,26 @@ import (
 	"math"
 
 	"github.com/helix-bedrock/helix-data/data"
-	"github.com/helix-bedrock/helix/plugin"
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix/server/plugin"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/blockname"
+
+	"github.com/helix-bedrock/helix-data/itemname"
+	"github.com/helix-bedrock/helix-data/statename"
 )
 
 // Banners as BDS 1.26.60 runs them (BannerBlockActor, BannerItem, BannerBlock). The research
 // note is private.
 const (
-	bannerItem     = "minecraft:banner"
-	standingBanner = "minecraft:standing_banner"
-	wallBanner     = "minecraft:wall_banner"
-	bannerEntityID = "Banner"
-	// The tags BDS saves a banner in, on the block entity and on the item.
-	bannerBaseTag     = "Base"
 	bannerTypeTag     = "Type"
 	bannerPatternsTag = "Patterns"
 	bannerPatternTag  = "Pattern"
 	bannerColorTag    = "Color"
-	// The states of the two blocks.
-	bannerRotationState = "ground_sign_direction"
-	bannerFacingState   = "facing_direction"
 	// bannerRotations is how many ways a standing banner turns.
 	bannerRotations = 16
 	// colorMask keeps an aux value to a colour.
@@ -163,11 +160,11 @@ type bannerEntity struct {
 func (e *bannerEntity) SaveData(pos cube.Pos) map[string]any {
 	m := maps.Clone(e.saved)
 	if m == nil {
-		m = map[string]any{"isMovable": uint8(1)}
+		m = map[string]any{nbtkey.IsMovable: uint8(1)}
 	}
-	m["id"] = bannerEntityID
-	m["x"], m["y"], m["z"] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
-	m[bannerBaseTag] = int32(e.Base)
+	m[nbtkey.ID] = nbtkey.BlockEntityBanner
+	m[nbtkey.X], m[nbtkey.Y], m[nbtkey.Z] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
+	m[nbtkey.Base] = int32(e.Base)
 	m[bannerTypeTag] = e.Type
 	delete(m, bannerPatternsTag)
 	if len(e.Patterns) > 0 {
@@ -224,11 +221,11 @@ func (t *BannerTable) readPatterns(v any, limit int) []BannerLayer {
 func (s *Host) loadBanner(saved map[string]any) *bannerEntity {
 	t := s.banners()
 	e := &bannerEntity{saved: maps.Clone(saved)}
-	base, _ := tagInt(saved, bannerBaseTag)
+	base, _ := tagInt(saved, nbtkey.Base)
 	e.Base = uint8(base) //nolint:gosec // BDS keeps the low byte
 	e.Type, _ = tagInt(saved, bannerTypeTag)
 	e.Patterns = t.readPatterns(saved[bannerPatternsTag], t.MaxPatterns)
-	for _, k := range [...]string{bannerBaseTag, bannerTypeTag, bannerPatternsTag} {
+	for _, k := range [...]string{nbtkey.Base, bannerTypeTag, bannerPatternsTag} {
 		delete(e.saved, k)
 	}
 	return e
@@ -239,7 +236,7 @@ func (s *Host) loadBanner(saved map[string]any) *bannerEntity {
 func (s *Host) bannerOf(item ItemStack) Banner {
 	t := s.banners()
 	b := Banner{Base: uint8(item.Meta) & colorMask} //nolint:gosec // masked to a colour
-	if base, ok := tagInt(item.Tag, bannerBaseTag); ok {
+	if base, ok := tagInt(item.Tag, nbtkey.Base); ok {
 		b.Base = uint8(base) //nolint:gosec // BDS keeps the low byte
 	}
 	b.Type, _ = tagInt(item.Tag, bannerTypeTag)
@@ -252,10 +249,10 @@ func (s *Host) bannerOf(item ItemStack) Banner {
 // isMovable and Base as its tag.
 func bannerItemOf(e *bannerEntity, pos cube.Pos) ItemStack {
 	tag := e.SaveData(pos)
-	for _, k := range [...]string{"x", "y", "z", "id", "isMovable", bannerBaseTag} {
+	for _, k := range [...]string{nbtkey.X, nbtkey.Y, nbtkey.Z, nbtkey.ID, nbtkey.IsMovable, nbtkey.Base} {
 		delete(tag, k)
 	}
-	it := ItemStack{Name: bannerItem, Count: 1, Meta: int16(e.Base)}
+	it := ItemStack{Name: itemname.Banner, Count: 1, Meta: int16(e.Base)}
 	if len(tag) > 0 {
 		it.Tag = tag
 	}
@@ -314,7 +311,7 @@ func bannerDrops(r *world.Region, pos cube.Pos, items []ItemStack) []ItemStack {
 		return items
 	}
 	for i := range items {
-		if items[i].Name == bannerItem {
+		if items[i].Name == itemname.Banner {
 			n := items[i].Count
 			items[i] = bannerItemOf(e, pos)
 			items[i].Count = n
@@ -324,7 +321,9 @@ func bannerDrops(r *world.Region, pos cube.Pos, items []ItemStack) []ItemStack {
 }
 
 // isBannerBlock reports whether a block is a banner.
-func isBannerBlock(name string) bool { return name == standingBanner || name == wallBanner }
+func isBannerBlock(name string) bool {
+	return name == blockname.StandingBanner || name == blockname.WallBanner
+}
 
 // bannerRotation is the way a standing banner placed by someone looking along yaw faces.
 func bannerRotation(yaw float32) int32 {
@@ -346,9 +345,9 @@ func (p *Player) placeBanner(r *world.Region, clicked cube.Pos, face int32, held
 	pos := clicked.Side(f)
 	var state uint32
 	if f == cube.FaceUp {
-		state, ok = blocks.StateID(standingBanner, map[string]any{bannerRotationState: bannerRotation(p.entity.Rotation().Yaw)})
+		state, ok = blocks.StateID(blockname.StandingBanner, map[string]any{statename.GroundSignDirection: bannerRotation(p.entity.Rotation().Yaw)})
 	} else {
-		state, ok = blocks.StateID(wallBanner, map[string]any{bannerFacingState: face})
+		state, ok = blocks.StateID(blockname.WallBanner, map[string]any{statename.FacingDirection: face})
 	}
 	if !ok {
 		return false

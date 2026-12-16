@@ -7,10 +7,12 @@ import (
 	"github.com/helix-bedrock/entity/behavior"
 	"github.com/helix-bedrock/entity/nav"
 	"github.com/helix-bedrock/entity/path"
-	"github.com/helix-bedrock/helix/blockuse"
-	"github.com/helix-bedrock/helix/village"
+	"github.com/helix-bedrock/helix/block/blockuse"
+	"github.com/helix-bedrock/helix/game/village"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/world/cube"
+
+	"github.com/helix-bedrock/helix-data/entityname"
 )
 
 // A mob with minecraft:dweller belongs to a village (package village): the hooks the
@@ -264,7 +266,7 @@ func (m *Mob) SetSleepCollider(w, h float32) {
 func (m *Mob) SetSleepYaw(yaw float32) { m.yaw, m.headYaw, m.bodyYaw = yaw, yaw, yaw }
 
 // HealOnWake heals what the mob is missing.
-func (m *Mob) HealOnWake() { m.health = m.maxHealth }
+func (m *Mob) HealOnWake() { m.hp.SetValue(m.hp.Max()) }
 
 // StandUpSpot is where the mob gets out of the bed at bed: the free spot next to either
 // half nearest to where it lay down from, with room for its feet and head on something
@@ -348,7 +350,7 @@ func (m *Mob) HasCeiling() bool { return m.Dimension() == dimensionNether }
 // ShelterTime is the time part of BDS's villager gate on move_indoors: true for a mob
 // that is not a villager, outside the overworld, or once the sky is dark.
 func (m *Mob) ShelterTime() bool {
-	if m.typ != "minecraft:villager" && m.typ != "minecraft:villager_v2" {
+	if m.typ != entityname.Villager && m.typ != entityname.VillagerV2 {
 		return true
 	}
 	if m.Dimension() != dimensionOverworld || m.v.r == nil {

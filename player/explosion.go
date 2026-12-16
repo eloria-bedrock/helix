@@ -6,12 +6,16 @@ import (
 	"math/rand/v2"
 
 	"github.com/go-gl/mathgl/mgl32"
-	"github.com/helix-bedrock/helix/loot"
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix/game/loot"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol/nbt"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
+
+	"github.com/helix-bedrock/helix-data/blockname"
+
+	"github.com/helix-bedrock/helix-data/itemname"
 )
 
 // BDS 1.26.60's numbers for an explosion.
@@ -51,10 +55,6 @@ const (
 	dropStackEvery = 6
 	// noResistance is the default maximum resistance.
 	noResistance = math.MaxFloat32
-
-	nameFire = "minecraft:fire"
-	// netherStar is the only item BDS's item table does not let explosions destroy.
-	netherStar = "minecraft:nether_star"
 
 	blastTagRadius = "radius"
 	blastTagX      = "originX"
@@ -121,8 +121,15 @@ type Explosion struct {
 	// Underwater says whether it counts as under water; nil works it out from Source or
 	// the liquid at Pos.
 	Underwater *bool
-	// MaxResistance caps what a block takes from a ray when there is a Source, at a fifth.
+	// MaxResistance caps what a block takes from a ray when there is a Source (or
+	// CapResistance is set), at a fifth.
 	MaxResistance float32
+	// CapResistance applies MaxResistance without a Source: a projectile's blast, whose
+	// source in BDS is the projectile itself.
+	CapResistance bool
+	// Spares, if set, names blocks the blast never breaks; they keep their full resistance,
+	// as BDS's block filter of a wither skull's blast.
+	Spares func(block string) bool
 	// DamageScale and KnockbackScale scale what entities get.
 	DamageScale, KnockbackScale float32
 	// FixedDamage, when HasFixedDamage is set, replaces the worked out damage.
@@ -389,11 +396,12 @@ func (s *Host) blastRay(r *world.Region, e *Explosion, dir mgl32.Vec3, seen map[
 			if !e.IgnoreResistance {
 				resistance = props.ExplosionResistance
 			}
-			if e.Source != nil {
+			spared := e.Spares != nil && e.Spares(blocks.Name(b))
+			if (e.Source != nil || e.CapResistance) && !spared {
 				resistance = min(resistance, e.MaxResistance/sourceCap)
 			}
 			left -= (resistance + resistanceAdd) * resistanceShare
-			add = left > 0
+			add = left > 0 && !spared
 		}
 		if _, dup := seen[pos]; add && !dup {
 			seen[pos] = struct{}{}
@@ -685,7 +693,7 @@ func (s *Host) blastDrops(r *world.Region, block uint32, radius float32, pos cub
 // lightBlast sets one in fireOdds of the air blocks in the blast on fire.
 func (s *Host) lightBlast(r *world.Region, blocks []cube.Pos) {
 	reg := s.reg.Blocks
-	fire, ok := reg.Block(nameFire)
+	fire, ok := reg.Block(blockname.Fire)
 	if !ok {
 		return
 	}
@@ -755,7 +763,7 @@ func (i *ItemActor) BlastBox() (lo, hi mgl32.Vec3, ok bool) {
 // BlastHit takes from the item's health, and it is gone at none left. An item that is
 // not explodable takes nothing.
 func (i *ItemActor) BlastHit(damage float32, _ DamageSource) {
-	if i.stack.Name == netherStar {
+	if i.stack.Name == itemname.NetherStar {
 		return
 	}
 	i.health -= int32(damage)

@@ -9,12 +9,14 @@ import (
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
+
+	"github.com/helix-bedrock/helix-data/entityname"
+
+	"github.com/helix-bedrock/helix-data/itemname"
 )
 
 // BDS 1.26.60's firework rockets (FireworksRocketActor, FireworksItem).
 const (
-	nameFireworkRocket = "minecraft:firework_rocket"
-	nameFireworksActor = "minecraft:fireworks_rocket"
 
 	// fireworkHalf is half of its 0.25 box.
 	fireworkHalf = 0.125
@@ -183,11 +185,13 @@ func (s *Host) LaunchFirework(d *world.Dimension, pos, dir mgl32.Vec3, item Item
 	f := &FireworkRocket{s: s, dir: dir, item: item, attached: attached, lifetime: fireworkLifetime(item)}
 	jitter := mgl32.Vec3{float32(rand.NormFloat64()), float32(rand.NormFloat64()), float32(rand.NormFloat64())} //nolint:gosec // a flight, not a secret
 	f.vel = jitter.Mul(fireworkJitter).Add(dir.Mul(fireworkThrust))
-	f.entity = d.AddEntity(world.EntityConfig{
+	// Set before the entity goes live: its region may tick it before Add returns.
+	f.entity = d.NewEntity(world.EntityConfig{
 		UniqueID: itemUniqueIDBase | rand.Int64N(itemUniqueIDBase), RuntimeID: s.runtimeIDs.Add(1), //nolint:gosec // an ID, not a secret
 		Pos: pos, Rot: flightRotation(f.vel),
 		Owner: f, Spawn: f.spawnPackets, Move: f.movePacket, Think: f.think, Input: f.tick,
 	})
+	d.Add(f.entity)
 	return f
 }
 
@@ -212,7 +216,7 @@ func (f *FireworkRocket) metadata() protocol.EntityMetadata {
 func (f *FireworkRocket) spawnPackets(e *world.Entity) []packet.Packet {
 	rot := e.Rotation()
 	return []packet.Packet{&packet.AddActor{
-		EntityUniqueID: e.UniqueID(), EntityRuntimeID: e.RuntimeID(), EntityType: nameFireworksActor,
+		EntityUniqueID: e.UniqueID(), EntityRuntimeID: e.RuntimeID(), EntityType: entityname.FireworksRocket,
 		Position: e.Position(), Velocity: f.vel, Pitch: rot.Pitch, Yaw: rot.Yaw, HeadYaw: rot.HeadYaw,
 		EntityMetadata: f.metadata(),
 	}}
@@ -413,7 +417,7 @@ func (p *Player) useUpHeld() {
 // dispenseFirework matches BDS: a rocket flying out of
 // the face, just outside it, with the dispenser's click. False if the item is not a rocket.
 func (s *Host) dispenseFirework(r *world.Region, pos cube.Pos, face cube.Face, at mgl32.Vec3, item ItemStack) bool {
-	if item.Name != nameFireworkRocket {
+	if item.Name != itemname.FireworkRocket {
 		return false
 	}
 	dir := faceVec(face)

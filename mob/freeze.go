@@ -3,8 +3,11 @@ package mob
 import (
 	"math"
 
+	"github.com/helix-bedrock/entity/attribute"
+
 	"github.com/helix-bedrock/entity/path"
 	"github.com/helix-bedrock/entity/state"
+	"github.com/helix-bedrock/helix-data/blockname"
 )
 
 // A mob freezing in powder snow, as BDS 1.26.70's freezing system (the same one as the
@@ -21,8 +24,8 @@ import (
 const (
 	markerFreezeImmune     = "minecraft:freezing_immune"
 	markerFreezeVulnerable = "minecraft:freezing_vulnerable"
-	// freezeModifier is the movement modifier's name.
-	freezeModifier = "Freeze effect"
+	// freezeModifierName is the movement modifier's name.
+	freezeModifierName = "Freeze effect"
 	// freezeSlow is the modifier per unit of strength.
 	freezeSlow = -0.05
 	// effectFreezing is the Freezing effect's ID.
@@ -66,10 +69,9 @@ func (m *Mob) freezeTick() {
 	}
 	if math.Abs(float64(m.freeze)) <= freezeEpsilon {
 		m.freeze = 0
-		m.removeSpeedModifier(freezeModifier)
+		m.speedAttr.RemoveModifier(freezeID)
 	} else {
-		m.removeSpeedModifier(freezeModifier)
-		m.addSpeedModifier(attrModifier{id: freezeModifier, op: modAdd, amount: m.freeze * freezeSlow})
+		m.speedAttr.PutModifier(attribute.Modifier{ID: freezeID, Name: freezeModifierName, Amount: m.freeze * freezeSlow, Operation: attribute.OperationAdd, Operand: attribute.OperandValue})
 	}
 	full := math.Abs(float64(m.freeze-1)) <= freezeEpsilon
 	if full && m.ticks%freezeHurtEvery == 0 {
@@ -85,7 +87,7 @@ func (m *Mob) freezeTick() {
 	m.SetFlag(state.FlagShaking, full || m.shakingComponent())
 	if m.Dead() && !full {
 		m.freeze = 0
-		m.removeSpeedModifier(freezeModifier)
+		m.speedAttr.RemoveModifier(freezeID)
 	}
 }
 
@@ -117,7 +119,7 @@ func (m *Mob) inPowderSnow() bool {
 	for x := floor32(box.Min.X + freezeInset); x <= floor32(box.Max.X-freezeInset); x++ {
 		for y := floor32(box.Min.Y + freezeInset); y <= floor32(box.Max.Y-freezeInset); y++ {
 			for z := floor32(box.Min.Z + freezeInset); z <= floor32(box.Max.Z-freezeInset); z++ {
-				if m.rt.Blocks.reg.Name(m.v.block(path.Pos{X: x, Y: y, Z: z}, 0)) == namePowderSnow {
+				if m.rt.Blocks.reg.Name(m.v.block(path.Pos{X: x, Y: y, Z: z}, 0)) == blockname.PowderSnow {
 					return true
 				}
 			}

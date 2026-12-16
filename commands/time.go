@@ -4,7 +4,7 @@ import (
 	"strconv"
 
 	"github.com/helix-bedrock/helix/command"
-	"github.com/helix-bedrock/helix/daytime"
+	"github.com/helix-bedrock/helix/game/daytime"
 	"github.com/helix-bedrock/helix/player"
 )
 
@@ -60,12 +60,12 @@ func (timeQueried) Options(command.Source) []string {
 
 // worldClock is the clock of the world the command runs in, with the host it belongs to.
 func worldClock(src command.Source, out *command.Output) (*player.Host, *daytime.Clock) {
-	p, ok := player.SourcePlayer(src)
-	if !ok || p.Host().Clock() == nil {
+	h, ok := player.SourceHost(src)
+	if !ok || h.Clock() == nil {
 		out.Fail("commands.generic.dimension.notFound")
 		return nil, nil
 	}
-	return p.Host(), p.Host().Clock()
+	return h, h.Clock()
 }
 
 // setTime sets the time and tells everyone online.

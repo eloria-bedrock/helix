@@ -10,6 +10,9 @@ import (
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/blockname"
 )
 
 // Conduits as BDS 1.26.70 runs them (the research note is private).
@@ -20,8 +23,6 @@ import (
 // for each full 7; all 42 make it hunt the monsters near it. On it gives Conduit Power to
 // the players in reach that are under water or in the rain.
 const (
-	nameConduit       = "minecraft:conduit"
-	conduitEntityID   = "Conduit"
 	conduitActiveTag  = "Active"
 	conduitTargetTag  = "Target"
 	conduitInterval   = 40
@@ -41,8 +42,8 @@ const (
 
 // conduitFrameBlocks are the blocks that count in a frame.
 var conduitFrameBlocks = map[string]bool{
-	"minecraft:prismarine": true, "minecraft:prismarine_bricks": true,
-	"minecraft:dark_prismarine": true, "minecraft:sea_lantern": true,
+	blockname.Prismarine: true, blockname.PrismarineBricks: true,
+	blockname.DarkPrismarine: true, blockname.SeaLantern: true,
 }
 
 // conduitFrame is the offsets of the frame: the outer rings of the 5x5 squares in the xy,
@@ -99,10 +100,10 @@ func (s *Host) loadConduit(saved map[string]any) *Conduit {
 func (c *Conduit) SaveData(pos cube.Pos) map[string]any {
 	m := maps.Clone(c.saved)
 	if m == nil {
-		m = map[string]any{"isMovable": uint8(1)}
+		m = map[string]any{nbtkey.IsMovable: uint8(1)}
 	}
-	m["id"] = conduitEntityID
-	m["x"], m["y"], m["z"] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
+	m[nbtkey.ID] = nbtkey.BlockEntityConduit
+	m[nbtkey.X], m[nbtkey.Y], m[nbtkey.Z] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
 	m[conduitTargetTag] = c.target
 	m[conduitActiveTag] = boolByte(c.active)
 	return m

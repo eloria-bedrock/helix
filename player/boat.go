@@ -14,6 +14,11 @@ import (
 	"github.com/helix-bedrock/world/chunk"
 	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/world/mcdb"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/entityname"
+
+	"github.com/helix-bedrock/helix-data/itemname"
 )
 
 // Boats and chest boats as BDS 1.26.60 runs them: the item places them, hits and
@@ -24,8 +29,6 @@ import (
 // player's; one no one steers moves by itself (boatphysics.go). Not built yet: lava
 // damage, pulling mobs in, dispensers placing boats, and the paddles other players see.
 const (
-	nameBoat      = "minecraft:boat"
-	nameChestBoat = "minecraft:chest_boat"
 
 	// boatWidth and boatHeight are collision_box.
 	boatWidth  = 1.4
@@ -61,9 +64,6 @@ const (
 	// boatTraceTicks is how long an empty boat's movement is logged at debug level after
 	// its driver gets out.
 	boatTraceTicks = 40
-
-	boatKeyVariant = "Variant"
-	boatKeyItems   = "Items"
 )
 
 // boatWoods are the boat items by their wood number, as BDS registers BoatItem and
@@ -77,9 +77,9 @@ func boatItemName(wood int32, chest bool) string {
 	}
 	if wood == woodBamboo {
 		if chest {
-			return "minecraft:bamboo_chest_raft"
+			return itemname.BambooChestRaft
 		}
-		return "minecraft:bamboo_raft"
+		return itemname.BambooRaft
 	}
 	if chest {
 		return "minecraft:" + boatWoods[wood] + "_chest_boat"
@@ -121,6 +121,8 @@ type Boat struct {
 	integrity          int32
 	// motion is its own movement while no one steers it (boatphysics.go).
 	motion boatMotion
+	// groups are its component groups the bubble columns change (boatbubble.go).
+	groups boatGroups
 	// near is scratch space for the players that push it.
 	near []*world.Entity
 	// lastEyes is the position the driver's client last sent; traceTicks counts down the
@@ -158,7 +160,9 @@ func (b *Boat) Driver() *Player {
 func (s *Host) SpawnBoat(d *world.Dimension, wood int32, chest bool, feet mgl32.Vec3, yaw float32) *Boat {
 	b := s.newBoat(wood, chest)
 	pos := feet.Add(mgl32.Vec3{0, boatHeightOffset, 0})
-	b.entity = d.AddEntity(b.config(itemUniqueIDBase|rand.Int64N(itemUniqueIDBase), s.runtimeIDs.Add(1), pos, world.Rotation{Yaw: yaw, HeadYaw: yaw})) //nolint:gosec // an entity ID, not a secret
+	// Set before the entity goes live: its region may tick it before Add returns.
+	b.entity = d.NewEntity(b.config(itemUniqueIDBase|rand.Int64N(itemUniqueIDBase), s.runtimeIDs.Add(1), pos, world.Rotation{Yaw: yaw, HeadYaw: yaw})) //nolint:gosec // an entity ID, not a secret
+	d.Add(b.entity)
 	return b
 }
 
@@ -206,9 +210,9 @@ func boatRideRules(wood int32, chest bool) *ride.Rules {
 
 func (b *Boat) id() string {
 	if b.chest != nil {
-		return nameChestBoat
+		return entityname.ChestBoat
 	}
-	return nameBoat
+	return entityname.Boat
 }
 
 func (b *Boat) config(uniqueID int64, runtimeID uint64, pos mgl32.Vec3, rot world.Rotation) world.EntityConfig {
@@ -226,7 +230,12 @@ func (b *Boat) spawnPackets(e *world.Entity) []packet.Packet {
 		protocol.EntityDataKeyWidth:   float32(boatWidth), protocol.EntityDataKeyHeight: float32(boatHeight),
 		protocol.EntityDataKeyScale:               float32(1),
 		protocol.EntityDataKeyStructuralIntegrity: b.integrity,
-		protocol.EntityDataKeyBuoyancyData:        boatBuoyancyData,
+	}
+	if data, ok := b.buoyancyData(); ok {
+		meta[protocol.EntityDataKeyBuoyancyData] = data
+	}
+	if f := b.flagsTwo(); f != 0 {
+		meta[protocol.EntityDataKeyFlagsTwo] = f
 	}
 	if b.chest != nil {
 		meta[protocol.EntityDataKeyContainerType] = b.chest.machine.window
@@ -287,6 +296,10 @@ func (b *Boat) tick(e *world.Entity) {
 		// input) starts from where the boat was then: applied once they get out, it would
 		// put the boat back there.
 		b.next = thought{}
+	}
+	b.bubbleColumns(r, e)
+	if b.gone {
+		return
 	}
 	changed := false
 	if b.hurtTime > 0 {
@@ -447,7 +460,8 @@ func (b *Boat) use(p *Player) {
 		p.openBoat(b)
 		return
 	}
-	if seatsHeld(b) {
+	// Sunk in a down column, it has no rideable until it leaves the column.
+	if b.groups.noRide || seatsHeld(b) {
 		return
 	}
 	mount(b, p)
@@ -589,14 +603,14 @@ func (b *Boat) saveEntity(e *world.Entity) (chunk.Entity, bool) {
 		data = map[string]any{}
 	}
 	pos, rot := e.Position(), e.Rotation()
-	data["identifier"] = b.id()
-	data["Pos"] = []float32{pos[0], pos[1], pos[2]}
-	data["Rotation"] = []float32{rot.Yaw, rot.Pitch}
-	data[boatKeyVariant] = b.wood
+	data[nbtkey.Identifier] = b.id()
+	data[nbtkey.Pos] = []float32{pos[0], pos[1], pos[2]}
+	data[nbtkey.Rotation] = []float32{rot.Yaw, rot.Pitch}
+	data[nbtkey.Variant] = b.wood
 	if b.name != "" {
-		data["CustomName"] = b.name
+		data[nbtkey.CustomName] = b.name
 	} else {
-		delete(data, "CustomName")
+		delete(data, nbtkey.CustomName)
 	}
 	if b.chest != nil {
 		items := []any{}
@@ -605,7 +619,7 @@ func (b *Boat) saveEntity(e *world.Entity) (chunk.Entity, bool) {
 				items = append(items, s.nbt(i, true))
 			}
 		}
-		data[boatKeyItems] = items
+		data[nbtkey.Items] = items
 	}
 	saveLinks(data, b)
 	return chunk.Entity{ID: e.UniqueID(), Data: data}, true
@@ -613,27 +627,27 @@ func (b *Boat) saveEntity(e *world.Entity) (chunk.Entity, bool) {
 
 // loadBoat brings back a saved boat or chest boat.
 func (s *Host) loadBoat(r *world.Region, at mcdb.ChunkPos, saved chunk.Entity, id string) bool {
-	pos, ok := floats(saved.Data["Pos"])
+	pos, ok := floats(saved.Data[nbtkey.Pos])
 	if !ok || len(pos) != 3 {
 		return false
 	}
-	wood, _ := saved.Data[boatKeyVariant].(int32)
-	b := s.newBoat(wood, id == nameChestBoat)
+	wood, _ := saved.Data[nbtkey.Variant].(int32)
+	b := s.newBoat(wood, id == entityname.ChestBoat)
 	b.saved = maps.Clone(saved.Data)
-	b.name, _ = saved.Data["CustomName"].(string)
+	b.name, _ = saved.Data[nbtkey.CustomName].(string)
 	b.awayIDs = loadLinks(saved.Data)
 	var rot world.Rotation
-	if v, isList := floats(saved.Data["Rotation"]); isList && len(v) == 2 {
+	if v, isList := floats(saved.Data[nbtkey.Rotation]); isList && len(v) == 2 {
 		rot = world.Rotation{Yaw: v[0], Pitch: v[1], HeadYaw: v[0]}
 	}
 	if b.chest != nil {
-		for _, item := range compounds(saved.Data[boatKeyItems]) {
-			slot, _ := item["Slot"].(uint8)
+		for _, item := range compounds(saved.Data[nbtkey.Items]) {
+			slot, _ := item[nbtkey.Slot].(uint8)
 			if int(slot) < b.chest.halfSize() {
 				b.chest.items[slot] = s.loadedItem(item)
 			}
 		}
-		delete(b.saved, boatKeyItems)
+		delete(b.saved, nbtkey.Items)
 	}
 	b.entity = r.AddLoadedEntity(at, b.config(saved.ID, s.runtimeIDs.Add(1), mgl32.Vec3{pos[0], pos[1], pos[2]}, rot))
 	return true

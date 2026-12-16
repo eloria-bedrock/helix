@@ -2,6 +2,7 @@ package player
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -14,6 +15,13 @@ import (
 	"github.com/helix-bedrock/world/chunk"
 	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/world/mcdb"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/blockname"
+
+	"github.com/helix-bedrock/helix-data/entityname"
+
+	"github.com/helix-bedrock/helix-data/itemname"
 )
 
 // Projectiles, from BDS 1.26.60's ProjectileSystem, ProjectileComponent and the
@@ -23,18 +31,14 @@ const (
 	nameEgg        = "minecraft:egg"
 	nameEnderPearl = "minecraft:ender_pearl"
 	nameArrow      = "minecraft:arrow"
-	nameBow        = "minecraft:bow"
 	// nameIceBall is both the item and the projectile it throws. Everything it does comes from
 	// its definitions, as it does on BDS: no freezing, no family it hurts more, no cooldown.
 	nameIceBall = "minecraft:ice_ball"
 
-	nameWater        = "minecraft:water"
-	nameFlowingWater = "minecraft:flowing_water"
-
 	// arrowGroupPlayer is the part of the arrow's definition a player's bow gives it.
 	arrowGroupPlayer = "minecraft:player_arrow"
 
-	// projectileLife is how many ticks one stuck in a block lasts.
+	// projectileLife is how many ticks one stuck in a block lasts; tridents stay.
 	projectileLife = 1200
 	// projectileSpread is what a gaussian on each axis counts for, times its uncertainty.
 	projectileSpread = 0.0075
@@ -89,6 +93,14 @@ const (
 
 	projectileFlags = 1<<protocol.EntityDataFlagHasGravity | 1<<protocol.EntityDataFlagHasCollision
 
+	// projectileKeyStuckTo is the block a stuck one is in, as BDS saves it; only while stuck.
+	projectileKeyStuckTo = "StuckToBlockPos"
+	// projectileKeyPlayer is BDS's "a player shot it" byte; projectileKeyCreative its
+	// "only creative players may take it" byte.
+	projectileKeyPlayer   = "player"
+	projectileKeyCreative = "isCreative"
+	// projectileKeyInGround, projectileKeyPickup and projectileKeyStuckAt are what Helix
+	// saved before it wrote BDS's keys: still read, never written.
 	projectileKeyInGround = "inGround"
 	projectileKeyPickup   = "pickup"
 	projectileKeyStuckAt  = "stuckAt"
@@ -113,6 +125,8 @@ type ProjectileSpec struct {
 	ID string
 	// Width and Height are its collision box.
 	Width, Height float32
+	// PushableByBlock is set when it has minecraft:pushable_by_block: pistons push it.
+	PushableByBlock bool
 	// Power is its speed when shot, in blocks a tick. Gravity is what it loses each tick;
 	// Inertia what is left of its speed each tick, LiquidInertia the same in water.
 	Power, Gravity, Inertia, LiquidInertia float32
@@ -369,6 +383,10 @@ const ticksPerShakeSecond = 20
 // projectileBounceAlways names should_bounce's value that turns it back.
 const projectileBounceNoDamage = "if_no_damage_dealt"
 
+// errNoProjectile is parseProjectileSpec's error for a definition without the projectile
+// component: the type is something else, such as a mob.
+var errNoProjectile = errors.New("no projectile component")
+
 // parseProjectileSpec reads a spec from a definition. group is the component group that
 // holds the component, empty for the definition's own components.
 func parseProjectileSpec(id, group string, definition []byte) (ProjectileSpec, error) {
@@ -381,7 +399,7 @@ func parseProjectileSpec(id, group string, definition []byte) (ProjectileSpec, e
 		raw, ok = d.Entity.Groups[group]["minecraft:projectile"]
 	}
 	if !ok {
-		return ProjectileSpec{}, fmt.Errorf("player: projectile %s: no component in group %q", id, group)
+		return ProjectileSpec{}, fmt.Errorf("player: projectile %s: group %q: %w", id, group, errNoProjectile)
 	}
 	var c projectileComponent
 	if err := json.Unmarshal(raw, &c); err != nil {
@@ -410,6 +428,7 @@ func parseProjectileSpec(id, group string, definition []byte) (ProjectileSpec, e
 		AngleOffset: c.AngleOffset, SplashPotion: c.OnHit.Thrown != nil, SplashRange: projectileSplashRange,
 		DouseFire: c.OnHit.Douse != nil,
 	}
+	_, s.PushableByBlock = d.Entity.Components["minecraft:pushable_by_block"]
 	if me := c.OnHit.MobEffect; me != nil {
 		for _, e := range me.Effects {
 			s.HitEffects = append(s.HitEffects, HitEffect{Name: e.Effect, Amplifier: e.Amplifier, Easy: e.Easy, Normal: e.Normal, Hard: e.Hard})
@@ -513,6 +532,11 @@ func (s *Host) projectileSpec(id, group string) (ProjectileSpec, bool) {
 		return ProjectileSpec{}, false
 	}
 	spec, err := parseProjectileSpec(id, group, t.Definition)
+	if errors.Is(err, errNoProjectile) {
+		// Not a projectile: remembered too, as isProjectile asks for every mob that loads.
+		s.projectileSpecs.Store(key, nil)
+		return ProjectileSpec{}, false
+	}
 	if err != nil {
 		s.log.Warn("no projectile", "err", err)
 		return ProjectileSpec{}, false
@@ -554,10 +578,10 @@ type Projectile struct {
 	stuck           bool
 	stuckAt         cube.Pos
 	shake           int32
-	// carried is how far a piston has moved it with its block since it left stuckAt, and
-	// carriedAt the stuckTicks of the last move; its block is moving until carried adds up.
-	carried   mgl32.Vec3
-	carriedAt int32
+	// loose is set for the one tick a stuck one flies after a piston pushed it or knocked it
+	// loose: it hits what it is in, then lies down again where a block holds it, with no
+	// landing (no shake or sound), as BDS's move puts its on ground flag back.
+	loose bool
 
 	// homing is set for a homing bullet, homeState where it is heading.
 	homing    bool
@@ -654,7 +678,9 @@ func (s *Host) newProjectile(spec ProjectileSpec, pos, dir mgl32.Vec3, speed flo
 // add puts the projectile from newProjectile in d, turned along its velocity.
 func (t *Projectile) add(d *world.Dimension) {
 	t.rot = flightRotation(t.vel)
-	t.entity = d.AddEntity(t.config(itemUniqueIDBase|rand.Int64N(itemUniqueIDBase), t.s.runtimeIDs.Add(1), t.start, t.rot)) //nolint:gosec // an ID, not a secret
+	// Set before the entity goes live: its region may tick it before Add returns.
+	t.entity = d.NewEntity(t.config(itemUniqueIDBase|rand.Int64N(itemUniqueIDBase), t.s.runtimeIDs.Add(1), t.start, t.rot)) //nolint:gosec // an ID, not a secret
+	d.Add(t.entity)
 }
 
 func (t *Projectile) config(uniqueID int64, runtimeID uint64, pos mgl32.Vec3, rot world.Rotation) world.EntityConfig {
@@ -816,6 +842,13 @@ func (t *Projectile) fly(r *world.Region, e *world.Entity) {
 	}
 	t.vel = t.vel.Mul(inertia)
 	t.vel[1] -= t.spec.Gravity
+	if t.loose {
+		t.loose = false
+		if at, held := t.holderAt(r, pos); held {
+			t.stuck, t.stuckAt, t.stuckTicks, t.vel = true, at, 0, mgl32.Vec3{}
+			e.Apply(world.Movement{Pos: pos, Rot: t.rot, OnGround: true, Tick: e.Tick()})
+		}
+	}
 }
 
 // sendFlags tells those who see it its flags.
@@ -843,7 +876,7 @@ func (t *Projectile) turn() {
 // inWater reports whether the block at pos holds water.
 func (s *Host) inWater(r *world.Region, pos mgl32.Vec3) bool {
 	b, ok := r.Block(world.BlockAt(pos), 0)
-	return ok && (s.reg.Blocks.Name(b) == nameWater || s.reg.Blocks.Name(b) == nameFlowingWater)
+	return ok && (s.reg.Blocks.Name(b) == blockname.Water || s.reg.Blocks.Name(b) == blockname.FlowingWater)
 }
 
 // checkSeparated is BDS's look for its owner: once its path grown by a block holds no part
@@ -955,7 +988,7 @@ func (t *Projectile) firstHit(r *world.Region, from, to mgl32.Vec3) (projectileH
 			hit.crystal = target
 		case *Projectile:
 			// Shulker bullets can hit each other, and both are destroyed.
-			if target == t || target.gone || t.spec.ID != shulkerBulletType || target.spec.ID != shulkerBulletType {
+			if target == t || target.gone || t.spec.ID != entityname.ShulkerBullet || target.spec.ID != entityname.ShulkerBullet {
 				continue
 			}
 			hit.bullet = target
@@ -1030,6 +1063,13 @@ func insideBox(p, lo, hi mgl32.Vec3) bool {
 // clipBlocks walks the blocks from from to to, and says how far along it first enters a
 // block's collision box, which block and which box. A block not loaded stops it.
 func (s *Host) clipBlocks(r *world.Region, from, to mgl32.Vec3) (float64, cube.Pos, mgl32.Vec3, mgl32.Vec3, bool) {
+	return clipShapes(r, from, to, projectileClipLimit, s.boxesAt)
+}
+
+// clipShapes walks at most limit blocks from from to to, and says how far along it first
+// enters one of the boxes shapes gives, which block and which box. A block not loaded stops
+// it.
+func clipShapes(r *world.Region, from, to mgl32.Vec3, limit int, shapes blockShapes) (float64, cube.Pos, mgl32.Vec3, mgl32.Vec3, bool) {
 	var pos, end, step [3]int
 	var next, delta [3]float64
 	for n := range 3 {
@@ -1044,7 +1084,7 @@ func (s *Host) clipBlocks(r *world.Region, from, to mgl32.Vec3) (float64, cube.P
 			next[n] = math.Inf(1)
 		}
 	}
-	for range projectileClipLimit {
+	for range limit {
 		at := cube.Pos{pos[0], pos[1], pos[2]}
 		b, ok := r.Block(at, 0)
 		if !ok {
@@ -1052,7 +1092,7 @@ func (s *Host) clipBlocks(r *world.Region, from, to mgl32.Vec3) (float64, cube.P
 		}
 		best, found := 2.0, false
 		var bestLo, bestHi mgl32.Vec3
-		for _, box := range s.boxesAt(r, at, b) {
+		for _, box := range shapes(r, at, b) {
 			lo := mgl32.Vec3{float32(at[0]) + box[0], float32(at[1]) + box[1], float32(at[2]) + box[2]}
 			hi := mgl32.Vec3{float32(at[0]) + box[3], float32(at[1]) + box[4], float32(at[2]) + box[5]}
 			if v, hits := segmentEntersBox(from, to, lo, hi); hits && v < best {
@@ -1083,12 +1123,12 @@ func (s *Host) clipBlocks(r *world.Region, from, to mgl32.Vec3) (float64, cube.P
 
 // amethystChimes are the blocks that chime when a projectile hits them.
 var amethystChimes = map[string]bool{
-	amethystBlock:                   true,
-	buddingAmethystBlock:            true,
-	"minecraft:amethyst_cluster":    true,
-	"minecraft:large_amethyst_bud":  true,
-	"minecraft:medium_amethyst_bud": true,
-	"minecraft:small_amethyst_bud":  true,
+	blockname.AmethystBlock:     true,
+	blockname.BuddingAmethyst:   true,
+	blockname.AmethystCluster:   true,
+	blockname.LargeAmethystBud:  true,
+	blockname.MediumAmethystBud: true,
+	blockname.SmallAmethystBud:  true,
 }
 
 // projectileHitBlock is what the block at pos does when anything BDS flies as a projectile
@@ -1102,7 +1142,7 @@ func (s *Host) projectileHitBlock(r *world.Region, pos cube.Pos, at mgl32.Vec3, 
 	if b, ok := r.Block(pos, 0); ok {
 		name := s.reg.Blocks.Name(b)
 		switch {
-		case name == bellBlock:
+		case name == blockname.Bell:
 			if ring := s.circuits.HitBell; ring != nil && !wind {
 				ring(r, pos, b)
 			}
@@ -1230,7 +1270,7 @@ func (t *Projectile) remove(e *world.Entity) {
 func (t *Projectile) stickIn(e *world.Entity, hit projectileHit) {
 	t.vel = mgl32.Vec3{}
 	t.stuck, t.stuckAt, t.stuckTicks, t.shake, t.critical = true, hit.block, 0, t.spec.ShakeTicks, false
-	t.carried = mgl32.Vec3{}
+	t.loose = false
 	t.stuckMoveDue = true
 	// BDS's on ground flag is what stuck is; its moves carry it to the client.
 	e.Apply(world.Movement{Pos: hit.pos, Rot: t.rot, OnGround: true, Tick: e.Tick()})
@@ -1238,22 +1278,20 @@ func (t *Projectile) stickIn(e *world.Entity, hit projectileHit) {
 }
 
 // tickStuck is a stuck one's tick: it falls again when its block no longer holds it, is
-// gone after projectileLife, and a player touching it may pick it up.
+// gone after projectileLife (a trident never is), and a player touching it may pick it up.
 func (t *Projectile) tickStuck(r *world.Region, e *world.Entity) {
 	pos := e.Position()
-	if t.carrying() {
-		t.stuckTicks++
-		return
-	}
-	t.settleCarry()
 	if !t.heldBy(r, pos) {
 		t.stuck, t.stuckTicks = false, 0
-		t.carried = mgl32.Vec3{}
 		e.Apply(world.Movement{Pos: pos, Rot: t.rot, Tick: e.Tick()})
 		return
 	}
-	t.stuckTicks++
-	if t.stuckTicks >= projectileLife {
+	if t.spec.ID == entityname.ThrownTrident {
+		// Measured on BDS 1.26.70: a stuck trident was still there after 1430 ticks, where an
+		// arrow goes after projectileLife. The count stops at the limit so it cannot wrap.
+		t.stuckTicks = min(t.stuckTicks+1, projectileLife)
+	} else if t.stuckTicks++; t.stuckTicks >= projectileLife {
+		t.s.entityRemoved(e, RemoveDespawned)
 		t.remove(e)
 		return
 	}
@@ -1273,45 +1311,84 @@ func (t *Projectile) tickStuck(r *world.Region, e *world.Entity) {
 	}
 }
 
-// carryWaitTicks is how long after a piston last moved it a stuck one still counts its block
-// as moving: the piston sets the block down on the tick after its last move, and the piston
-// and the projectile tick in either order within a tick.
-const carryWaitTicks = 2
-
-// StuckIn is the block a stuck arrow or trident is in, which pistons move it with. Runs:
-// owner of the entity's region.
-func (s *Host) StuckIn(e *world.Entity) (cube.Pos, bool) {
-	t, ok := e.Owner().(*Projectile)
-	if !ok || t.gone || !t.stuck {
-		return cube.Pos{}, false
-	}
-	return t.stuckAt, true
+// box is its collision box as pistons move it: an actor's box, standing on its position, so
+// a trident lying on the floor slides along it (BDS moves one so).
+func (t *Projectile) box(e *world.Entity) (lo, hi mgl32.Vec3) {
+	at, half := e.Position(), t.spec.Width/2
+	return mgl32.Vec3{at[0] - half, at[1], at[2] - half}, mgl32.Vec3{at[0] + half, at[1] + t.spec.Height, at[2] + half}
 }
 
-// pistonCarry moves a stuck one along with the block it is in, which a piston is moving.
-// While its block moves it stays stuck: BDS moves it with the block instead of letting it
-// fall. Once the block is set down it is stuck in the block's new place (settleCarry).
-func (t *Projectile) pistonCarry(e *world.Entity, by mgl32.Vec3) {
-	t.carried = t.carried.Add(by)
-	t.carriedAt = t.stuckTicks
-	e.Apply(world.Movement{Pos: e.Position().Add(by), Rot: t.rot, OnGround: true, Tick: e.Tick()})
-}
-
-// carrying reports whether a piston is still moving its block.
-func (t *Projectile) carrying() bool {
-	return t.carried != (mgl32.Vec3{}) && t.stuckTicks-t.carriedAt < carryWaitTicks
-}
-
-// settleCarry moves stuckAt to where its block went, rounded to whole blocks, and forgets the
-// carry; the held check then decides, as for any stuck one (a block broken mid-move is gone).
-func (t *Projectile) settleCarry() {
-	if t.carried == (mgl32.Vec3{}) || t.carrying() {
+// pistonPush moves it out of a piston's arm or a moved block, stopped by blocks, as BDS
+// moves any actor with minecraft:pushable_by_block. A stuck one stays stuck if a block
+// still holds it where it lands (a trident lying on the floor slides along it), else it
+// falls.
+func (t *Projectile) pistonPush(r *world.Region, e *world.Entity, by mgl32.Vec3) {
+	moved, ok := t.s.clipBoxMove(r, e, by)
+	if !ok {
 		return
 	}
-	for n := range 3 {
-		t.stuckAt[n] += int(math.Round(float64(t.carried[n])))
+	pos := e.Position().Add(moved)
+	wasStuck := t.stuck
+	if wasStuck {
+		// BDS's sideways move clears the on ground flag: it flies for a tick (see loose).
+		t.loosen()
 	}
-	t.carried = mgl32.Vec3{}
+	// Clients still see a stuck one on the ground, as in BDS: told it left the ground, a
+	// client flies it from rest and it sinks into its block until the next move. If no
+	// block holds it after its tick, the moves that follow tell them it falls.
+	e.Apply(world.Movement{Pos: pos, Rot: t.rot, OnGround: wasStuck, Tick: e.Tick()})
+}
+
+// loosen takes a stuck one off the ground for one tick of flight from rest (see loose).
+func (t *Projectile) loosen() {
+	t.stuck, t.stuckTicks, t.vel, t.loose, t.planned = false, 0, mgl32.Vec3{}, true, false
+}
+
+// holderAt finds a block whose collision box holds pos (faces count), looking first at the
+// block it is stuck in, then at the one pos is in and those around it.
+func (t *Projectile) holderAt(r *world.Region, pos mgl32.Vec3) (cube.Pos, bool) {
+	if t.heldIn(r, t.stuckAt, pos) {
+		return t.stuckAt, true
+	}
+	in := world.BlockAt(pos)
+	for _, d := range holderOrder {
+		if at := in.Add(d); t.heldIn(r, at, pos) {
+			return at, true
+		}
+	}
+	return cube.Pos{}, false
+}
+
+// holderOrder is where holderAt looks around the block a point is in: that block, the one
+// below (a projectile lying on the floor), then the sides and the one above.
+var holderOrder = [...]cube.Pos{{0, 0, 0}, {0, -1, 0}, {-1, 0, 0}, {1, 0, 0}, {0, 0, -1}, {0, 0, 1}, {0, 1, 0}}
+
+// PistonGround sets e on or off the ground if it is a projectile whose box touches lo..hi
+// (faces count), as BDS's piston sets its on ground flag. Off (a piston starting to retract):
+// a stuck one flies this tick, so one lying in a mob hits it. On (a piston staying
+// extended): a flying one stops, stuck where a block holds it, else it falls again on its
+// next tick, as BDS's next ground check finds nothing under it. Runs: owner of the entity's
+// region.
+func (s *Host) PistonGround(r *world.Region, e *world.Entity, lo, hi mgl32.Vec3, onGround bool) {
+	t, ok := e.Owner().(*Projectile)
+	if !ok || t.gone || t.stuck == onGround {
+		return
+	}
+	eLo, eHi := t.box(e)
+	if eHi[0] < lo[0] || eLo[0] > hi[0] || eHi[1] < lo[1] || eLo[1] > hi[1] || eHi[2] < lo[2] || eLo[2] > hi[2] {
+		return
+	}
+	pos := e.Position()
+	if onGround {
+		at, held := t.holderAt(r, pos)
+		if !held {
+			at = world.BlockAt(pos)
+		}
+		t.stuck, t.stuckAt, t.stuckTicks, t.vel, t.planned = true, at, 0, mgl32.Vec3{}, false
+	} else {
+		t.loosen()
+	}
+	e.Apply(world.Movement{Pos: pos, Rot: t.rot, OnGround: onGround, Tick: e.Tick()})
 }
 
 // arrowTouchReach is how far around a player's box it picks up arrows.
@@ -1319,12 +1396,20 @@ var arrowTouchReach = mgl32.Vec3{1, 0.5, 1}
 
 // heldBy reports whether its block still has a collision box where it sits.
 func (t *Projectile) heldBy(r *world.Region, pos mgl32.Vec3) bool {
-	b, ok := r.Block(t.stuckAt, 0)
-	if !ok {
+	if _, ok := r.Block(t.stuckAt, 0); !ok {
 		return true
 	}
-	for _, box := range t.s.boxesAt(r, t.stuckAt, b) {
-		at := t.stuckAt
+	return t.heldIn(r, t.stuckAt, pos)
+}
+
+// heldIn reports whether the block at at has a collision box holding pos; false when it is
+// not loaded.
+func (t *Projectile) heldIn(r *world.Region, at cube.Pos, pos mgl32.Vec3) bool {
+	b, ok := r.Block(at, 0)
+	if !ok {
+		return false
+	}
+	for _, box := range t.s.boxesAt(r, at, b) {
 		lo := mgl32.Vec3{float32(at[0]) + box[0], float32(at[1]) + box[1], float32(at[2]) + box[2]}
 		hi := mgl32.Vec3{float32(at[0]) + box[3], float32(at[1]) + box[4], float32(at[2]) + box[5]}
 		if insideBox(pos, lo, hi) {
@@ -1462,7 +1547,7 @@ func (t *Projectile) homeTarget(r *world.Region) (feet mgl32.Vec3, w, h float32,
 // home is the homing bullet's velocity for this tick; it reports false for any other
 // projectile.
 func (t *Projectile) home(r *world.Region, from mgl32.Vec3) bool {
-	if t.spec.ID != shulkerBulletType {
+	if t.spec.ID != entityname.ShulkerBullet {
 		return false
 	}
 	h := &t.homeState
@@ -1597,9 +1682,6 @@ func (t *Projectile) giveHitEffects(give func(ActiveEffect)) {
 	}
 }
 
-// shulkerBulletType is the projectile whose hits can make a shulker copy itself.
-const shulkerBulletType = "minecraft:shulker_bullet"
-
 // hitMob hurts a mob as hitPlayer hurts a player: the projectile's damage (a definition that
 // damages only one family damages only mobs of that family), with its shooter as the
 // attacker, which also pushes the mob away from the shooter. BDS's knockback along the flight
@@ -1629,7 +1711,7 @@ func (t *Projectile) hitMob(target *Mob) {
 	if hurt {
 		t.giveHitEffects(target.giveEffect)
 	}
-	if hurt && t.spec.ID == shulkerBulletType {
+	if hurt && t.spec.ID == entityname.ShulkerBullet {
 		target.m.ShulkerBulletHit()
 	}
 	if damage > 0 && !hurt && t.spec.Bounce {
@@ -1698,16 +1780,23 @@ func (t *Projectile) saveEntity(e *world.Entity) (chunk.Entity, bool) {
 		data = map[string]any{}
 	}
 	pos := e.Position()
-	data["identifier"] = t.spec.ID
-	data["Pos"] = []float32{pos[0], pos[1], pos[2]}
-	data["Motion"] = []float32{t.vel[0], t.vel[1], t.vel[2]}
-	data["Rotation"] = []float32{t.rot.Yaw, t.rot.Pitch}
-	var stuck uint8
+	data[nbtkey.Identifier] = t.spec.ID
+	data[nbtkey.Pos] = []float32{pos[0], pos[1], pos[2]}
+	data[nbtkey.Motion] = []float32{t.vel[0], t.vel[1], t.vel[2]}
+	data[nbtkey.Rotation] = []float32{t.rot.Yaw, t.rot.Pitch}
+	delete(data, projectileKeyInGround)
+	delete(data, projectileKeyPickup)
+	delete(data, projectileKeyStuckAt)
+	delete(data, projectileKeyStuckTo)
 	if t.stuck {
-		stuck = 1
+		data[projectileKeyStuckTo] = []int32{int32(t.stuckAt[0]), int32(t.stuckAt[1]), int32(t.stuckAt[2])} //nolint:gosec // block positions fit
 	}
-	data[projectileKeyInGround] = stuck
-	data[projectileKeyPickup] = uint8(t.pickup)
+	if t.owner != nil {
+		data[projectileKeyPlayer] = uint8(1)
+	} else if _, ok := data[projectileKeyPlayer]; !ok {
+		data[projectileKeyPlayer] = uint8(0)
+	}
+	data[projectileKeyCreative] = flagByte(t.pickup == arrowPickupCreative)
 	t.saveTrident(data)
 	if t.isPotion() {
 		data[projectileKeyPotion] = t.potion
@@ -1717,14 +1806,41 @@ func (t *Projectile) saveEntity(e *world.Entity) (chunk.Entity, bool) {
 	if t.climate != "" {
 		data[mobKeyProperties] = map[string]any{propClimate: t.climate}
 	}
-	data[projectileKeyStuckAt] = []int32{int32(t.stuckAt[0]), int32(t.stuckAt[1]), int32(t.stuckAt[2])} //nolint:gosec // block positions fit
 	return chunk.Entity{ID: e.UniqueID(), Data: data}, true
 }
 
-// isProjectile reports whether a saved entity's identifier is one this runs.
-func isProjectile(id string) bool {
-	return id == nameSnowball || id == nameEgg || id == nameEnderPearl || id == nameArrow || id == nameThrownTrident || id == nameWindChargeProjectile ||
-		id == nameIceBall || id == nameSplashPotion || id == nameLingeringPotion || id == nameXPBottle
+// savedCubePos reads a saved block position: a list of three ints, or an int array.
+func savedCubePos(v any) (cube.Pos, bool) {
+	switch l := v.(type) {
+	case []int32:
+		if len(l) == 3 {
+			return cube.Pos{int(l[0]), int(l[1]), int(l[2])}, true
+		}
+	case [3]int32:
+		return cube.Pos{int(l[0]), int(l[1]), int(l[2])}, true
+	}
+	return cube.Pos{}, false
+}
+
+// isProjectile reports whether the entity type id is a projectile: its definition has the
+// projectile component. Such a type is never a mob, so nothing can target or hurt it as one.
+// Runs: anywhere.
+func (s *Host) isProjectile(id string) bool {
+	_, ok := s.projectileSpec(id, "")
+	return ok
+}
+
+// savedAsMob reports a projectile's save that has a health attribute, which only mobs have.
+// Helix used to load skulls, fireballs and other projectiles it did not list as mobs, and
+// saved them back as ones.
+func savedAsMob(data map[string]any) bool {
+	l, _ := data[nbtkey.Attributes].([]any)
+	for _, a := range l {
+		if m, ok := a.(map[string]any); ok && m[nbtkey.Name] == attrHealthName {
+			return true
+		}
+	}
+	return false
 }
 
 // isPotion reports a thrown potion.
@@ -1733,9 +1849,13 @@ func (t *Projectile) isPotion() bool {
 }
 
 // loadProjectile brings back a saved one. Who shot it is not kept, so a bow's enchantments
-// and owner are gone, as they are for a pearl that lands after a restart.
+// and owner are gone, as they are for a pearl that lands after a restart. One that was saved
+// as a mob is dropped: its flight is lost, and it would hang where it is or go off there.
 func (s *Host) loadProjectile(r *world.Region, at mcdb.ChunkPos, saved chunk.Entity, id string) bool {
-	pos, ok := floats(saved.Data["Pos"])
+	if savedAsMob(saved.Data) {
+		return true
+	}
+	pos, ok := floats(saved.Data[nbtkey.Pos])
 	if !ok || len(pos) != 3 {
 		return false
 	}
@@ -1748,20 +1868,28 @@ func (s *Host) loadProjectile(r *world.Region, at mcdb.ChunkPos, saved chunk.Ent
 		return false
 	}
 	t := &Projectile{s: s, spec: spec, saved: saved.Data}
-	if v, isList := floats(saved.Data["Motion"]); isList && len(v) == 3 {
+	if v, isList := floats(saved.Data[nbtkey.Motion]); isList && len(v) == 3 {
 		t.vel = mgl32.Vec3{v[0], v[1], v[2]}
 	}
-	if v, isList := floats(saved.Data["Rotation"]); isList && len(v) == 2 {
+	if v, isList := floats(saved.Data[nbtkey.Rotation]); isList && len(v) == 2 {
 		t.rot = world.Rotation{Yaw: v[0], HeadYaw: v[0], Pitch: v[1]}
 	}
+	// BDS's keys: the block it is stuck in, and who may take it.
+	if at, ok := savedCubePos(saved.Data[projectileKeyStuckTo]); ok {
+		t.stuck, t.stuckAt = true, at
+	}
+	if v, isByte := saved.Data[projectileKeyCreative].(uint8); isByte && v != 0 {
+		t.pickup = arrowPickupCreative
+	}
+	// What Helix saved before.
 	if v, isByte := saved.Data[projectileKeyInGround].(uint8); isByte {
 		t.stuck = v != 0
 	}
 	if v, isByte := saved.Data[projectileKeyPickup].(uint8); isByte {
 		t.pickup = arrowPickup(v)
 	}
-	if v, isList := saved.Data[projectileKeyStuckAt].([]int32); isList && len(v) == 3 {
-		t.stuckAt = cube.Pos{int(v[0]), int(v[1]), int(v[2])}
+	if at, ok := savedCubePos(saved.Data[projectileKeyStuckAt]); ok {
+		t.stuckAt = at
 	}
 	t.loadTrident(saved.Data)
 	if v, isShort := saved.Data[projectileKeyPotion].(int16); isShort {
@@ -1782,12 +1910,12 @@ func throwable(item string) string {
 	switch item {
 	case nameSnowball, nameEgg, nameEnderPearl, nameIceBall:
 		return item
-	case nameBrownEgg, nameBlueEgg:
+	case itemname.BrownEgg, itemname.BlueEgg:
 		return nameEgg
-	case nameWindCharge:
-		return nameWindChargeProjectile
-	case nameXPBottleItem:
-		return nameXPBottle
+	case itemname.WindCharge:
+		return entityname.WindChargeProjectile
+	case itemname.ExperienceBottle:
+		return entityname.XpBottle
 	case nameSplashPotion, nameLingeringPotion:
 		return item
 	}
@@ -1840,7 +1968,7 @@ func (p *Player) throwItem(held ItemStack) bool {
 		p.StartCooldown(category, ticks)
 	}
 	// BDS's throwable items (the like) play it at the drop attach point.
-	playSound(r, p.eyeBlock(), soundEvent{name: packet.SoundEventThrow, pos: p.AttachPos(AttachDrop), extra: -1, entity: "minecraft:player"}, nil)
+	playSound(r, p.eyeBlock(), soundEvent{name: packet.SoundEventThrow, pos: p.AttachPos(AttachDrop), extra: -1, entity: entityname.Player}, nil)
 	if !p.creative() {
 		p.useHeld()
 	}
@@ -1943,7 +2071,7 @@ func (p *Player) releaseBow(held ItemStack, pulled int32) {
 		return
 	}
 	// BDS's bow plays it at the weapon attach point.
-	playSound(r, p.eyeBlock(), soundEvent{name: packet.SoundEventBow, pos: p.AttachPos(AttachWeapon), extra: -1, entity: "minecraft:player"}, nil)
+	playSound(r, p.eyeBlock(), soundEvent{name: packet.SoundEventBow, pos: p.AttachPos(AttachWeapon), extra: -1, entity: entityname.Player}, nil)
 	if creative {
 		return
 	}
@@ -2026,7 +2154,12 @@ func (t *Projectile) hitExplode(r *world.Region, at mgl32.Vec3) {
 		ToggleBlocks: b.TogglesBlocks, NegatesFallDamage: b.NegatesFallDamage,
 	}
 	if b.MaxResistance > 0 {
-		ex.MaxResistance = b.MaxResistance
+		// BDS's blast source is the projectile, so its cap applies.
+		ex.MaxResistance, ex.CapResistance = b.MaxResistance, true
+	}
+	if t.spec.ID == entityname.WitherSkull || t.spec.ID == entityname.WitherSkullDangerous {
+		// A wither skull's blast never breaks the blocks a wither never breaks.
+		ex.Spares = witherSpares
 	}
 	if ex.Sound == "" {
 		ex.Sound = packet.SoundEventExplode

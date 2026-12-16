@@ -5,8 +5,11 @@ import (
 	"math/rand/v2"
 	"slices"
 
+	"github.com/helix-bedrock/entity/attribute"
+
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/entity/behavior"
+	"github.com/helix-bedrock/helix-data/itemname"
 	"github.com/helix-bedrock/helix/effect"
 	"github.com/helix-bedrock/helix/mob"
 	"github.com/helix-bedrock/helix/world"
@@ -180,8 +183,11 @@ func (o *Mob) effectsRedefined(old, now *map[int32]*Effect) {
 		if was.MobRemoved != nil {
 			was.MobRemoved(o)
 		}
-		if hasSpeedModifier(was) {
-			o.m.SetEffectSpeed(was.Name, 0)
+		if mod, ok := speedModifierOf(was); ok {
+			o.m.SetEffectSpeed(mod.ID, mod.Name, 0)
+		}
+		if a := o.m.AttributeInstance(mob.AttrAttackDamage); a != nil {
+			putAttackModifiers(a, was, 0, false)
 		}
 		if is == nil {
 			o.removeEffect(e.ID)
@@ -226,12 +232,12 @@ func (o *Mob) tickEffects() {
 func (o *Mob) effectsChanged() {
 	l := *o.m.Effects()
 	for _, def := range o.s.game.effects.Get() {
-		amount := mobSpeedModifier(def, l)
-		if amount != 0 || hasSpeedModifier(def) {
-			o.m.SetEffectSpeed(def.Name, amount)
+		if mod, ok := speedModifierOf(def); ok {
+			o.m.SetEffectSpeed(mod.ID, mod.Name, mobSpeedModifier(def, l))
 		}
 	}
 	o.m.SetHealthBoost(mobHealthBoost(o.s.game.effects.Get(), l))
+	o.effectAttackModifiers(l)
 	_, invisible := l.Get(EffectInvisibility)
 	o.m.SetFlag(protocol.EntityDataFlagInvisible, invisible)
 	o.FlagsChanged(o.m)
@@ -255,14 +261,44 @@ func mobHealthBoost(effects map[int32]*Effect, l effect.List) float32 {
 	return v
 }
 
-// hasSpeedModifier reports whether the effect changes movement.
-func hasSpeedModifier(def *Effect) bool {
-	for _, mod := range def.Modifiers {
-		if mod.Attribute == attrMovementName && !mod.OnMax {
-			return true
+// putAttackModifiers puts def's attack damage modifiers on a at amplifier amp while on, or
+// takes them off. A modifier already there as it should be is left alone.
+func putAttackModifiers(a *attribute.Instance, def *Effect, amp int32, on bool) {
+	for k, mod := range def.Modifiers {
+		if mod.Attribute != attrAttackDamageName {
+			continue
+		}
+		if on {
+			a.PutModifier(effectAttributeModifier(def, k, amp))
+		} else {
+			a.RemoveModifier(effectModifierID(def, k))
 		}
 	}
-	return false
+}
+
+// speedModifierOf is the effect's first modifier on the movement value, with its ID made
+// when the effect gives none; false when the effect does not change movement.
+func speedModifierOf(def *Effect) (EffectModifier, bool) {
+	for i, mod := range def.Modifiers {
+		if mod.Attribute == attrMovementName && !mod.OnMax {
+			mod.ID = effectModifierID(def, i)
+			return mod, true
+		}
+	}
+	return EffectModifier{}, false
+}
+
+// effectModifierID is the UUID of def's i-th modifier: its own, else one made from the
+// effect's ID and i under Helix's prefix, so a plugin's effect gets a stable one per
+// modifier.
+func effectModifierID(def *Effect, i int) attribute.UUID {
+	if id := def.Modifiers[i].ID; id != (attribute.UUID{}) {
+		return id
+	}
+	id := attribute.MustUUID("48454C49-5800-4000-8001-000000000000")
+	id[10], id[11], id[12], id[13] = byte(def.ID>>24), byte(def.ID>>16), byte(def.ID>>8), byte(def.ID)
+	id[15] = byte(i)
+	return id
 }
 
 // mobSpeedModifier is the effect's multiply total movement modifier while the mob has
@@ -290,11 +326,14 @@ func (o *Mob) loadEffects(data map[string]any) {
 	*o.m.Effects() = effect.Load(data)
 	l := *o.m.Effects()
 	for _, def := range o.s.game.effects.Get() {
-		if amount := mobSpeedModifier(def, l); amount != 0 {
-			o.m.SetEffectSpeed(def.Name, amount)
+		if mod, ok := speedModifierOf(def); ok {
+			if amount := mobSpeedModifier(def, l); amount != 0 {
+				o.m.SetEffectSpeed(mod.ID, mod.Name, amount)
+			}
 		}
 	}
 	o.m.SetHealthBoost(mobHealthBoost(o.s.game.effects.Get(), l))
+	o.effectAttackModifiers(l)
 	if _, ok := l.Get(EffectInvisibility); ok {
 		o.m.SetFlag(protocol.EntityDataFlagInvisible, true)
 	}
@@ -534,30 +573,61 @@ func (o *Mob) effectResist(v float32, c DamageCause) float32 {
 	return v
 }
 
-// meleeDamage is the mob's hit on target, as BDS works out a mob's
-// attack damage: its attack damage, the held item's attack damage, the held item's melee
-// enchantments summed and rounded down, then its effects' Attack hooks (Strength,
-// Weakness), as they change a player's. BDS does not wear the held item when a mob hits:
-// it wears a copy and keeps the item as it was.
+// meleeDamage is the mob's hit on target, as BDS works out a mob's attack damage
+// (helix-memory research note attributes-modifiers, section 6.2): its attack damage
+// attribute's value, then its effects' Attack hooks (Strength, then Weakness), then, with a
+// held item, the item's attack damage and its melee enchantments summed and rounded down.
+// The item comes after the effects, unlike a player's hit. BDS does not wear the held item
+// when a mob hits: it wears a copy and keeps the item as it was.
 func (o *Mob) meleeDamage(target Living) float32 {
-	v := o.m.MeleeDamage()
+	v := o.effectAttack(o.m.MeleeDamage())
 	if held := o.items.stacks[mob.EquipMainhand]; !held.Empty() && o.s.game != nil {
 		g := o.s.game
-		v += float32(g.combat.damage[held.Name])
 		var melee float32
 		enchantLevels(held, func(id, level int16) {
 			if e, ok := g.enchant(id); ok && e.Melee != nil {
 				melee += e.Melee(nil, level, target)
 			}
 		})
-		v += float32(math.Floor(float64(melee)))
+		v += float32(math.Floor(float64(melee + float32(g.combat.damage[held.Name]))))
 	}
-	for _, e := range *o.m.Effects() {
+	return v
+}
+
+// effectAttack runs the Attack hooks of the mob's effects on v: Strength first, then
+// Weakness, as BDS runs them, then any other effect with one in the mob's list order.
+func (o *Mob) effectAttack(v float32) float32 {
+	l := o.m.Effects()
+	for _, id := range [...]int32{EffectStrength, EffectWeakness} {
+		if amp, ok := l.Amplifier(id); ok {
+			if def, ok := o.effectDef(id); ok && def.Attack != nil {
+				v = def.Attack(amp, v)
+			}
+		}
+	}
+	for _, e := range *l {
+		if e.ID == EffectStrength || e.ID == EffectWeakness {
+			continue
+		}
 		if def, ok := o.effectDef(e.ID); ok && def.Attack != nil {
 			v = def.Attack(e.Amplifier, v)
 		}
 	}
 	return v
+}
+
+// effectAttackModifiers puts the attack damage modifiers of the effects in l on the mob's
+// attack damage and takes off those of effects it does not have, as BDS adds Strength's and
+// Weakness's to a mob's attack damage. A mob without the attack component has none.
+func (o *Mob) effectAttackModifiers(l effect.List) {
+	a := o.m.AttributeInstance(mob.AttrAttackDamage)
+	if a == nil {
+		return
+	}
+	for _, def := range o.s.game.effects.Get() {
+		amp, on := l.Amplifier(def.ID)
+		putAttackModifiers(a, def, amp, on)
+	}
 }
 
 // --- mob.PotionHooks ---
@@ -567,9 +637,9 @@ func (o *Mob) meleeDamage(target Living) float32 {
 // Other items' use durations are not known to mobs yet.
 func (o *Mob) UseDuration(_ *mob.Mob, it behavior.Item) int32 {
 	switch it.Name {
-	case namePotion:
+	case itemname.Potion:
 		return potionUseTicks
-	case nameCrossbow:
+	case itemname.Crossbow:
 		st, _ := it.Data.(ItemStack)
 		return crossbowLoadTime(st)
 	}

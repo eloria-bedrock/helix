@@ -5,9 +5,11 @@ import (
 	"math/rand/v2"
 
 	"github.com/go-gl/mathgl/mgl32"
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/world/cube"
+
+	"github.com/helix-bedrock/helix-data/blockname"
 )
 
 // BDS 1.26.60's search for a place to respawn around the world spawn: the respawn state
@@ -15,7 +17,9 @@ import (
 // random order and checks each with. A column is walked down through leaves to
 // the ground under them; one that only offers leaves to stand on, or a spot with leaves
 // under the feet, is kept as a fallback and used once the nearby columns all fail. With
-// nothing found the player comes back at the world spawn itself.
+// nothing found the player comes back at the world spawn itself. A place with water at the
+// feet is never taken while the search goes on; once every column has failed, the first with
+// dry air above the water wins, then the first under water (read from BDS 1.21.3).
 //
 // Not ported: BDS waits for the chunks of the search to load; Helix skips columns whose
 // chunk the player's region does not have. BDS seeds its order from the clock, so no two
@@ -46,7 +50,7 @@ const (
 // unsafeRespawnBlocks are the blocks refuses besides portals and lava: magma
 // (block property bit 22), sweet berry bushes (bits 22 and 27) and wither roses (by name).
 var unsafeRespawnBlocks = map[string]bool{
-	"minecraft:magma": true, "minecraft:sweet_berry_bush": true, "minecraft:wither_rose": true,
+	blockname.Magma: true, blockname.SweetBerryBush: true, blockname.WitherRose: true,
 }
 
 // spawnGrid matches BDS: the cells of a square of radius r visited once each in a
@@ -105,6 +109,11 @@ type respawnSearch struct {
 	radius  int32
 	leaf    cube.Pos
 	hasLeaf bool
+	// shallow is the first place found with water at the feet and none above them, kept
+	// while hasShallow; deep the first with water at both. BDS rejects a place in water and
+	// uses these, shallow first, only once every column has failed.
+	shallow, deep       cube.Pos
+	hasShallow, hasDeep bool
 }
 
 // worldRespawn is where a player without a bed or anchor respawns: a safe place within the
@@ -126,14 +135,17 @@ func (p *Player) worldRespawn(r *world.Region) mgl32.Vec3 {
 // fallback once an outer cell's inner cells are used up.
 func (q *respawnSearch) find() (cube.Pos, bool) {
 	if q.radius == 0 {
-		return q.check(0, 0)
+		if pos, ok := q.check(0, 0); ok {
+			return pos, true
+		}
+		return q.inWater()
 	}
 	inner := min(uint32(q.radius), spawnInnerRadius)            //nolint:gosec // radius is positive
 	outer := newSpawnGrid(outerRadius(uint32(q.radius), inner)) //nolint:gosec // radius is positive
 	for {
 		base, ok := outer.nextWithin([2]int32{}, spawnOuterStep, q.radius)
 		if !ok {
-			return cube.Pos{}, false
+			return q.inWater()
 		}
 		if pos, ok := q.searchCell(base, inner); ok {
 			return pos, true
@@ -185,6 +197,17 @@ func (q *respawnSearch) check(dx, dz int32) (cube.Pos, bool) {
 	if !ok {
 		return cube.Pos{}, false
 	}
+	if q.water(feet) {
+		// As BDS: a place in water is never taken while a dry one may still turn up.
+		above := feet.Add(cube.Pos{0, 1, 0})
+		switch {
+		case !q.water(above) && !q.hasShallow:
+			q.shallow, q.hasShallow = feet, true
+		case q.water(above) && !q.hasDeep:
+			q.deep, q.hasDeep = feet, true
+		}
+		return cube.Pos{}, false
+	}
 	if q.onLeaves(feet, leafTop) {
 		if !q.hasLeaf {
 			q.leaf, q.hasLeaf = feet, true
@@ -192,6 +215,29 @@ func (q *respawnSearch) check(dx, dz int32) (cube.Pos, bool) {
 		return cube.Pos{}, false
 	}
 	return feet, true
+}
+
+// water reports water at pos in either block layer, as BDS checks the block and its liquid
+// layer.
+func (q *respawnSearch) water(pos cube.Pos) bool {
+	for layer := range uint8(2) {
+		if b, ok := q.r.Block(pos, layer); ok && q.s.reg.Blocks.Properties(b).Material == registry.MaterialWater {
+			return true
+		}
+	}
+	return false
+}
+
+// inWater is the search's last resort once every column failed, as BDS: the first place with
+// water only at the feet, else the first with water above them too; false with neither.
+func (q *respawnSearch) inWater() (cube.Pos, bool) {
+	switch {
+	case q.hasShallow:
+		return q.shallow, true
+	case q.hasDeep:
+		return q.deep, true
+	}
+	return cube.Pos{}, false
 }
 
 // surface is BDS's getAboveTopSolidBlock with water and leaves: the Y above the highest

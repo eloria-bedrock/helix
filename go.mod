@@ -6,14 +6,14 @@ require (
 	github.com/THEBOSS9345/bedrock-skin-go v0.2.7
 	github.com/go-gl/mathgl v1.2.0
 	github.com/google/uuid v1.6.0
-	github.com/helix-bedrock/entity v0.0.0-20261210211420-883774c893c6
-	github.com/helix-bedrock/helix-data v0.0.0-20261209211041-ffab75b3f410
+	github.com/helix-bedrock/entity v0.0.0-20261215222219-6e1ffdfa2b06
+	github.com/helix-bedrock/helix-data v0.0.0-20261215034327-04f5a60b5b65
 	github.com/helix-bedrock/nethernet v0.0.0-20261205175001-b6f1fcd9e047
 	github.com/helix-bedrock/protocol v0.0.0-20261209024142-643f1cc6d024
 	github.com/helix-bedrock/raknet v0.0.0-20261203184535-bc6f52a13018
-	github.com/helix-bedrock/redstone v0.0.0-20261211005139-dc32b1eccd5e
-	github.com/helix-bedrock/world v0.0.0-20261211044731-2d3aca53170f
-	github.com/helix-bedrock/worldgen v0.0.0-20261210050534-e177779b32f2
+	github.com/helix-bedrock/redstone v0.0.0-20261215210127-c5fd2f3ff2b4
+	github.com/helix-bedrock/world v0.0.0-20261215233741-9224284520fd
+	github.com/helix-bedrock/worldgen v0.0.0-20261216115010-c17a5c265182
 	github.com/pion/ice/v4 v4.4.9
 	github.com/pion/webrtc/v4 v4.2.29
 	golang.org/x/net v0.63.0

@@ -9,11 +9,17 @@ import (
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/entity/behavior"
 	"github.com/helix-bedrock/helix/mob"
-	"github.com/helix-bedrock/helix/particle"
+	"github.com/helix-bedrock/helix/server/particle"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/world/mcdb"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/blockname"
+
+	"github.com/helix-bedrock/helix-data/entityname"
+	"github.com/helix-bedrock/helix-data/statename"
 )
 
 // Creaking hearts as BDS 1.26.60 runs them. The research note is private.
@@ -24,17 +30,6 @@ import (
 // player hits it (a trail of particles, and resin on the logs around) and when it crumbles;
 // the heart crumbles a creaking that is too far or out by day.
 const (
-	nameCreakingHeart     = "minecraft:creaking_heart"
-	creakingHeartEntityID = "CreakingHeart"
-	creakingID            = "minecraft:creaking"
-	nameResinClump        = "minecraft:resin_clump"
-	stateHeart            = "creaking_heart_state"
-	stateMultiFace        = "multi_face_direction_bits"
-	statePillarAxis       = "pillar_axis"
-
-	heartUprooted = "uprooted"
-	heartDormant  = "dormant"
-	heartAwake    = "awake"
 
 	// heartCreakingTag is the saved unique ID of the creaking it spawned, -1 for none.
 	heartCreakingTag = "SpawnedCreakingID"
@@ -77,8 +72,8 @@ const (
 
 // paleOakLogs are the blocks a heart needs on its ends and grows resin on.
 var paleOakLogs = map[string]bool{
-	"minecraft:pale_oak_log": true, "minecraft:stripped_pale_oak_log": true,
-	"minecraft:pale_oak_wood": true, "minecraft:stripped_pale_oak_wood": true,
+	blockname.PaleOakLog: true, blockname.StrippedPaleOakLog: true,
+	blockname.PaleOakWood: true, blockname.StrippedPaleOakWood: true,
 }
 
 // multiFaceBits are a resin clump's bits by the face it clings to.
@@ -113,17 +108,17 @@ func (s *Host) loadCreakingHeart(saved map[string]any) *CreakingHeart {
 
 // KeepBlockEntity keeps the heart, and with it its creaking, through its changes of state.
 func (h *CreakingHeart) KeepBlockEntity(block uint32) bool {
-	return h.s.reg.Blocks.Name(block) == nameCreakingHeart
+	return h.s.reg.Blocks.Name(block) == blockname.CreakingHeart
 }
 
 // SaveData is the heart as saved: its creaking.
 func (h *CreakingHeart) SaveData(pos cube.Pos) map[string]any {
 	m := maps.Clone(h.saved)
 	if m == nil {
-		m = map[string]any{"isMovable": uint8(1)}
+		m = map[string]any{nbtkey.IsMovable: uint8(1)}
 	}
-	m["id"] = creakingHeartEntityID
-	m["x"], m["y"], m["z"] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
+	m[nbtkey.ID] = nbtkey.BlockEntityCreakingHeart
+	m[nbtkey.X], m[nbtkey.Y], m[nbtkey.Z] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
 	m[heartCreakingTag] = h.creaking
 	return m
 }
@@ -143,7 +138,7 @@ func (h *CreakingHeart) night(r *world.Region) bool {
 // rooted reports a pale oak log along the heart's axis on both of its ends.
 func (h *CreakingHeart) rooted(r *world.Region, pos cube.Pos, block uint32) bool {
 	blocks := h.s.reg.Blocks
-	axis, _ := blocks.States(block)[statePillarAxis].(string)
+	axis, _ := blocks.States(block)[statename.PillarAxis].(string)
 	a, b := cube.FaceDown, cube.FaceUp
 	switch axis {
 	case "x":
@@ -156,7 +151,7 @@ func (h *CreakingHeart) rooted(r *world.Region, pos cube.Pos, block uint32) bool
 		if !ok || !paleOakLogs[blocks.Name(n)] {
 			return false
 		}
-		if na, _ := blocks.States(n)[statePillarAxis].(string); na != axis {
+		if na, _ := blocks.States(n)[statename.PillarAxis].(string); na != axis {
 			return false
 		}
 	}
@@ -166,16 +161,16 @@ func (h *CreakingHeart) rooted(r *world.Region, pos cube.Pos, block uint32) bool
 // update sets the heart's state to what its logs, creaking and the time make it, and returns
 // the state.
 func (h *CreakingHeart) update(r *world.Region, pos cube.Pos, block uint32) string {
-	state, _ := h.s.reg.Blocks.States(block)[stateHeart].(string)
-	want := heartUprooted
+	state, _ := h.s.reg.Blocks.States(block)[statename.CreakingHeartState].(string)
+	want := statename.ValueUprooted
 	if h.creaking != -1 || h.rooted(r, pos, block) {
-		want = heartDormant
+		want = statename.ValueDormant
 		if h.night(r) {
-			want = heartAwake
+			want = statename.ValueAwake
 		}
 	}
 	if want != state {
-		if next := h.s.withState(block, stateHeart, want); next != block {
+		if next := h.s.withState(block, statename.CreakingHeartState, want); next != block {
 			r.SetBlock(pos, 0, next)
 			r.UpdateNeighbours(pos)
 		}
@@ -198,11 +193,11 @@ func (h *CreakingHeart) mob(r *world.Region) *Mob {
 // TickBlockEntity is BDS's tick: the state, the trail, then every second or so its creaking.
 func (h *CreakingHeart) TickBlockEntity(r *world.Region, pos cube.Pos) {
 	block, ok := r.Block(pos, 0)
-	if !ok || h.s.reg.Blocks.Name(block) != nameCreakingHeart {
+	if !ok || h.s.reg.Blocks.Name(block) != blockname.CreakingHeart {
 		return
 	}
 	state := h.update(r, pos, block)
-	if state == heartUprooted {
+	if state == statename.ValueUprooted {
 		return
 	}
 	if h.trail != 0 {
@@ -237,7 +232,7 @@ func (h *CreakingHeart) TickBlockEntity(r *world.Region, pos cube.Pos) {
 		r.SaveBlockEntity(pos)
 		return
 	}
-	if state == heartAwake {
+	if state == statename.ValueAwake {
 		h.spawn(r, pos)
 	}
 }
@@ -297,7 +292,7 @@ func (h *CreakingHeart) spawnCreaking(r *world.Region, pos cube.Pos) {
 			continue
 		}
 		feet := blockVec(at).Add(mgl32.Vec3{0.5, 0, 0.5})
-		o, ok := s.SpawnMobEvent(r.Dimension(), creakingID, feet, 0, eventHeartSpawned)
+		o, ok := s.SpawnMobEvent(r.Dimension(), entityname.Creaking, feet, 0, eventHeartSpawned)
 		if !ok {
 			return
 		}
@@ -308,7 +303,7 @@ func (h *CreakingHeart) spawnCreaking(r *world.Region, pos cube.Pos) {
 		// in the next byte, both rounded up.
 		levelEvent(r, at, blockVec(at), packet.LevelEventParticlesMobBlockSpawn, creakingPuff)
 		// The creaking's own spawn sound, and the heart's.
-		playSound(r, at, soundEvent{name: packet.SoundEventCreakingHeartSpawn, pos: feet, extra: -1}.by(creakingID), nil)
+		playSound(r, at, soundEvent{name: packet.SoundEventCreakingHeartSpawn, pos: feet, extra: -1}.by(entityname.Creaking), nil)
 		if hb, ok := r.Block(pos, 0); ok {
 			playSound(r, pos, s.blockSound(packet.SoundEventCreakingHeartSpawn, blockCenter(pos), hb), nil)
 		}
@@ -366,11 +361,11 @@ func (s *Host) creakingEvent(r *world.Region, pos cube.Pos, event string, by *mo
 	be, _ := r.BlockEntity(pos)
 	h, ok := be.(*CreakingHeart)
 	block, loaded := r.Block(pos, 0)
-	if !ok || !loaded || s.reg.Blocks.Name(block) != nameCreakingHeart {
+	if !ok || !loaded || s.reg.Blocks.Name(block) != blockname.CreakingHeart {
 		return
 	}
-	state, _ := s.reg.Blocks.States(block)[stateHeart].(string)
-	if state == heartUprooted {
+	state, _ := s.reg.Blocks.States(block)[statename.CreakingHeartState].(string)
+	if state == statename.ValueUprooted {
 		return
 	}
 	if event == eventCreakingCrumbling {
@@ -383,7 +378,7 @@ func (s *Host) creakingEvent(r *world.Region, pos cube.Pos, event string, by *mo
 	h.trail = heartTrail
 	body := mglVec(by.Pos()).Add(mgl32.Vec3{0, creakingHeight / 2, 0})
 	h.particles(r, pos, body, 0, heartHitParticles)
-	if state == heartAwake {
+	if state == statename.ValueAwake {
 		h.growResin(r, pos)
 	}
 }
@@ -434,17 +429,17 @@ func (s *Host) placeResin(r *world.Region, pos cube.Pos, block uint32, side cube
 	var next uint32
 	switch {
 	case block == s.reg.Blocks.Air():
-		id, ok := s.reg.Blocks.StateID(nameResinClump, map[string]any{stateMultiFace: bit})
+		id, ok := s.reg.Blocks.StateID(blockname.ResinClump, map[string]any{statename.MultiFaceDirectionBits: bit})
 		if !ok {
 			return false
 		}
 		next = id
-	case s.reg.Blocks.Name(block) == nameResinClump:
-		bits, _ := s.reg.Blocks.States(block)[stateMultiFace].(int32)
+	case s.reg.Blocks.Name(block) == blockname.ResinClump:
+		bits, _ := s.reg.Blocks.States(block)[statename.MultiFaceDirectionBits].(int32)
 		if bits&bit != 0 {
 			return false
 		}
-		if next = s.withState(block, stateMultiFace, bits|bit); next == block {
+		if next = s.withState(block, statename.MultiFaceDirectionBits, bits|bit); next == block {
 			return false
 		}
 	default:
@@ -463,7 +458,7 @@ func (h *CreakingHeart) ComparatorSignal(r *world.Region, pos cube.Pos) int32 {
 	if !ok {
 		return 0
 	}
-	if state, _ := h.s.reg.Blocks.States(block)[stateHeart].(string); state == heartUprooted {
+	if state, _ := h.s.reg.Blocks.States(block)[statename.CreakingHeartState].(string); state == statename.ValueUprooted {
 		return 0
 	}
 	o := h.mob(r)

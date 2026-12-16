@@ -7,7 +7,10 @@ import (
 	"github.com/helix-bedrock/entity/path"
 	"github.com/helix-bedrock/entity/physics"
 	"github.com/helix-bedrock/helix-data/data"
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix/server/registry"
+
+	"github.com/helix-bedrock/helix-data/blockname"
+	"github.com/helix-bedrock/helix-data/statename"
 )
 
 // Blocks is what the entity library knows about every block state, built once from the
@@ -47,10 +50,12 @@ func (b *Blocks) TopSupport(id uint32) bool {
 
 // The BDS material types the tables test (MaterialType numbers, as the registry keeps them).
 const (
-	materialAir    = 0
-	materialWater  = registry.MaterialWater
-	materialLava   = registry.MaterialLava
-	materialPortal = 16
+	materialAir   = 0
+	materialWater = registry.MaterialWater
+	materialLava  = registry.MaterialLava
+	// materialBubbleColumn is the bubble column's material: air to breathing.
+	materialBubbleColumn = registry.MaterialBubbleColumn
+	materialPortal       = 16
 )
 
 // NewBlocks builds the tables for every state in reg from BDS 1.26.60's own block facts, as the
@@ -73,7 +78,7 @@ func NewBlocks(reg *registry.Blocks) *Blocks {
 			b.rules[id] = readPathRule(kind, reg.Name(uint32(id)), reg.States(uint32(id))) //nolint:gosec // n is a state count
 		}
 	}
-	b.wall, _ = reg.Block("minecraft:barrier")
+	b.wall, _ = reg.Block(blockname.Barrier)
 	return b
 }
 
@@ -108,6 +113,7 @@ func (b *Blocks) fill(id uint32) {
 		LowJump: name == "honey_block", Restitution: restitution(name),
 		// BDS's stand-on slowdown is slime's and honey's; the inside rules are honey's.
 		StandSlow: name == "slime" || name == "honey_block", Honey: name == "honey_block",
+		BubbleColumn: name == "bubble_column", DragDown: name == "bubble_column" && stateTrue(states, statename.DragDown),
 	}
 
 	b.goals[id] = behavior.Block{
@@ -215,15 +221,15 @@ func armsOf(s map[string]any) uint8 {
 
 // armStates are the connection states in the order of the pathfinder's Arm bits.
 var armStates = [...]string{
-	"minecraft:connection_north", "minecraft:connection_east",
-	"minecraft:connection_south", "minecraft:connection_west",
+	statename.ConnectionNorth, statename.ConnectionEast,
+	statename.ConnectionSouth, statename.ConnectionWest,
 }
 
 // visualTop is how high the block looks inside its cell: water by its depth, otherwise the
 // top of its collision, or a whole block.
 func visualTop(name string, s map[string]any, top float32) float32 {
 	if name == "water" || name == "flowing_water" || name == "lava" || name == "flowing_lava" {
-		depth, _ := s["liquid_depth"].(int32)
+		depth, _ := s[statename.LiquidDepth].(int32)
 		if depth >= 8 {
 			depth = 0
 		}

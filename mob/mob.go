@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/helix-bedrock/entity/attribute"
 	"github.com/helix-bedrock/entity/behavior"
 	"github.com/helix-bedrock/entity/component"
 	"github.com/helix-bedrock/entity/definition"
@@ -23,11 +24,14 @@ import (
 	"github.com/helix-bedrock/entity/sensor"
 	"github.com/helix-bedrock/entity/state"
 	"github.com/helix-bedrock/entity/trace"
+	"github.com/helix-bedrock/helix/block/liquid"
 	"github.com/helix-bedrock/helix/effect"
-	"github.com/helix-bedrock/helix/liquid"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
+
+	"github.com/helix-bedrock/helix-data/entityname"
+	"github.com/helix-bedrock/helix-data/statename"
 )
 
 // BDS's actor flag numbers the runtime sets itself.
@@ -266,21 +270,30 @@ type Mob struct {
 	// breath is where the look control aims from (breathing.go).
 	breath breathRatio
 
-	health, maxHealth float32
-	// baseMaxHealth is the health attribute's maximum before healthBoost, Health Boost's
-	// modifier on it.
-	baseMaxHealth, healthBoost          float32
-	speed, underwaterSpeed, followRange float32
+	// hp is the health attribute: its value the health, its default maximum the health at
+	// full before Health Boost, whose modifier raises its maximum (attributes.go).
+	hp attribute.Instance
+	// speedAttr is the movement attribute, its base the rolled speed and its modifiers
+	// sprinting, effects, freezing, boosting and drinking (sprint.go).
+	speedAttr attribute.Instance
+	// followRange and knockback are follow_range and knockback_resistance; luck is
+	// minecraft:luck, which every mob carries and nothing in vanilla reads (attributes.go).
+	followRange, knockback, luck attribute.Instance
+	// attack is minecraft:attack_damage, from the attack component's damage (its highest):
+	// its range is that one value, so the Strength and Weakness modifiers on it change
+	// nothing and the Attack hooks work the damage out (attributes.go).
+	attack attribute.Instance
+	// underwaterSpeed is minecraft:underwater_movement's value, in blocks a tick.
+	underwaterSpeed float32
 	// jumpStrength is minecraft:horse.jump_strength, which the client of a rider steering
 	// the horse jumps by; hasJumpStrength is false without the component.
 	jumpStrength, jumpStrengthMax float32
 	hasJumpStrength               bool
-	// speedBase is the movement attribute before its modifiers, speedMods those (sprint.go).
-	speedBase               float32
-	speedMods               []attrModifier
-	lavaSpeed               float32
-	attackDamage, attackMin float32
-	hasAttack               bool
+	// lavaSpeed is minecraft:lava_movement's value, in blocks a tick.
+	lavaSpeed float32
+	// attackMin is the attack component's lowest damage (guardians roll in the range).
+	attackMin float32
+	hasAttack bool
 	// attackEffect is minecraft:attack's effect_name, effect_duration (in ticks) and
 	// effect_amplifier, given by the melee goals' hit.
 	attackEffect attackEffect
@@ -515,13 +528,13 @@ func (rt *Runtime) NewWithEvent(typ string, uniqueID int64, runtimeID uint64, po
 		targetLeader: behavior.NoID, caravanHead: behavior.NoID, caravanTail: behavior.NoID, ride: riding{vehicle: behavior.NoID},
 		yaw: yaw, headYaw: yaw, bodyYaw: yaw, prevYaw: yaw,
 		finder: path.NewFinder(),
-		health: defaultHealth, maxHealth: defaultHealth, baseMaxHealth: defaultHealth, followRange: defaultFollowRange,
+		hp:     newHealth(defaultHealth), speedAttr: newMovement(), followRange: newFollowRange(), knockback: newKnockback(), luck: newLuck(), attack: newAttack(),
 		underwaterSpeed: defaultLiquidSpeed, lavaSpeed: defaultLiquidSpeed,
 	}
 	m.rnd = NewRandom(uint64(uniqueID)) //nolint:gosec // the bits of the ID seed the random
 	m.v = view{blocks: rt.Blocks, env: rt.Env, rnd: m.rnd, m: m}
 	m.navigate.m = m
-	m.body = physics.Body{Pos: pos, PrevPos: pos, Yaw: yaw, SwimSpeed: 1, MaxAutoStep: defaultMaxAutoStep, AirSpeed: defaultAirSpeed, HasPhysics: true, Vex: typ == typeVex, JumpBoost: -1, Levitation: -1, WingFlapDrag: typ == "minecraft:chicken" || typ == "minecraft:parrot"}
+	m.body = physics.Body{Pos: pos, PrevPos: pos, Yaw: yaw, SwimSpeed: 1, MaxAutoStep: defaultMaxAutoStep, AirSpeed: defaultAirSpeed, HasPhysics: true, Vex: typ == entityname.Vex, JumpBoost: -1, Levitation: -1, WingFlapDrag: typ == "minecraft:chicken" || typ == entityname.Parrot}
 	m.flags.Set(FlagHasGravity, true)
 	m.flags.Set(FlagCollision, true)
 	m.flags.Set(FlagBreathing, true)
@@ -532,6 +545,7 @@ func (rt *Runtime) NewWithEvent(typ string, uniqueID int64, runtimeID uint64, po
 		m.setData(state.DataVariant, v)
 	}
 	m.inst = definition.New(def, m, method, initEvent)
+	m.presetHealth(def)
 	m.geneEvents = method != definition.InitLoaded
 	m.ride.addRiders = method != definition.InitLoaded
 	m.setSize(0.6, 1.8)
@@ -571,24 +585,26 @@ func (m *Mob) Scale() float32 {
 func (m *Mob) Size() (w, h float32) { return m.body.Width, m.body.Height }
 
 // MaxHealth is the health attribute's maximum.
-func (m *Mob) MaxHealth() float32 { return m.maxHealth }
+func (m *Mob) MaxHealth() float32 { return m.hp.Max() }
 
 // SetHealthBoost puts Health Boost's modifier (an addition) on the health maximum, 0 to take
 // it off. As BDS's attribute instance does when its maximum drops, health above the new
 // maximum is cut to it; a rising maximum leaves health as it is.
 func (m *Mob) SetHealthBoost(v float32) {
-	m.healthBoost = v
-	m.maxHealth = m.baseMaxHealth + v
-	m.health = min(m.health, m.maxHealth)
+	if v == 0 {
+		m.hp.RemoveModifier(healthBoostID)
+		return
+	}
+	m.hp.PutModifier(attribute.Modifier{ID: healthBoostID, Name: healthBoostName, Amount: v, Operation: attribute.OperationAdd, Operand: attribute.OperandMax})
 }
 
 // HealthValue is the mob's health.
-func (m *Mob) HealthValue() float32 { return m.health }
+func (m *Mob) HealthValue() float32 { return m.hp.Value() }
 
 // SetHealth sets the health straight, between 0 and the maximum, with no hurt or death
 // handling: for actors that run their own damage, as BDS's armour stand burns its health
 // attribute down.
-func (m *Mob) SetHealth(h float32) { m.health = min(max(h, 0), m.maxHealth) }
+func (m *Mob) SetHealth(h float32) { m.hp.SetValue(max(h, 0)) }
 
 // AttackDamage is the attack component's damage.
 
@@ -599,10 +615,10 @@ func (m *Mob) JumpStrength() (v, mx float32, ok bool) {
 }
 
 // MovementSpeed is the movement attribute.
-func (m *Mob) MovementSpeed() float32 { return m.speed }
+func (m *Mob) MovementSpeed() float32 { return m.speedAttr.Value() }
 
 // Dead reports a mob with no health left.
-func (m *Mob) Dead() bool { return m.health <= 0 }
+func (m *Mob) Dead() bool { return m.hp.Value() <= 0 }
 
 func (m *Mob) setSize(w, h float32) {
 	m.body.Width, m.body.Height = w, h
@@ -757,7 +773,7 @@ func (m *Mob) move() (remove bool) {
 func (m *Mob) think() {
 	if m.nv != nil {
 		nm := m.navMob()
-		if nav.ShouldTick(false, m.noAITick, m.health) {
+		if nav.ShouldTick(false, m.noAITick, m.hp.Value()) {
 			m.nv.Tick(pathWorld{&m.v}, &nm)
 		}
 		m.openDoorsTick(&nm)
@@ -848,7 +864,7 @@ func (m *Mob) readNavigation(order []string, prev, comps definition.Group) {
 // readMovement reads the mob's movement component; none leaves it unable to move.
 func (m *Mob) readMovement(order []string, comps definition.Group) {
 	mv, ok, err := component.ReadMovement(order, comps)
-	if !ok && m.typ == typeDolphin {
+	if !ok && m.typ == entityname.Dolphin {
 		// BDS's dolphin has its control from its class: its definition names none.
 		mv, ok = component.Movement{Name: movementDolphin, MaxTurn: defaultMaxTurn}, true
 	}
@@ -872,40 +888,52 @@ func (m *Mob) readJump(comps definition.Group) {
 	m.body.Squid = isSquid(m.typ)
 }
 
+// presetHealth gives a new mob its definition's fixed health before its components are
+// first read on its first tick: BDS builds an actor's components as it is made, so its
+// health is its own from the start (a creeper reads 20, never the default 10). A rolled
+// range is left to that first read, which draws it once.
+func (m *Mob) presetHealth(def *definition.Definition) {
+	l, ok := limits(def.Components[attrHealth])
+	if !ok || l.lo != l.hi {
+		return
+	}
+	v := min(max(l.lo, l.min), l.max)
+	m.setHealthRange(v)
+}
+
 // readAttributes reads the attribute components the minimal hookup uses.
 func (m *Mob) readAttributes(comps definition.Group) {
 	if v, ok := m.roll(rollHealth, comps[attrHealth]); ok {
-		m.health = v
-		m.baseMaxHealth = v
-		m.maxHealth = v + m.healthBoost
+		m.setHealthRange(v)
 	}
 	if m.savedHealth > 0 {
 		// A save's health replaces the definition's once its components are read.
-		m.health = min(m.savedHealth, m.maxHealth)
+		m.hp.SetValue(m.savedHealth)
 		m.savedHealth = 0
 	}
 	if v, ok := m.roll(rollMovement, comps[attrMovement]); ok {
-		m.speedBase = v
-		m.applySpeed()
+		m.speedAttr.SetBase(v)
 	}
-	if v, _, ok := attribute(comps["minecraft:underwater_movement"]); ok {
+	if v, _, ok := attributeValue(comps["minecraft:underwater_movement"]); ok {
 		m.underwaterSpeed = v
 	}
-	if v, _, ok := attribute(comps["minecraft:lava_movement"]); ok {
+	if v, _, ok := attributeValue(comps["minecraft:lava_movement"]); ok {
 		m.lavaSpeed = v
 	}
 	m.body.AirSpeed = defaultAirSpeed
-	if v, _, ok := attribute(comps["minecraft:flying_speed"]); ok {
+	if v, _, ok := attributeValue(comps["minecraft:flying_speed"]); ok {
 		m.body.AirSpeed = v
 	}
-	if v, _, ok := attribute(comps["minecraft:follow_range"]); ok {
-		m.followRange = v
+	if v, _, ok := attributeValue(comps["minecraft:follow_range"]); ok {
+		m.followRange.SetBase(v)
 	}
-	_, m.jumpStrengthMax, m.hasJumpStrength = attribute(comps[attrJump])
+	m.readKnockback(comps[attrKnockbackResistance])
+	_, m.jumpStrengthMax, m.hasJumpStrength = attributeValue(comps[attrJump])
 	if v, ok := m.roll(rollJump, comps[attrJump]); ok {
 		m.jumpStrength = v
 	}
-	m.attackMin, m.attackDamage = 0, 0
+	m.attackMin = 0
+	m.attack.SetRange(0, 0, 0)
 	m.attackEffect = attackEffect{}
 	raw, hasAttack := comps["minecraft:attack"]
 	m.hasAttack = hasAttack
@@ -916,7 +944,8 @@ func (m *Mob) readAttributes(comps definition.Group) {
 		if json.Unmarshal(raw, &a) == nil {
 			var rg behavior.Range[float32]
 			if rg.UnmarshalJSON(a.Damage) == nil {
-				m.attackMin, m.attackDamage = rg.Min, rg.Max
+				m.attackMin = rg.Min
+				m.attack.SetRange(rg.Max, rg.Max, rg.Max)
 			}
 		}
 		m.attackEffect = parseAttackEffect(raw)
@@ -950,8 +979,8 @@ func (m *Mob) readAttributes(comps definition.Group) {
 	m.persistent = m.persistent || comps["minecraft:persistent"] != nil
 }
 
-// attribute reads an attribute component: value and max, value as a number or a range.
-func attribute(raw json.RawMessage) (v, mx float32, ok bool) {
+// attributeValue reads an attribute component: value and max, value as a number or a range.
+func attributeValue(raw json.RawMessage) (v, mx float32, ok bool) {
 	if raw == nil {
 		return 0, 0, false
 	}
@@ -1009,7 +1038,7 @@ func (m *Mob) moveControl() {
 		Pos: m.body.Pos, Vel: m.body.Vel, Box: m.body.Box, Width: m.body.Width,
 		Pitch: m.pitch, Yaw: m.yaw, BodyYaw: m.bodyYaw, HeadYaw: m.headYaw, Flags: m.flags,
 		OnGround: m.body.OnGround, WasOnGround: m.wasOnGround, WasInWater: m.body.WasInWater, InWater: m.body.LiquidPulls(physWorld{&m.v}),
-		MovementSpeed: m.speed, AirSpeed: m.body.AirSpeed, MaxAutoStep: m.body.MaxAutoStep,
+		MovementSpeed: m.speedAttr.Value(), AirSpeed: m.body.AirSpeed, MaxAutoStep: m.body.MaxAutoStep,
 		Speed: m.speedSetting, MoveSpeed: m.moveSpeed,
 		LocalMove: m.body.Input, Jump: &m.jump, Look: &m.look,
 	}
@@ -1080,7 +1109,7 @@ func (m *Mob) moveControl() {
 // vehicle with a controlling rider (its sprint bonus is not ported).
 func (m *Mob) travelSpeed() float32 {
 	if m.flags.Has(state.FlagWASDControlled) {
-		m.speedSetting = m.speed
+		m.speedSetting = m.speedAttr.Value()
 	}
 	return m.speedSetting
 }
@@ -1168,14 +1197,8 @@ func (m *Mob) ridingBoat() bool {
 		return false
 	}
 	t := a.Type()
-	return t == nameBoat || t == nameChestBoat
+	return t == entityname.Boat || t == entityname.ChestBoat
 }
-
-// The boats, whose riders are never in water.
-const (
-	nameBoat      = "minecraft:boat"
-	nameChestBoat = "minecraft:chest_boat"
-)
 
 // headInWater matches BDS 1.26.60 with water: the block at
 // the mob's eyes is water whose surface, by BDS's liquid height, is above them.
@@ -1186,7 +1209,7 @@ func (m *Mob) headInWater() bool {
 	if m.v.blocks.Path(b).Material != path.MaterialWater {
 		return false
 	}
-	depth, _ := m.v.blocks.reg.States(b)["liquid_depth"].(int32)
+	depth, _ := m.v.blocks.reg.States(b)[statename.LiquidDepth].(int32)
 	if depth >= liquidFalling {
 		depth = 0
 	}
@@ -1253,7 +1276,7 @@ func (m *Mob) hurt(amount float32, by behavior.ID, cause int, tick uint64, ignor
 		dealt = h.AfterArmor(m, dealt, cause, by)
 	}
 	m.traceHurt("hurt", dealt, cause)
-	m.health = max(m.health-dealt, 0)
+	m.hp.SetValue(max(m.hp.Value()-dealt, 0))
 	m.damageDealt(cause, attacker)
 	m.endermanHurtEffects(dealt)
 	m.shulkerHurtEffects()
@@ -1305,11 +1328,18 @@ func (m *Mob) Ready(r *world.Region) {
 	m.snapshot()
 }
 
-// RunEvent runs a definition event on the mob.
-func (m *Mob) RunEvent(name string) { m.inst.Execute(name, m.tester(nil)) }
+// RunEvent runs a definition event on the mob. It reports false, as BDS's /event counts a
+// failure, when the mob's file has no such event, the event already runs on the mob (a loop)
+// or a listener vetoed it; an event whose own filter fails still ran.
+func (m *Mob) RunEvent(name string) bool {
+	if m.inst == nil {
+		return false
+	}
+	return m.inst.Execute(name, m.tester(nil))
+}
 
 // skeletonVariants are the variants BDS's skeleton class sets for each kind.
 var skeletonVariants = map[string]int32{
-	"minecraft:skeleton": 0, "minecraft:wither_skeleton": 1, "minecraft:stray": 2,
-	"minecraft:bogged": 3, "minecraft:parched": 4,
+	entityname.Skeleton: 0, entityname.WitherSkeleton: 1, entityname.Stray: 2,
+	entityname.Bogged: 3, entityname.Parched: 4,
 }

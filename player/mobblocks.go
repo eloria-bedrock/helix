@@ -2,8 +2,10 @@ package player
 
 import (
 	"github.com/helix-bedrock/entity/behavior"
+	"github.com/helix-bedrock/helix-data/blockname"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/world/cube"
+	"github.com/helix-bedrock/world/nbtkey"
 )
 
 // --- mob.BlockEnv ---
@@ -28,7 +30,7 @@ func (s *Host) BlockItem(b behavior.Block) behavior.Item {
 			return behavior.Item{Name: b.Name, Count: 1}
 		}
 	}
-	st := ItemStack{Name: blocks.Name(id), Count: 1, Block: map[string]any{"name": blocks.Name(id), "states": blocks.States(id), "version": blocks.Version(id)}}
+	st := ItemStack{Name: blocks.Name(id), Count: 1, Block: map[string]any{nbtkey.BlockName: blocks.Name(id), nbtkey.States: blocks.States(id), nbtkey.Version: blocks.Version(id)}}
 	return behavior.Item{Name: st.Name, Count: 1, Data: st}
 }
 
@@ -41,7 +43,7 @@ func (s *Host) MayPlace(r *world.Region, p behavior.Pos, block string) bool {
 		return false
 	}
 	pos := cube.Pos{int(p.X), int(p.Y), int(p.Z)}
-	if s.reg.Blocks.Name(id) == nameSnowLayer && s.falling != nil && !s.falling.SnowSurvives(r, pos) {
+	if s.reg.Blocks.Name(id) == blockname.SnowLayer && s.falling != nil && !s.falling.SnowSurvives(r, pos) {
 		// TopSnowBlock's mayPlace is its survive check (the snow golem's trail).
 		return false
 	}

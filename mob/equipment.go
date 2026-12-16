@@ -3,6 +3,8 @@ package mob
 import (
 	"github.com/helix-bedrock/entity/behavior"
 	"github.com/helix-bedrock/entity/state"
+
+	"github.com/helix-bedrock/helix-data/itemname"
 )
 
 // Equipment: what a mob holds and wears, as the goals and filter tests see it. The engine
@@ -36,13 +38,6 @@ func EquipSlotByName(name string) (int, bool) {
 	return s, ok
 }
 
-// itemCrossbow is the item that makes ranged_attack charge before shooting; it and
-// itemBow are the ranged weapons of has_ranged_weapon.
-const (
-	itemCrossbow = "minecraft:crossbow"
-	itemBow      = "minecraft:bow"
-)
-
 // Equipment is the item in a slot; empty for none or a slot out of range.
 func (m *Mob) Equipment(slot int) behavior.Item {
 	if slot < 0 || slot >= EquipSlots {
@@ -56,7 +51,7 @@ func (m *Mob) Equipment(slot int) behavior.Item {
 func (m *Mob) SetEquipment(slot int, it behavior.Item) {
 	if slot >= 0 && slot < EquipSlots {
 		m.equip[slot] = it
-		if slot == EquipMainhand && it.Name != itemCrossbow {
+		if slot == EquipMainhand && it.Name != itemname.Crossbow {
 			m.charged = false
 		}
 	}
@@ -151,6 +146,21 @@ func (m *Mob) DeathExperience() int32 {
 	return int32(max(sum, 0))
 }
 
+// sculkHitTicks is the last-hit-by-player time a sculk catalyst sets while it works out a
+// death's experience, as BDS: 400 ticks.
+const sculkHitTicks = 400
+
+// DeathExperienceAsPlayerKill is DeathExperience worked out as if a player had just hurt the
+// mob, whatever killed it: a sculk catalyst's charge, as BDS (the last-hit-by-player time set
+// to 400 for the reckoning, then put back).
+func (m *Mob) DeathExperienceAsPlayerKill() int32 {
+	saved := m.playerHitTime
+	m.playerHitTime = sculkHitTicks
+	xp := m.DeathExperience()
+	m.playerHitTime = saved
+	return xp
+}
+
 // LastHitByPlayer reports a player hurt the mob in the last 100 ticks (BDS's
 // last-hurt-by-player time), which death loot and experience ask.
 func (m *Mob) LastHitByPlayer() bool { return m.playerHitTime > 0 }
@@ -162,7 +172,7 @@ func (m *Mob) Rand() *Random { return m.v.rnd }
 
 // Crossbow reports a crossbow in the main hand and whether it is charged.
 func (m *Mob) Crossbow() (held, charged bool) {
-	return m.equip[EquipMainhand].Name == itemCrossbow, m.charged
+	return m.equip[EquipMainhand].Name == itemname.Crossbow, m.charged
 }
 
 // UnchargeCrossbow empties the crossbow.

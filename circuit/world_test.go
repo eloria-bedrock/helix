@@ -6,15 +6,16 @@ import (
 	"time"
 
 	"github.com/go-gl/mathgl/mgl32"
-	"github.com/helix-bedrock/helix/attach"
+	"github.com/helix-bedrock/helix/block/attach"
+	"github.com/helix-bedrock/helix/block/liquid"
 	"github.com/helix-bedrock/helix/circuit"
-	"github.com/helix-bedrock/helix/direction"
-	"github.com/helix-bedrock/helix/liquid"
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix/game/direction"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/world/mcdb"
+	"github.com/helix-bedrock/world/nbtkey"
 )
 
 // surfaceY is the air just above the default flat world.
@@ -226,7 +227,7 @@ func TestComparatorKeepsSignal(t *testing.T) {
 			return false
 		}
 		data := be.SaveData(at)
-		return data["id"] == "Comparator" && data["OutputSignal"] == int32(15)
+		return data[nbtkey.ID] == nbtkey.BlockEntityComparator && data["OutputSignal"] == int32(15)
 	})
 }
 
@@ -512,7 +513,7 @@ func TestNoteBlockTunes(t *testing.T) {
 			t.Fatal("no block entity")
 		}
 		saved := be.SaveData(at)
-		if saved["id"] != "Music" || saved["note"] != uint8(1) {
+		if saved[nbtkey.ID] != nbtkey.BlockEntityMusic || saved["note"] != uint8(1) {
 			t.Errorf("saved %v, want Music at note 1 after 26 uses", saved)
 		}
 	})

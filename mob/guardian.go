@@ -1,13 +1,14 @@
 package mob
 
-import "github.com/helix-bedrock/entity/behavior"
+import (
+	"github.com/helix-bedrock/entity/behavior"
+
+	"github.com/helix-bedrock/helix-data/entityname"
+)
 
 // guardian_attack's hooks (behavior.GuardianAttacker). BDS 1.26.60's elder guardian factory
 // makes a Guardian and turns on actor flag 33 (elder); Guardian's save writes it
 // as Elder and its load reads it back.
-
-// typeElderGuardian is the type BDS's factory makes elder.
-const typeElderGuardian = "minecraft:elder_guardian"
 
 // GuardianHooks is what an engine that runs guardian_attack implements on its Hooks.
 type GuardianHooks interface {
@@ -18,18 +19,18 @@ type GuardianHooks interface {
 
 // markElder sets the elder flag on a mob BDS's factory makes elder.
 func (m *Mob) markElder() {
-	if m.typ == typeElderGuardian {
+	if m.typ == entityname.ElderGuardian {
 		m.flags.Set(behavior.FlagElder, true)
 	}
 }
 
 // AttackDamage implements behavior.GuardianAttacker: the attack component's damage range.
 func (m *Mob) AttackDamage() (lo, hi float32, ok bool) {
-	return m.attackMin, m.attackDamage, m.hasAttack
+	return m.attackMin, m.attack.Value(), m.hasAttack
 }
 
 // MeleeDamage is the damage a melee hit deals: the top of the attack range.
-func (m *Mob) MeleeDamage() float32 { return m.attackDamage }
+func (m *Mob) MeleeDamage() float32 { return m.attack.Value() }
 
 // HurtBy implements behavior.GuardianAttacker: the hit lands at Apply.
 func (m *Mob) HurtBy(a behavior.Actor, cause int, damage float32, ignoreCooldown bool) {
@@ -57,7 +58,7 @@ const (
 
 // isGuardian reports a guardian or an elder guardian.
 func (m *Mob) isGuardian() bool {
-	return m.typ == "minecraft:guardian" || m.typ == typeElderGuardian
+	return m.typ == entityname.Guardian || m.typ == entityname.ElderGuardian
 }
 
 // guardianPreStep is a guardian's step before its AI: with a target its body turns to where

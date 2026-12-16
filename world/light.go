@@ -3,7 +3,7 @@ package world
 import (
 	"sync"
 
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/world/chunk"
 	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/world/mcdb"
@@ -83,10 +83,14 @@ const (
 
 // lightTable is the light facts of every block, packed, read on every light step.
 type lightTable struct {
-	rules  LightRules
+	// rules says how blocks give and take light.
+	rules LightRules
+	// blocks is the registry the block runtime IDs index.
 	blocks *registry.Blocks
-	info   []uint16
-	sky    bool
+	// info is each block runtime ID's packed dampening, emission and sky flags.
+	info []uint16
+	// sky is whether the dimension has sky light at all.
+	sky bool
 }
 
 func newLightTable(conf Config) *lightTable {
@@ -396,6 +400,8 @@ type lightWork struct {
 	// last is the chunk found last, so cells next to each other skip the map.
 	lastPos   mcdb.ChunkPos
 	lastChunk *Chunk
+	// edits counts the block changes that changed light, for LightEdits.
+	edits uint64
 }
 
 // lightChunk is the chunk holding pos in this region, for light.
@@ -461,7 +467,14 @@ func (r *Region) lightChanged(c *Chunk, pos cube.Pos, old, block uint32) {
 		return
 	}
 	r.light.dirty = append(r.light.dirty, pos)
+	r.light.edits++
 }
+
+// LightEdits counts the block changes in this region that changed light (a light source or
+// a block that dims or stops light placed, broken or changed), since the region was made. A
+// reader that saw a smaller count knows light may have changed; chunks loading in are not
+// counted. Runs: owner.
+func (r *Region) LightEdits() uint64 { return r.light.edits }
 
 // flushLight relights what the block changes since the last flush touched. Runs: owner.
 func (r *Region) flushLight() {
@@ -712,6 +725,11 @@ func (r *Region) Height(x, z int) (int, bool) {
 	}
 	return int(c.light.height[x&15|(z&15)<<4]), true
 }
+
+// HasSkyLight reports whether the dimension has sky light at all (Config.Sky): by default
+// only the overworld. Without it no block sees the sky, as BDS's chunks are never sky-lit
+// there. Safe to call from any goroutine; it never changes after the dimension is made.
+func (d *Dimension) HasSkyLight() bool { return d.light.sky }
 
 // SkyLight returns the sky light at pos, 0 to 15, before the time of day takes
 // anything off; 0 where its chunk is not loaded in this region. Runs: owner.

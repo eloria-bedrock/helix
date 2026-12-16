@@ -8,26 +8,24 @@ import (
 	"github.com/helix-bedrock/entity/behavior"
 
 	"github.com/go-gl/mathgl/mgl32"
-	"github.com/helix-bedrock/helix/blockuse"
-	"github.com/helix-bedrock/helix/daytime"
-	"github.com/helix-bedrock/helix/direction"
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix/block/blockuse"
+	"github.com/helix-bedrock/helix/game/daytime"
+	"github.com/helix-bedrock/helix/game/direction"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/blockname"
 )
 
 // Beds and straw beds as BDS 1.26.60 runs them (the bed and straw bed blocks and items,
 // sleeping and getting up, the sleep counter and the server's sleep manager). The research
 // note is private.
 const (
-	bedEntityID = "Bed"
-	bedColorTag = "color"
-	// endPortal and endPortalFrame keep a bed from going within bedPortalReach blocks above or
-	// below them.
-	endPortal      = "minecraft:end_portal"
-	endPortalFrame = "minecraft:end_portal_frame"
+	bedColorTag    = "color"
 	bedPortalReach = 3
 	// A player may sleep in a bed within bedReachSide blocks on x and z, bedReachUp on y.
 	bedReachSide = 3
@@ -90,9 +88,9 @@ var (
 	// dangerousToStand are blocks a sleeper does not choose to get up on or in when anywhere
 	// else will do.
 	dangerousToStand = map[string]bool{
-		"minecraft:wither_rose": true, "minecraft:fire": true, "minecraft:soul_fire": true, "minecraft:magma": true,
-		"minecraft:campfire": true, "minecraft:soul_campfire": true, "minecraft:cactus": true,
-		"minecraft:sweet_berry_bush": true,
+		blockname.WitherRose: true, blockname.Fire: true, blockname.SoulFire: true, blockname.Magma: true,
+		blockname.Campfire: true, blockname.SoulCampfire: true, blockname.Cactus: true,
+		blockname.SweetBerryBush: true,
 	}
 )
 
@@ -117,10 +115,10 @@ func newBedEntity() *bedEntity {
 func (e *bedEntity) SaveData(pos cube.Pos) map[string]any {
 	m := maps.Clone(e.saved)
 	if m == nil {
-		m = map[string]any{"isMovable": uint8(1)}
+		m = map[string]any{nbtkey.IsMovable: uint8(1)}
 	}
-	m["id"] = bedEntityID
-	m["x"], m["y"], m["z"] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
+	m[nbtkey.ID] = nbtkey.BlockEntityBed
+	m[nbtkey.X], m[nbtkey.Y], m[nbtkey.Z] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
 	m[bedColorTag] = e.color
 	return m
 }
@@ -247,7 +245,7 @@ func (p *Player) endPortalNear(r *world.Region, foot cube.Pos) bool {
 	blocks := p.s.reg.Blocks
 	for y := foot[1] - bedPortalReach; y <= foot[1]+bedPortalReach; y++ {
 		if b, ok := r.Block(cube.Pos{foot[0], y, foot[2]}, 0); ok {
-			if n := blocks.Name(b); n == endPortal || n == endPortalFrame {
+			if n := blocks.Name(b); n == blockname.EndPortal || n == blockname.EndPortalFrame {
 				return true
 			}
 		}
@@ -579,7 +577,7 @@ func (s *Host) standUpSpot(r *world.Region, head cube.Pos, from *mgl32.Vec3) (cu
 		}
 		in, _ := r.Block(at, 0)
 		inBed := blockuse.IsBed(blocks, in)
-		if n := blocks.Name(in); !inBed && (s.solidBlock(in) || n == endPortal || n == endPortalFrame) {
+		if n := blocks.Name(in); !inBed && (s.solidBlock(in) || n == blockname.EndPortal || n == blockname.EndPortalFrame) {
 			continue
 		}
 		if above, _ := r.Block(at.Side(cube.FaceUp), 0); above != air {

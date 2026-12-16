@@ -5,18 +5,22 @@ import (
 	"math"
 	"math/rand/v2"
 
-	"github.com/helix-bedrock/helix/plugin"
+	"github.com/helix-bedrock/helix/server/plugin"
 
 	"github.com/helix-bedrock/entity/behavior"
 
 	"github.com/go-gl/mathgl/mgl32"
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix-data/entityname"
+	"github.com/helix-bedrock/helix-data/itemname"
+	"github.com/helix-bedrock/helix-data/statename"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/chunk"
 	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/world/mcdb"
+	"github.com/helix-bedrock/world/nbtkey"
 )
 
 // An item actor's numbers, from BDS 1.26.60.
@@ -143,7 +147,9 @@ func (s *Host) newItem(stack ItemStack, vel mgl32.Vec3, pickupDelay, throwTime i
 // addTo puts the item in the dimension.
 func (i *ItemActor) addTo(d *world.Dimension, pos mgl32.Vec3, rot world.Rotation) {
 	// Random, since items saved by an earlier run keep their IDs.
-	i.entity = d.AddEntity(i.config(itemUniqueIDBase|rand.Int64N(itemUniqueIDBase), i.s.runtimeIDs.Add(1), pos, rot)) //nolint:gosec // an entity ID, not a secret
+	// Set before the entity goes live: its region may tick it before Add returns.
+	i.entity = d.NewEntity(i.config(itemUniqueIDBase|rand.Int64N(itemUniqueIDBase), i.s.runtimeIDs.Add(1), pos, rot)) //nolint:gosec // an entity ID, not a secret
+	d.Add(i.entity)
 }
 
 // config is the item's entity.
@@ -163,32 +169,32 @@ func (i *ItemActor) saveEntity(e *world.Entity) (chunk.Entity, bool) {
 	}
 	data := maps.Clone(i.saved)
 	if data == nil {
-		data = map[string]any{"Health": int16(itemHealth)}
+		data = map[string]any{nbtkey.Health: int16(itemHealth)}
 	}
 	pos, rot := e.Position(), e.Rotation()
 	var onGround uint8
 	if i.onGround {
 		onGround = 1
 	}
-	data["Health"] = int16(i.health) //nolint:gosec // at most what it was saved with
-	data["identifier"] = itemIdentifier
-	data["Pos"] = []float32{pos[0], pos[1], pos[2]}
-	data["Motion"] = []float32{i.vel[0], i.vel[1], i.vel[2]}
-	data["Rotation"] = []float32{rot.Yaw, rot.Pitch}
-	data["OnGround"] = onGround
-	data["Age"] = int16(min(i.age, math.MaxInt16)) //nolint:gosec // clamped: a plugin's lifetime can outlast the saved field
-	data["Item"] = i.stack.nbt(0, false)
+	data[nbtkey.Health] = int16(i.health) //nolint:gosec // at most what it was saved with
+	data[nbtkey.Identifier] = itemIdentifier
+	data[nbtkey.Pos] = []float32{pos[0], pos[1], pos[2]}
+	data[nbtkey.Motion] = []float32{i.vel[0], i.vel[1], i.vel[2]}
+	data[nbtkey.Rotation] = []float32{rot.Yaw, rot.Pitch}
+	data[nbtkey.OnGround] = onGround
+	data[nbtkey.Age] = int16(min(i.age, math.MaxInt16)) //nolint:gosec // clamped: a plugin's lifetime can outlast the saved field
+	data[nbtkey.Item] = i.stack.nbt(0, false)
 	return chunk.Entity{ID: e.UniqueID(), Data: data}, true
 }
 
 // loadEntity is the world's EntityLoader: it brings back every entity kind the engine
 // runs, each from its BDS save. Anything else stays saved until the engine runs it.
 func (s *Host) loadEntity(r *world.Region, at mcdb.ChunkPos, saved chunk.Entity) bool {
-	id, _ := saved.Data["identifier"].(string)
+	id, _ := saved.Data[nbtkey.Identifier].(string)
 	switch {
 	case id == itemIdentifier:
 		return s.loadItem(r, at, saved)
-	case id == xpOrbIdentifier:
+	case id == entityname.XpOrb:
 		return s.loadOrb(r, at, saved)
 	case id == nameTNT:
 		return s.loadTNT(r, at, saved)
@@ -196,22 +202,27 @@ func (s *Host) loadEntity(r *world.Region, at mcdb.ChunkPos, saved chunk.Entity)
 		return s.loadFallingBlock(r, at, saved)
 	case IsCartItem(id):
 		return s.loadCart(r, at, saved, id)
-	case id == nameBoat || id == nameChestBoat:
+	case id == entityname.Boat || id == entityname.ChestBoat:
 		return s.loadBoat(r, at, saved, id)
-	case id == cushionID:
+	case id == entityname.Cushion:
 		return s.loadCushion(r, at, saved)
-	case id == paintingID:
+	case id == itemname.Painting:
 		return s.loadPainting(r, at, saved)
 	case id == leashKnotID:
 		return s.loadKnot(r, at, saved)
-	case isProjectile(id):
+	case id == entityname.FishingHook:
+		// Its definition is minecraft:transient: a saved one does not come back.
+		return true
+	case s.isProjectile(id):
 		return s.loadProjectile(r, at, saved, id)
-	case id == nameEnderCrystal:
+	case id == entityname.EnderCrystal:
 		return s.loadEndCrystal(r, at, saved)
 	case id == nameEvokerFang:
 		return s.loadFang(r, at, saved)
-	case id == nameAreaEffectCloud:
+	case id == entityname.AreaEffectCloud:
 		return s.loadCloud(r, at, saved)
+	case id == entityname.OminousItemSpawner:
+		return s.loadOminousItemSpawner(r, at, saved)
 	case s.CanSpawnMob(id):
 		return s.loadMob(r, at, saved, id)
 	}
@@ -221,8 +232,8 @@ func (s *Host) loadEntity(r *world.Region, at mcdb.ChunkPos, saved chunk.Entity)
 // loadItem brings back an item entity, as BDS loads its Age and Item, with no pick-up
 // delays.
 func (s *Host) loadItem(r *world.Region, at mcdb.ChunkPos, saved chunk.Entity) bool {
-	item, ok := saved.Data["Item"].(map[string]any)
-	pos, okPos := floats(saved.Data["Pos"])
+	item, ok := saved.Data[nbtkey.Item].(map[string]any)
+	pos, okPos := floats(saved.Data[nbtkey.Pos])
 	if !ok || !okPos || len(pos) != 3 {
 		return false
 	}
@@ -233,22 +244,22 @@ func (s *Host) loadItem(r *world.Region, at mcdb.ChunkPos, saved chunk.Entity) b
 	// The stack holds the item now, packed; keeping the decoded copy too held every dropped
 	// shulker box of books twice, once as millions of map entries and strings. saveEntity
 	// writes Item from the stack again.
-	delete(saved.Data, "Item")
+	delete(saved.Data, nbtkey.Item)
 	s.offload(stack)
 	i := &ItemActor{s: s, stack: stack, saved: saved.Data, health: itemHealth}
-	if h, isShort := saved.Data["Health"].(int16); isShort {
+	if h, isShort := saved.Data[nbtkey.Health].(int16); isShort {
 		i.health = int32(h)
 	}
-	if v, isList := floats(saved.Data["Motion"]); isList && len(v) == 3 {
+	if v, isList := floats(saved.Data[nbtkey.Motion]); isList && len(v) == 3 {
 		i.vel = mgl32.Vec3{v[0], v[1], v[2]}
 	}
 	var rot world.Rotation
-	if v, isList := floats(saved.Data["Rotation"]); isList && len(v) == 2 {
+	if v, isList := floats(saved.Data[nbtkey.Rotation]); isList && len(v) == 2 {
 		rot = world.Rotation{Yaw: v[0], Pitch: v[1], HeadYaw: v[0]}
 	}
-	age, _ := saved.Data["Age"].(int16)
+	age, _ := saved.Data[nbtkey.Age].(int16)
 	i.age = int32(age)
-	onGround, _ := saved.Data["OnGround"].(uint8)
+	onGround, _ := saved.Data[nbtkey.OnGround].(uint8)
 	i.onGround = onGround != 0
 	i.entity = r.AddLoadedEntity(at, i.config(saved.ID, s.runtimeIDs.Add(1), mgl32.Vec3{pos[0], pos[1], pos[2]}, rot))
 	if s.game != nil && s.game.itemLoadEv.Has() {
@@ -361,6 +372,7 @@ func (i *ItemActor) tick(e *world.Entity) {
 			return
 		}
 		i.taken = true
+		i.s.entityRemoved(e, RemoveDespawned)
 		e.Remove()
 	}
 }
@@ -392,7 +404,7 @@ func liquidAt(reg *registry.Registry, r *world.Region, pos cube.Pos) (material u
 		}
 		m := reg.Blocks.Properties(b).Material
 		if m == registry.MaterialWater || m == registry.MaterialLava {
-			depth, _ := reg.Blocks.States(b)["liquid_depth"].(int32)
+			depth, _ := reg.Blocks.States(b)[statename.LiquidDepth].(int32)
 			return m, depth&liquidFalling != 0
 		}
 	}

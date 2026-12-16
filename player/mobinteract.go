@@ -11,6 +11,10 @@ import (
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
+
+	"github.com/helix-bedrock/helix-data/entityname"
+
+	"github.com/helix-bedrock/helix-data/itemname"
 )
 
 // A player using an item on a mob: the mob's minecraft:interact (the entity library picks
@@ -105,6 +109,9 @@ func (p *Player) interactMob(o *Mob, d *protocol.UseItemOnEntityTransactionData)
 		p.s.log.Debug("mob interact", "err", err)
 		return
 	}
+	// As BDS: any interaction a mob accepts makes it persistent, so fed, sheared or
+	// milked farm animals never despawn.
+	o.m.SetPersistent()
 	p.runInteraction(r, o, it)
 	p.flush()
 }
@@ -113,20 +120,26 @@ func (p *Player) interactMob(o *Mob, d *protocol.UseItemOnEntityTransactionData)
 // 1.26.60's PlayerInteractionSystem order (mob/tame.go), after BDS's dye
 // (mobdye.go): bucketable, tameable, trusting,
 // ageable, healable and breedable, bribeable, leashable, nameable, spawn egg, tamemount, rideable,
-// sittable, trading, giveable, then the open inventory. The first that applies wins.
+// sittable, trading, giveable, then the open inventory. The first that applies wins, and makes
+// the mob persistent.
 // Piglins and piglin brutes, as BDS, offer only the components' interactions: no dye
 // before them and no open inventory after them, though their inventory is not private.
 func (p *Player) mobInteractions(r *world.Region, o *Mob) {
 	piglin := componentsOnly(o.m.Type())
-	_ = (!piglin && p.dyeMob(o)) || p.bucketMob(r, o) || p.tameMob(o) || p.trustMob(o) || p.feedMob(o) || p.bribeMob(o) ||
+	accepted := (!piglin && p.dyeMob(o)) || p.bucketMob(r, o) || p.tameMob(o) || p.trustMob(o) || p.feedMob(o) || p.bribeMob(o) ||
 		p.leashMob(o) || p.leashToMob(o) || p.nameMob(o) || p.eggOnMob(o) || p.feedMount(o) || p.mountMob(o) || p.sitMob(o) ||
 		p.openTrade(r, o) || p.giveMob(o) || (!piglin && p.mayOpenMob(o))
+	if accepted {
+		// As BDS: a mob that accepts a player's interaction (fed, leashed, named, ridden,
+		// traded with) becomes persistent and never despawns.
+		o.m.SetPersistent()
+	}
 }
 
 // componentsOnly reports the mob types whose right-click offers nothing but the
 // components' interactions, matching BDS: piglins and piglin brutes.
 func componentsOnly(typ string) bool {
-	return typ == "minecraft:piglin" || typ == "minecraft:piglin_brute"
+	return typ == entityname.Piglin || typ == entityname.PiglinBrute
 }
 
 // runInteraction does the item work of a minecraft:interact that applied: spawn_items,
@@ -189,9 +202,6 @@ func (s *Host) spawnInteractDrop(r *world.Region, it ItemStack, from mgl32.Vec3)
 	s.spawnItemFor(r, s.freshStack(it), from, vel, mobDropDelay, 0)
 }
 
-// nameTagItem is the name tag.
-const nameTagItem = "minecraft:name_tag"
-
 // nameMob is a renamed name tag used on a mob, NameableComponent's interaction (1.26.60
 // getInteraction, its callback): the mob takes the tag's custom name
 // (nameEntity: name, flag, persistent, name actions) and the player uses the item up
@@ -199,7 +209,7 @@ const nameTagItem = "minecraft:name_tag"
 // does a mob without minecraft:nameable. True if the mob was named.
 func (p *Player) nameMob(o *Mob) bool {
 	held := p.inventory.Held()
-	if held.Name != nameTagItem || o.gone || o.m.Dead() {
+	if held.Name != itemname.NameTag || o.gone || o.m.Dead() {
 		return false
 	}
 	name := held.CustomName()

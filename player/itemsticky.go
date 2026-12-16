@@ -2,6 +2,7 @@ package player
 
 import (
 	"github.com/go-gl/mathgl/mgl32"
+	"github.com/helix-bedrock/helix-data/blockname"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/world/cube"
 )
@@ -39,7 +40,8 @@ func (s *Host) itemBounce(r *world.Region, feet mgl32.Vec3, fall float32) (float
 }
 
 // itemStickyBlocks slows an item by the slime or honey it rests on, then by the honey blocks
-// its box is in, after its move as BDS's stand-on and entity inside systems run.
+// its box is in, and lets the bubble columns it is in push it, after its move as BDS's
+// stand-on and entity inside systems run.
 func (i *ItemActor) itemStickyBlocks(r *world.Region, pos mgl32.Vec3, inWater bool) {
 	if i.onGround {
 		i.standOnSlow(r, pos)
@@ -47,6 +49,8 @@ func (i *ItemActor) itemStickyBlocks(r *world.Region, pos mgl32.Vec3, inWater bo
 	if !inWater {
 		i.insideHoney(r, pos)
 	}
+	half := mgl32.Vec3{itemHalfSize, itemHalfSize, itemHalfSize}
+	i.vel[1], _ = i.s.bubblePush(r, pos.Sub(half), pos.Add(half), i.vel[1])
 }
 
 // standOnSlow is slime's and honey's stand-on slowdown for an item resting on one.
@@ -58,7 +62,7 @@ func (i *ItemActor) standOnSlow(r *world.Region, pos mgl32.Vec3) {
 	if !ok {
 		return
 	}
-	if name := i.s.reg.Blocks.Name(b); name != nameSlimeBlock && name != nameHoneyBlock {
+	if name := i.s.reg.Blocks.Name(b); name != nameSlimeBlock && name != blockname.HoneyBlock {
 		return
 	}
 	k := abs32(i.vel[1])*standOnKeepPerVY + standOnKeep
@@ -74,7 +78,7 @@ func (i *ItemActor) insideHoney(r *world.Region, pos mgl32.Vec3) {
 		for y := from[1]; y <= to[1]; y++ {
 			for z := from[2]; z <= to[2]; z++ {
 				b, ok := r.Block(cube.Pos{x, y, z}, 0)
-				if !ok || i.s.reg.Blocks.Name(b) != nameHoneyBlock {
+				if !ok || i.s.reg.Blocks.Name(b) != blockname.HoneyBlock {
 					continue
 				}
 				i.vel[0] *= honeyKeep

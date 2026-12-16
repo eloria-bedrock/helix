@@ -16,22 +16,23 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/helix-bedrock/helix-data/data"
-	"github.com/helix-bedrock/helix/attach"
+	"github.com/helix-bedrock/helix/block/attach"
+	"github.com/helix-bedrock/helix/block/connect"
+	"github.com/helix-bedrock/helix/block/copper"
+	"github.com/helix-bedrock/helix/block/fall"
+	"github.com/helix-bedrock/helix/block/farm"
+	"github.com/helix-bedrock/helix/block/fire"
+	"github.com/helix-bedrock/helix/block/liquid"
 	"github.com/helix-bedrock/helix/circuit"
-	"github.com/helix-bedrock/helix/connect"
-	"github.com/helix-bedrock/helix/copper"
-	"github.com/helix-bedrock/helix/crafting"
-	"github.com/helix-bedrock/helix/daytime"
-	"github.com/helix-bedrock/helix/fall"
-	"github.com/helix-bedrock/helix/farm"
-	"github.com/helix-bedrock/helix/fire"
-	"github.com/helix-bedrock/helix/liquid"
-	"github.com/helix-bedrock/helix/loot"
+	"github.com/helix-bedrock/helix/game/crafting"
+	"github.com/helix-bedrock/helix/game/daytime"
+	"github.com/helix-bedrock/helix/game/loot"
+	"github.com/helix-bedrock/helix/game/portal"
+	"github.com/helix-bedrock/helix/game/weather"
 	"github.com/helix-bedrock/helix/mob"
-	"github.com/helix-bedrock/helix/network"
-	"github.com/helix-bedrock/helix/portal"
-	"github.com/helix-bedrock/helix/registry"
-	"github.com/helix-bedrock/helix/weather"
+	"github.com/helix-bedrock/helix/server/network"
+	"github.com/helix-bedrock/helix/server/ops"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/conn"
@@ -82,7 +83,16 @@ type Level struct {
 	// SpawnRadius is the spawnradius game rule: how far around the world spawn a player
 	// without a bed respawns.
 	SpawnRadius int32
-	GameRules   []protocol.GameRule
+	// CommandBlocksEnabled is the commandblocksenabled game rule: off, no command block runs
+	// its command (each one's success count goes to 0).
+	CommandBlocksEnabled bool
+	// CommandBlockOutput is the commandblockoutput game rule: on, a command block's
+	// successful output is shown to operators in chat; off, it is only kept in the block.
+	CommandBlockOutput bool
+	// MaxCommandChainLength is the maxcommandchainlength game rule: how many chain command
+	// blocks one run walks at most (BDS's default 65535).
+	MaxCommandChainLength int32
+	GameRules             []protocol.GameRule
 }
 
 // HostConfig is what the server gives the players.
@@ -134,6 +144,10 @@ type HostConfig struct {
 	// TracePackets names packet types logged whole, both ways, at info level, such as
 	// "Interact" (player/trace.go). Empty logs none.
 	TracePackets []string
+	// Operators is the server's operator list (permissions.json), which gives each joining
+	// player its permission level; online players get a new level when it changes. Nil leaves
+	// players at the level they were saved with.
+	Operators *ops.List
 }
 
 // Host runs the players of one server: it admits them, owns the player
@@ -147,6 +161,8 @@ type Host struct {
 	log          *slog.Logger
 	onPanic      func(v any, stack []byte)
 	onTick       func()
+	// ticks is the Host's part in freezing and stepping the world's ticks (tickstate.go).
+	ticks tickGate
 	// onPlayerPanic is HostConfig.OnPlayerPanic.
 	onPlayerPanic func(p *Player, v any, stack []byte) bool
 	reg           *registry.Registry
@@ -180,8 +196,12 @@ type Host struct {
 	connections *connect.Table
 	// attach is what holds torches, lanterns and ladders.
 	attach *attach.Table
+	// sculk is the block states sculk catalysts' charge spreads with.
+	sculk *sculkBlocks
 	// circuits is what redstone answers for. Set before any player joins.
 	circuits CircuitHooks
+	// operators is HostConfig.Operators: the operator list; nil for none.
+	operators *ops.List
 	// clock is the world's time. Set before any player joins.
 	clock *daytime.Clock
 	// weather is the world's weather and chunkWeather what says where it rains; nil for none.
@@ -221,6 +241,9 @@ type Host struct {
 	storageIDs atomic.Int32
 	// mobs runs every mob from its entity definition.
 	mobs *mob.Runtime
+	// playerEvents is the events of the player's entity file (BDS's raid omen events), read
+	// at boot, which /event entity runs on a player. Read only after boot.
+	playerEvents map[string]struct{}
 	// propertySync is a SyncActorProperty for each mob type with client-synced properties,
 	// sent on join (mobprops.go).
 	propertySync []packet.Packet
@@ -236,6 +259,8 @@ type Host struct {
 	mobScratch sync.Pool
 	// maps is every loaded map; mapPalette what blocks and biomes draw on them.
 	maps *mapStore
+	// trackers are the lodestone tracking records compasses point by.
+	trackers *trackDB
 	// structures are the saved structures structure blocks and /structure share.
 	structures *structureStore
 	mapPalette *mapPalette
@@ -288,6 +313,7 @@ func NewHost(conf HostConfig, setup *Setup) (*Host, error) {
 		game:          g,
 		connections:   t.connections,
 		attach:        t.attach,
+		sculk:         newSculkBlocks(conf.Registry.Blocks),
 		chests:        t.chests,
 		coppers:       copper.NewTable(conf.Registry.Blocks),
 		furnaces:      t.furnaces,
@@ -295,12 +321,14 @@ func NewHost(conf HostConfig, setup *Setup) (*Host, error) {
 		drops:         t.drops,
 		entityLoot:    t.entityLoot,
 		foods:         foodTable(conf.Registry.Items),
+		operators:     conf.Operators,
 	}
 	h.mobFoods = mobFoodTable(h.foods)
 	if h.mapPalette, err = loadMapPalette(conf.Registry); err != nil {
 		return nil, err
 	}
 	h.maps = newMapStore(conf.WorldStore)
+	h.trackers = newTrackDB(conf.WorldStore)
 	h.structures = newStructureStore(conf.WorldStore)
 	if conf.Items != nil {
 		h.startHeldWriter(conf.Items)
@@ -310,6 +338,9 @@ func NewHost(conf HostConfig, setup *Setup) (*Host, error) {
 		g.toGlobal.start(h.global.run)
 	}
 	h.setUpCommands()
+	if h.operators != nil {
+		h.operators.OnChange(h.operatorsChanged)
+	}
 	for _, c := range g.changes() {
 		c.Run()
 	}
@@ -321,7 +352,12 @@ func NewHost(conf HostConfig, setup *Setup) (*Host, error) {
 	setup.h.owners.OnChange(h.refreshVisibility)
 	h.hookDimensions()
 	h.hookBlockChanges()
-	h.global.run(func() { h.global.tick = h.globalTick })
+	h.global.run(func() {
+		h.global.tick = h.globalTick
+		if h.overworld != nil {
+			h.global.length = h.overworld.TickLength
+		}
+	})
 	return h, nil
 }
 

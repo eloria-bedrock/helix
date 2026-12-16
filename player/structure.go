@@ -10,20 +10,20 @@ import (
 	"sync/atomic"
 
 	"github.com/go-gl/mathgl/mgl32"
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/world/chunk"
 	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/world/mcdb"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/blockname"
 )
 
 // Saving and placing structures as BDS 1.26.70 does, for structure blocks and /structure.
 // A box can reach into chunks another region owns: each chunk's part runs on its owner
 // (through Dimension.RunAt when it is not the caller's), and the work finishes on the region
 // that ran the last part. When the caller's region holds every chunk, everything runs at once.
-
-// structureVoidName is the block a save leaves out: its cell keeps whatever a load finds.
-const structureVoidName = "minecraft:structure_void"
 
 // Errors a structure save or load reports, each one of BDS's /structure messages.
 var (
@@ -142,7 +142,7 @@ func (s *Host) captureStructure(r *world.Region, at cube.Pos, size [3]int32, o c
 func (s *Host) captureChunk(r *world.Region, c *structureCapture, lo, hi cube.Pos, cx, cz int32, o captureOptions) {
 	blocks := s.reg.Blocks
 	air := blocks.Air()
-	void, hasVoid := blocks.Block(structureVoidName)
+	void, hasVoid := blocks.Block(blockname.StructureVoid)
 	x0, x1 := max(lo[0], int(cx)<<4), min(hi[0], int(cx)<<4+15)
 	z0, z1 := max(lo[2], int(cz)<<4), min(hi[2], int(cz)<<4+15)
 	var ticks []int32
@@ -165,7 +165,7 @@ func (s *Host) captureChunk(r *world.Region, c *structureCapture, lo, hi cube.Po
 					}
 					var data map[string]any
 					if be, ok := r.BlockEntity(pos); ok {
-						data = map[string]any{"block_entity_data": maps.Clone(be.SaveData(pos))}
+						data = map[string]any{nbtkey.BlockEntityData: maps.Clone(be.SaveData(pos))}
 					}
 					if ticks = r.AppendTickDelays(ticks[:0], pos); len(ticks) > 0 {
 						if data == nil {
@@ -254,7 +254,7 @@ func (s *Host) finishCapture(c *structureCapture) *mcdb.StructureTemplate {
 // version.
 func (s *Host) paletteEntry(id uint32) map[string]any {
 	blocks := s.reg.Blocks
-	return map[string]any{"name": blocks.Name(id), "states": maps.Clone(blocks.States(id)), "version": blocks.Version(id)}
+	return map[string]any{nbtkey.BlockName: blocks.Name(id), nbtkey.States: maps.Clone(blocks.States(id)), nbtkey.Version: blocks.Version(id)}
 }
 
 // eachStructureChunk runs part for every chunk column the box lo..hi touches, on the region
@@ -472,10 +472,10 @@ func (pl *structurePlacement) placeCell(r *world.Region, i int32, pos cube.Pos) 
 		r.SetBlock(pos, 1, b1)
 	}
 	data := t.PositionData[i]
-	if saved, ok := data["block_entity_data"].(map[string]any); ok {
+	if saved, ok := data[nbtkey.BlockEntityData].(map[string]any); ok {
 		saved = maps.Clone(saved)
-		saved["x"], saved["y"], saved["z"] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
-		if be, ok := (chestEntities{s: s}).Load(pos, saved); ok {
+		saved[nbtkey.X], saved[nbtkey.Y], saved[nbtkey.Z] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
+		if be, ok := s.blockEntityMaker(r).Load(pos, saved); ok {
 			r.SetBlockEntity(pos, be)
 			if sb, ok := be.(*StructureBlock); ok {
 				s.setStructureType(r, pos, sb.Mode)
@@ -492,6 +492,15 @@ func (pl *structurePlacement) placeCell(r *world.Region, i int32, pos cube.Pos) 
 		}
 	}
 	return true
+}
+
+// blockEntityMaker is the dimension's whole list of block entities, as a chunk load uses:
+// circuit's (pistons, moving blocks, comparators, ...) wrap the Host's own. Runs: owner of r.
+func (s *Host) blockEntityMaker(r *world.Region) world.BlockEntities {
+	if m := r.Dimension().BlockEntityMaker(); m != nil {
+		return m
+	}
+	return chestEntities{s: s}
 }
 
 // block is the turned block a layer has at cell i; false for void or an unknown block.
@@ -520,21 +529,21 @@ func (pl *structurePlacement) placeEntities(r *world.Region) {
 	origin := mgl32.Vec3{float32(pl.t.Origin[0]), float32(pl.t.Origin[1]), float32(pl.t.Origin[2])}
 	at := blockVec(pl.at)
 	for _, saved := range pl.t.Entities {
-		pos, ok := floats(saved["Pos"])
+		pos, ok := floats(saved[nbtkey.Pos])
 		if !ok || len(pos) != 3 {
 			continue
 		}
 		var yaw, pitch float32
-		if rot, ok := floats(saved["Rotation"]); ok && len(rot) == 2 {
+		if rot, ok := floats(saved[nbtkey.Rotation]); ok && len(rot) == 2 {
 			yaw, pitch = rot[0], rot[1]
 		}
 		e, yaw := pl.turn.entity(pl.t.Size, mgl32.Vec3{pos[0], pos[1], pos[2]}.Sub(origin), yaw)
 		p := at.Add(e)
 		data := maps.Clone(saved)
 		id := itemUniqueIDBase | rand.Int64N(itemUniqueIDBase) //nolint:gosec // an entity ID, not a secret
-		data["UniqueID"] = id
-		data["Pos"] = []float32{p[0], p[1], p[2]}
-		data["Rotation"] = []float32{yaw, pitch}
+		data[nbtkey.UniqueID] = id
+		data[nbtkey.Pos] = []float32{p[0], p[1], p[2]}
+		data[nbtkey.Rotation] = []float32{yaw, pitch}
 		cp := world.ChunkPos(int32(world.BlockAt(p)[0]), int32(world.BlockAt(p)[2])) //nolint:gosec // inside the world's edge
 		load := func(o *world.Region) { pl.s.loadEntity(o, cp, chunk.Entity{ID: id, Data: data}) }
 		if _, ok := r.Block(world.BlockAt(p), 0); ok {

@@ -4,25 +4,13 @@ import (
 	"maps"
 
 	"github.com/helix-bedrock/helix/world"
+	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
-)
+	"github.com/helix-bedrock/world/nbtkey"
 
-// Structure blocks as BDS 1.26.70: the "StructureBlock" block entity with its save, the
-// client's StructureBlockUpdate, the block's structure_block_type state following the mode,
-// and redstone running the mode on the rising edge of power. The client opens the editor on
-// its own; the server sends nothing on use, as BDS. Saving and placing structures are in
-// structure.go, the store and the template packets in structurestore.go.
-//
-// Not built: BDS's optional name hook on the update (it strips "mystructure:" and hands the
-// update elsewhere when enabled; what enables it is not known).
-const (
-	// structureBlockName is the structure block's block.
-	structureBlockName = "minecraft:structure_block"
-	// structureBlockEntityID is the block entity's saved id.
-	structureBlockEntityID = "StructureBlock"
-	// structureTypeState is the block state that shows the mode.
-	structureTypeState = "structure_block_type"
+	"github.com/helix-bedrock/helix-data/blockname"
+	"github.com/helix-bedrock/helix-data/statename"
 )
 
 // Structure block modes, BDS's numbering, also the index into structureTypes.
@@ -34,6 +22,9 @@ const (
 	StructureModeInvalid
 	StructureModeExport
 )
+
+// ContainerStructureEditor is a structure block's editor screen, with no slots.
+const ContainerStructureEditor = ContainerHorse + 1
 
 // structureTypes are the structure_block_type values by mode.
 var structureTypes = [...]string{"data", "save", "load", "corner", "invalid", "export"}
@@ -115,7 +106,7 @@ func (sb *StructureBlock) BlockEntityPlaced(r *world.Region, pos cube.Pos) {
 
 // KeepBlockEntity keeps the settings when only the mode state changes.
 func (sb *StructureBlock) KeepBlockEntity(block uint32) bool {
-	return sb.s.reg.Blocks.Name(block) == structureBlockName
+	return sb.s.reg.Blocks.Name(block) == blockname.StructureBlock
 }
 
 // Changed saves the chunk, sets the mode's block state and tells clients. Runs: owner.
@@ -133,12 +124,12 @@ func (s *Host) setStructureType(r *world.Region, pos cube.Pos, mode int32) {
 	}
 	blocks := s.reg.Blocks
 	b, ok := r.Block(pos, 0)
-	if !ok || blocks.Name(b) != structureBlockName {
+	if !ok || blocks.Name(b) != blockname.StructureBlock {
 		return
 	}
 	states := maps.Clone(blocks.States(b))
-	states[structureTypeState] = structureTypes[mode]
-	if next, ok := blocks.StateID(structureBlockName, states); ok && next != b {
+	states[statename.StructureBlockType] = structureTypes[mode]
+	if next, ok := blocks.StateID(blockname.StructureBlock, states); ok && next != b {
 		r.SetBlock(pos, 0, next)
 	}
 }
@@ -151,7 +142,7 @@ func (s *Host) loadStructureBlock(saved map[string]any) *StructureBlock {
 	sb.saved = maps.Clone(saved)
 	sb.Mode, _ = saved["data"].(int32)
 	sb.RedstoneSaveMode, _ = saved["redstoneSaveMode"].(int32)
-	for i, axis := range [...]string{"x", "y", "z"} {
+	for i, axis := range [...]string{nbtkey.X, nbtkey.Y, nbtkey.Z} {
 		sb.Offset[i], _ = saved[axis+"StructureOffset"].(int32)
 		if v, ok := saved[axis+"StructureSize"].(int32); ok {
 			sb.Size[i] = v
@@ -208,14 +199,14 @@ var structureBlockKeys = [...]string{
 func (sb *StructureBlock) SaveData(pos cube.Pos) map[string]any {
 	m := maps.Clone(sb.saved)
 	if m == nil {
-		m = map[string]any{"isMovable": uint8(1)}
+		m = map[string]any{nbtkey.IsMovable: uint8(1)}
 	}
-	m["id"] = structureBlockEntityID
-	m["x"], m["y"], m["z"] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
+	m[nbtkey.ID] = nbtkey.BlockEntityStructureBlock
+	m[nbtkey.X], m[nbtkey.Y], m[nbtkey.Z] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
 	m["data"] = sb.Mode
 	m["redstoneSaveMode"] = sb.RedstoneSaveMode
 	m["isPowered"] = boolByte(sb.powered)
-	for i, axis := range [...]string{"x", "y", "z"} {
+	for i, axis := range [...]string{nbtkey.X, nbtkey.Y, nbtkey.Z} {
 		m[axis+"StructureOffset"] = sb.Offset[i]
 		m[axis+"StructureSize"] = sb.Size[i]
 	}
@@ -243,9 +234,37 @@ func (sb *StructureBlock) SaveData(pos cube.Pos) map[string]any {
 func (sb *StructureBlock) NetworkData(pos cube.Pos) map[string]any { return sb.SaveData(pos) }
 
 // mayEditStructures is BDS's operator block check for the structure editor: a player who
-// builds instantly and has operator commands.
+// builds instantly, has a command permission level above any and has operator commands.
 func (p *Player) mayEditStructures() bool {
-	return p.abilities.Flag(AbilityInstantBuild) && p.abilities.Flag(AbilityOperatorCommands)
+	a := &p.abilities
+	return a.Flag(AbilityInstantBuild) && a.CommandPermission != CommandPermissionAny && a.Flag(AbilityOperatorCommands)
+}
+
+// useStructureBlock is the structure block's use, as BDS 1.26.70: the click is always taken,
+// so nothing is resent and the held item is not placed, and a player who may edit structures
+// gets the editor: the next window ID and ContainerOpen of the structure editor type at the
+// block. BDS opens it on every click, even over an open window, and keeps no window for it;
+// the client's ContainerClose is answered as for any window. ContainerOpenEvent may stop it.
+func (p *Player) useStructureBlock(r *world.Region, u *BlockUse) bool {
+	if _, ok := StructureBlockAt(r, u.Pos); !ok || !p.mayEditStructures() {
+		return true
+	}
+	o := windowOpening{kind: ContainerStructureEditor, window: byte(protocol.ContainerTypeStructureEditor), pos: u.Pos, entity: -1}
+	if !p.mayOpen(r, &o) {
+		return true
+	}
+	if p.window.open {
+		// The client has no screen up when it clicks a block: what the server still has
+		// open was closed without a ContainerClose.
+		p.leaveWindow(r, false)
+	}
+	p.window.nextID()
+	p.send(&packet.ContainerOpen{
+		WindowID: p.window.id, ContainerType: o.window,
+		ContainerPosition: blockPos(u.Pos), ContainerEntityUniqueID: o.entity,
+	})
+	p.flush()
+	return true
 }
 
 // inStructureReach is BDS's reach check for the editor: the block's corner within 14 blocks

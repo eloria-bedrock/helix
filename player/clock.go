@@ -1,7 +1,7 @@
 package player
 
 import (
-	"github.com/helix-bedrock/helix/daytime"
+	"github.com/helix-bedrock/helix/game/daytime"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
 )
@@ -53,7 +53,7 @@ func (s *Host) SyncClocks() {
 				continue
 			}
 			if world == nil {
-				world = clockSync(s.clock.Time(), false)
+				world = clockSync(s.clock.Time(), s.clockPaused())
 			}
 			p.sendNow(world)
 		}

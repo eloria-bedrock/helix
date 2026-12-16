@@ -5,16 +5,13 @@ import (
 	"math/rand/v2"
 
 	"github.com/go-gl/mathgl/mgl32"
-	"github.com/helix-bedrock/helix/portal"
+	"github.com/helix-bedrock/helix/game/portal"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/world/mcdb"
 )
-
-// nameEnderEye is the eye of ender, which fills end portal frames.
-const nameEnderEye = "minecraft:ender_eye"
 
 // BDS 1.26.60's portal timing for players (the portal cooldown, the actor portal tick and
 // the game mode's effect on it).

@@ -2,21 +2,26 @@ package player
 
 import (
 	"encoding/json"
+	"maps"
 	"math"
 	"math/rand/v2"
+	"reflect"
 	"sync"
 
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/entity/behavior"
 	"github.com/helix-bedrock/entity/definition"
-	"github.com/helix-bedrock/helix/daytime"
+	"github.com/helix-bedrock/helix/game/daytime"
+	"github.com/helix-bedrock/helix/game/village"
 	"github.com/helix-bedrock/helix/mob"
-	"github.com/helix-bedrock/helix/registry"
-	"github.com/helix-bedrock/helix/village"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
+
+	"github.com/helix-bedrock/helix-data/entityname"
+	"github.com/helix-bedrock/helix-data/statename"
 )
 
 // The engine side of mobs: the Host answers the mob runtime's questions (mob.Env), and Mob
@@ -43,7 +48,11 @@ func (s *Host) setUpMobs() {
 	s.mobs = mob.NewRuntime(blocks, s, s.log)
 	s.mobs.ItemRules = itemRules{s}
 	for _, t := range s.reg.EntityTypes.All() {
-		if t.Name == registry.Player || len(t.Definition) == 0 {
+		if t.Name == registry.Player {
+			s.playerEvents = definitionEvents(t.Definition)
+			continue
+		}
+		if len(t.Definition) == 0 {
 			continue
 		}
 		if err := s.mobs.Parse(t.Name, t.Definition); err != nil {
@@ -60,8 +69,11 @@ func (s *Host) setUpMobs() {
 	}
 }
 
-// CanSpawnMob reports whether typ has a definition the mob runtime runs.
-func (s *Host) CanSpawnMob(typ string) bool { return s.mobs != nil && s.mobs.Has(typ) }
+// CanSpawnMob reports whether typ has a definition the mob runtime runs. A projectile's is
+// not one: SpawnProjectile makes those.
+func (s *Host) CanSpawnMob(typ string) bool {
+	return s.mobs != nil && s.mobs.Has(typ) && !s.isProjectile(typ)
+}
 
 // Mob is a mob in the world: its entity and the mob runtime's state. Runs: owner of its
 // entity.
@@ -76,8 +88,10 @@ type Mob struct {
 	portal mobPortal
 	// frost is its Frost Walker's last tick (frostwalk.go).
 	frost frostWalk
-	m     *mob.Mob
-	moves actorMoves
+	// armorKB is what its armour has put on its knockback resistance (armormods.go).
+	armorKB armorKnockback
+	m       *mob.Mob
+	moves   actorMoves
 	// effectTable is the effects the mob's were last matched with (effectsRedefined).
 	effectTable *map[int32]*Effect
 	// hazards are the hazard blocks its box touched when it thought (thinkHazards).
@@ -91,6 +105,9 @@ type Mob struct {
 	sentBody ItemStack
 	// sentProps are the property values viewers were last sent (mobprops.go).
 	sentProps []definition.Value
+	// sentData is the actor data viewers were last sent, so FlagsChanged sends only the keys
+	// that changed, as BDS does.
+	sentData protocol.EntityMetadata
 	// died is set once the death event went out.
 	died bool
 	gone bool
@@ -141,6 +158,9 @@ type Mob struct {
 	deathDrops *[]deathDrop
 	deathXP    int32
 	deathXPSet bool
+	// sculkTaken is set when a sculk catalyst took the mob's death: it drops no experience and
+	// no other catalyst takes it.
+	sculkTaken bool
 }
 
 // Entity returns the mob's entity.
@@ -191,7 +211,7 @@ func (s *Host) newMob(typ string, pos mgl32.Vec3, yaw float32, method definition
 
 // newMobID is newMob with the unique ID given, as a saved mob keeps its own.
 func (s *Host) newMobID(uid int64, typ string, pos mgl32.Vec3, yaw float32, method definition.InitMethod, initEvent string) (*Mob, bool) {
-	if s.mobs == nil {
+	if !s.CanSpawnMob(typ) {
 		return nil, false
 	}
 	o := &Mob{s: s, needEquip: method != definition.InitLoaded}
@@ -202,7 +222,7 @@ func (s *Host) newMobID(uid int64, typ string, pos mgl32.Vec3, yaw float32, meth
 		return nil, false
 	}
 	o.m = m
-	if typ == typeWitherName && method != definition.InitLoaded {
+	if typ == entityname.Wither && method != definition.InitLoaded {
 		o.witherNew = true
 	}
 	if typ == armorStandID {
@@ -218,7 +238,9 @@ func (o *Mob) add(d *world.Dimension) {
 	rot := world.Rotation{Yaw: yaw, HeadYaw: head}
 	o.moves.start(pos, rot, actorMoveDropped, actorMoveFar)
 	o.moves.head = true
-	o.entity = d.AddEntity(o.config(pos, rot))
+	// Set before the entity goes live: its region may tick it before Add returns.
+	o.entity = d.NewEntity(o.config(pos, rot))
+	d.Add(o.entity)
 	e := o.entity
 	o.m.SetBoxListener(func(b behavior.Box) { e.SetActorBox(mglVec(b.Min), mglVec(b.Max)) })
 }
@@ -297,13 +319,22 @@ func (m *Mob) spawnPackets(e *world.Entity) []packet.Packet {
 	if a.hasJump {
 		attrs = append(attrs, protocol.AttributeValue{Name: attrJumpStrengthName, Value: a.jump, Max: max(a.jumpMax, a.jump)})
 	}
+	md := m.shownData()
 	pks := m.spawnEquipment([]packet.Packet{&packet.AddActor{
 		EntityUniqueID: e.UniqueID(), EntityRuntimeID: e.RuntimeID(), EntityType: m.m.Type(),
 		Position: e.Position(), Velocity: mglVec(m.m.Body().Vel),
 		Pitch: pitch, Yaw: yaw, HeadYaw: head, BodyYaw: body,
-		Attributes: attrs, EntityMetadata: m.metadata(), EntityLinks: m.rideLinks(e),
+		Attributes: attrs, EntityMetadata: md, EntityLinks: m.rideLinks(e),
 		EntityProperties: m.spawnProperties(),
 	}})
+	if m.wither != nil {
+		// BDS 1.26.70 follows a wither's AddActor with its whole actor data again (recorded).
+		// Without it a client that gets the wither back, after it left the client's range,
+		// plays the charge-up again (shield and spin, reported in game): the client starts
+		// a new wither charging and the spawning frames in the AddActor alone do not stop it.
+		// Whether BDS does this for every mob was not recorded.
+		pks = append(pks, &packet.SetActorData{EntityRuntimeID: e.RuntimeID(), EntityMetadata: md})
+	}
 	return pks
 }
 
@@ -335,6 +366,9 @@ func (m *Mob) publish(*world.Entity) {
 func (m *Mob) goals(e *world.Entity) {
 	if e.Region() == nil || m.gone {
 		return
+	}
+	if w := m.wither; w != nil && w.spawn == 0 && w.dying == 0 && w.stun <= 1 && !m.m.Dead() {
+		m.witherFly(m.s.Actor(e.Region(), m.m.Target()))
 	}
 	m.m.Goals()
 }
@@ -385,6 +419,8 @@ func (m *Mob) apply(e *world.Entity) {
 		// A despawned mob (a creeper that blew up) leaves no experience, as in BDS.
 		if r := e.Region(); r != nil && m.m.Dead() {
 			m.dropExperience(r)
+		} else if !m.m.Dead() {
+			m.s.entityRemoved(e, RemoveDespawned)
 		}
 		m.remove(e)
 		return
@@ -534,6 +570,7 @@ func (m *Mob) hurtWith(amount float32, by behavior.ID, cause DamageCause, ignore
 		}
 		m.entity.Send(actorEvent(m.entity.RuntimeID(), packet.ActorEventDeath))
 		m.dropsOfDeath(r, cause)
+		m.postDeathEvent(r)
 		if k := m.killerMob(r); k != nil {
 			k.CelebrateKill(r, m.m)
 		}
@@ -709,12 +746,48 @@ func (m *Mob) Hurt(_ *mob.Mob, amount float32, cause int) {
 	m.hurt(amount, nil, DamageCause(cause))
 }
 
-// FlagsChanged sends the mob's new actor data.
+// FlagsChanged sends the keys of the mob's actor data that changed since viewers were last
+// sent it, as BDS does (recorded on 1.26.70: after the AddActor, a wither's updates carry only
+// its flags and its charge-up count). Spawning frames is shown in the AddActor only.
 func (m *Mob) FlagsChanged(*mob.Mob) {
 	if m.entity == nil || m.entity.Region() == nil {
 		return
 	}
-	m.entity.Send(actorData(m.entity.RuntimeID(), m.metadata()))
+	md := m.metadata()
+	delete(md, protocol.EntityDataKeySpawningFrames)
+	if m.sentData == nil {
+		m.sentData = protocol.EntityMetadata{}
+	}
+	changed := protocol.EntityMetadata{}
+	for k, v := range md {
+		if old, ok := m.sentData[k]; !ok || !sameData(old, v) {
+			changed[k] = v
+			m.sentData[k] = v
+		}
+	}
+	if len(changed) > 0 {
+		m.entity.Send(actorData(m.entity.RuntimeID(), changed))
+	}
+}
+
+// shownData is the mob's whole actor data for an AddActor. The first one is also what later
+// changes are compared with; a later viewer's must not reset it, or earlier viewers would
+// miss a change made since the last update.
+func (m *Mob) shownData() protocol.EntityMetadata {
+	md := m.metadata()
+	if m.sentData == nil {
+		m.sentData = maps.Clone(md)
+	}
+	return md
+}
+
+// sameData reports whether two actor data values are equal; values that cannot be compared
+// with == (NBT maps, lists) are compared deeply.
+func sameData(a, b any) bool {
+	if a == nil || b == nil || !reflect.TypeOf(a).Comparable() || !reflect.TypeOf(b).Comparable() {
+		return reflect.DeepEqual(a, b)
+	}
+	return a == b
 }
 
 // --- player hits mob ---
@@ -784,7 +857,7 @@ func (p *Player) attackMob(o *Mob) {
 			h.attackerAfter(o)
 		}
 	}
-	playSound(r, p.eyeBlock(), soundEvent{name: sound, pos: pos, extra: -1, entity: "minecraft:player"}, p.viewer)
+	playSound(r, p.eyeBlock(), soundEvent{name: sound, pos: pos, extra: -1, entity: entityname.Player}, p.viewer)
 	p.flush()
 }
 
@@ -1049,8 +1122,8 @@ func (s *Host) SetBlock(r *world.Region, p behavior.Pos, b behavior.PlacedBlock,
 			return
 		}
 	}
-	if b.State == stateEggCount && b.Value >= 0 && int(b.Value) < len(eggCounts) {
-		id = s.withState(id, stateEggCount, eggCounts[b.Value])
+	if b.State == statename.TurtleEggCount && b.Value >= 0 && int(b.Value) < len(eggCounts) {
+		id = s.withState(id, statename.TurtleEggCount, eggCounts[b.Value])
 	}
 	at := cube.Pos{int(p.X), int(p.Y), int(p.Z)}
 	r.SetBlock(at, 0, id)

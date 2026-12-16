@@ -10,30 +10,35 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
+	"os"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/helix-bedrock/helix/plugin"
+	"github.com/helix-bedrock/helix/server/plugin"
 
-	"github.com/helix-bedrock/helix/liquid"
+	"github.com/helix-bedrock/helix/block/liquid"
 
 	"github.com/google/uuid"
+	"github.com/helix-bedrock/helix/block/fall"
+	"github.com/helix-bedrock/helix/block/farm"
+	"github.com/helix-bedrock/helix/block/fire"
 	"github.com/helix-bedrock/helix/circuit"
+	"github.com/helix-bedrock/helix/command"
 	"github.com/helix-bedrock/helix/commands"
-	"github.com/helix-bedrock/helix/daytime"
-	"github.com/helix-bedrock/helix/fall"
-	"github.com/helix-bedrock/helix/farm"
-	"github.com/helix-bedrock/helix/fire"
+	"github.com/helix-bedrock/helix/game/daytime"
+	"github.com/helix-bedrock/helix/game/portal"
+	"github.com/helix-bedrock/helix/game/weather"
 	"github.com/helix-bedrock/helix/generator"
-	"github.com/helix-bedrock/helix/network"
 	"github.com/helix-bedrock/helix/player"
-	"github.com/helix-bedrock/helix/portal"
-	"github.com/helix-bedrock/helix/registry"
-	"github.com/helix-bedrock/helix/weather"
+	"github.com/helix-bedrock/helix/server/network"
+	"github.com/helix-bedrock/helix/server/ops"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/nethernet"
 	"github.com/helix-bedrock/protocol/auth"
@@ -41,6 +46,8 @@ import (
 	"github.com/helix-bedrock/protocol/version"
 	"github.com/helix-bedrock/world/hxdb"
 	"github.com/helix-bedrock/world/mcdb"
+
+	"github.com/helix-bedrock/helix-data/itemname"
 )
 
 // Config configures a Server. Start from [DefaultConfig].
@@ -54,6 +61,12 @@ type Config struct {
 	LevelName string
 	// WorldsDir is the folder worlds are kept in, as BDS's worlds folder.
 	WorldsDir string
+	// StructuresDir is a folder of .mcstructure files that structure blocks and /structure
+	// load from, laid out as a behaviour pack's structures folder: <namespace>/<name>.mcstructure,
+	// and for the mystructure namespace also <name>.mcstructure. It is looked in after
+	// structures kept in memory and before the world. Helix's own addition (BDS reads them only
+	// from behaviour packs); empty reads no folder.
+	StructuresDir string
 	// TracePackets names packet types logged whole, both ways, at info level (such as
 	// "Interact", "ItemStackRequest"), for in-game testing. Empty logs none.
 	TracePackets []string
@@ -127,8 +140,14 @@ type Config struct {
 	Redstone circuit.Config
 	// MaxPlayers is how many players may be online at once.
 	MaxPlayers int
-	// OnlineMode requires every player to be signed in to Xbox Live.
+	// OnlineMode requires every player to be signed in to Xbox Live. With it off, the
+	// operator list grants nothing, since any client may claim any name or XUID.
 	OnlineMode bool
+	// OperatorsFile is the operator list, BDS's permissions.json: the players who join as
+	// operators (or members or visitors), by XUID or by a name bound to the first
+	// Xbox Live account that joins with it (package ops). It is read again when it changes
+	// and on /permission reload. Empty keeps the list in memory only.
+	OperatorsFile string
 	// NetherNet configures the NetherNet transport, BDS's default.
 	NetherNet NetherNetConfig
 	// RakNet configures the RakNet transport.
@@ -214,11 +233,13 @@ func DefaultConfig() Config {
 		Name:              "Dedicated Server",
 		LevelName:         "Bedrock level",
 		WorldsDir:         "worlds",
+		StructuresDir:     "structures",
 		MaxPlayers:        10,
 		ViewDistance:      32,
 		TickDistance:      world.DefaultConfig().SimulationDistance,
 		EntityViewRadius2: world.DefaultConfig().EntityViewRadius2,
 		OnlineMode:        true,
+		OperatorsFile:     ops.FileName,
 		NetherNet: NetherNetConfig{
 			Enabled:         true,
 			Address:         ":19132",
@@ -235,13 +256,15 @@ func DefaultConfig() Config {
 // Server is a Helix server. Its methods are safe for use by many goroutines
 // at once.
 type Server struct {
-	conf     Config
-	log      *slog.Logger
-	auth     *auth.Service
-	listener *network.Listener
-	serverID int64
-	reg      *registry.Registry
-	circuits *circuit.Ticker
+	conf Config
+	log  *slog.Logger
+	auth *auth.Service
+	// operators is the operator list (Config.OperatorsFile).
+	operators *ops.List
+	listener  *network.Listener
+	serverID  int64
+	reg       *registry.Registry
+	circuits  *circuit.Ticker
 	// fire is the vanilla fire ticker, nil when the config gave a BlockTicker.
 	fire *fire.Ticker
 	farm *farm.Ticker
@@ -308,6 +331,7 @@ func New(conf Config) (*Server, error) {
 		conf.Redstone = circuit.DefaultConfig()
 	}
 	s := &Server{conf: conf, log: conf.Log, serverID: int64(binary.LittleEndian.Uint64(id[:])), redstone: circuit.NewSettings(conf.Redstone)}
+	s.operators = ops.New(ops.Config{Path: conf.OperatorsFile, Log: conf.Log.With("part", "operators"), Trusted: conf.OnlineMode})
 	if err := s.buildRegistry(); err != nil {
 		return nil, err
 	}
@@ -322,7 +346,7 @@ func New(conf Config) (*Server, error) {
 		}
 		nc.Protocols = protocols
 	}
-	if shield, ok := s.reg.Items.ByName("minecraft:shield"); ok {
+	if shield, ok := s.reg.Items.ByName(itemname.Shield); ok {
 		nc.ShieldID = int32(shield.ID)
 	}
 	if conf.OnlineMode {
@@ -343,6 +367,21 @@ func New(conf Config) (*Server, error) {
 	}
 	s.listener = l
 	return s, nil
+}
+
+// Operators is the operator list (permissions.json): who joins as an operator. Adding,
+// removing and reloading give online players their new level at once. Runs: anywhere.
+func (s *Server) Operators() *ops.List { return s.operators }
+
+// RunCommand runs a command line as the server console, the server's owner, and returns
+// what the console is told. Before Run has started the players there is nothing to run it
+// on, and it returns nil. Runs: anywhere.
+func (s *Server) RunCommand(line string) *command.Output {
+	h := s.Host()
+	if h == nil {
+		return nil
+	}
+	return h.RunConsole(line)
 }
 
 // Redstone returns the numbers redstone runs by now. Change a copy and give it to
@@ -429,6 +468,19 @@ func (s *Server) itemContents() player.ItemContents {
 	return nil
 }
 
+// structureFolder is a folder of .mcstructure files seen as the root of a behaviour pack,
+// which holds them under "structures", the layout AddStructureSource reads.
+type structureFolder struct{ fs.FS }
+
+// Open opens a path under "structures" in the folder itself; any other path is not there.
+func (f structureFolder) Open(name string) (fs.File, error) {
+	rest, ok := strings.CutPrefix(name, "structures/")
+	if !ok {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+	}
+	return f.FS.Open(rest)
+}
+
 // newHost makes the player Host over the open world and hooks it to the server's
 // systems.
 func (s *Server) newHost() (*player.Host, error) {
@@ -455,11 +507,16 @@ func (s *Server) newHost() (*player.Host, error) {
 		OnTick:       s.plugins.scheduler.Tick,
 		Items:        s.itemContents(),
 		TracePackets: s.conf.TracePackets,
+		Operators:    s.operators,
 	}, s.setup)
 	if err != nil {
 		return nil, err
 	}
+	if dir := s.conf.StructuresDir; dir != "" {
+		host.AddStructureSource(structureFolder{os.DirFS(dir)})
+	}
 	host.SetClock(s.clock)
+	host.SetTickScheduler(s.ticker)
 	host.SetWeather(s.weather, s.chunkWeather)
 	if s.falling != nil {
 		host.SetFalling(s.falling)
@@ -482,10 +539,11 @@ func (s *Server) hookCircuits(host *player.Host) {
 	c.SetEntityPush(host.PistonPush)
 	c.SetPistonBox(host.PistonBox)
 	c.SetMovedShape(host.MovedShape)
-	c.SetStuckIn(host.StuckIn)
+	c.SetGround(host.PistonGround)
 	c.SetCartBox(host.CartBox)
 	c.SetPowerTNT(host.PowerTNT)
 	c.SetPowerStructure(host.PowerStructureBlock)
+	c.SetCommandBlocks(host.PowerCommandBlock, host.TickCommandBlock)
 	c.SetGuard(host.CircuitGuard)
 	host.SetCircuitHooks(player.CircuitHooks{
 		Use:           c.UseBlock,
@@ -504,8 +562,11 @@ func (s *Server) hookCircuits(host *player.Host) {
 		SculkInput:    c.SculkInput,
 		Signal:        c.Signal,
 		RedstoneTick:  c.RedstoneTick,
+		IsComponent:   c.IsComponent,
+		Links:         c.Links,
+		Changes:       c.Changes,
 	})
-	c.SetSculk(circuit.SculkHooks{SensorQuiet: host.SculkSensorQuiet, ShriekerTick: host.ShriekerTick})
+	c.SetSculk(circuit.SculkHooks{SensorQuiet: host.SculkSensorQuiet, ShriekerTick: host.ShriekerTick, CatalystTick: host.CatalystTick})
 	for _, d := range s.dimensions() {
 		d.SetBlockEntities(c.Entities(d.BlockEntityMaker()))
 	}
@@ -722,6 +783,108 @@ func (s *Server) TPS() float64 {
 	return sum / float64(n)
 }
 
+// SetTickRate runs the world at tps ticks a second, from 1 to 10000 (outside that it is
+// clamped); world.MaxTPS (20, BDS's rate) is normal. The world's tick counts at the rate
+// set; how often regions really tick is up to the machine (TickTimes, TPS). A test and debugging tool: everything
+// that counts ticks (regions, scheduled block ticks, the time of day, weather, plugin
+// tasks) speeds up or slows down together, while clients still run at their own 20. Runs:
+// anywhere, after Run started.
+func (s *Server) SetTickRate(tps float64) {
+	if h := s.players.Load(); h != nil {
+		h.SetTickRate(tps)
+	}
+}
+
+// TickRate is the tick rate the world aims for: world.MaxTPS unless SetTickRate changed it.
+// Runs: anywhere.
+func (s *Server) TickRate() float64 {
+	if s.ticker == nil {
+		return world.MaxTPS
+	}
+	return float64(time.Second) / float64(s.ticker.TickLength())
+}
+
+// TickState reads what the world's ticks are doing: running, frozen, stepping or sprinting
+// (with the ticks left), the world's tick and the tick length. Runs: anywhere.
+func (s *Server) TickState() world.TickState {
+	if h := s.players.Load(); h != nil {
+		return h.TickState()
+	}
+	return world.TickState{Length: world.TickDuration}
+}
+
+// TickTimes sums up the last 100 simulated region ticks: their mean, P50, P95 and P99.
+// Runs: anywhere.
+func (s *Server) TickTimes() world.TickTimeStats {
+	if s.ticker == nil {
+		return world.TickTimeStats{}
+	}
+	return s.ticker.TickTimes()
+}
+
+// FreezeTicks stops the world's simulation (Helix's own; BDS has no tick freeze): mobs and
+// other entities, block ticks, random ticks, block entities, liquids, fire, crops,
+// redstone, spawning, the time of day and the weather stand still. Players are never
+// frozen, and what a player rides keeps ticking. It reports whether that changed anything.
+// A player.TickStateEvent listener can refuse it (player.ErrTickStateCancelled), as it can
+// every call below. Neither this nor the tick rate is saved: a restart runs normally.
+// Runs: anywhere, after Run started.
+func (s *Server) FreezeTicks() (bool, error) {
+	if h := s.players.Load(); h != nil {
+		return h.FreezeTicks()
+	}
+	return false, nil
+}
+
+// UnfreezeTicks lets the world's simulation run again, ending a step; during a sprint it
+// sets what the world goes back to. It reports whether that changed anything. Runs:
+// anywhere, after Run started.
+func (s *Server) UnfreezeTicks() (bool, error) {
+	if h := s.players.Load(); h != nil {
+		return h.UnfreezeTicks()
+	}
+	return false, nil
+}
+
+// StepTicks runs n ticks (1 to world.MaxTickRun) of a frozen world at the tick rate, after
+// which it is frozen again: every region runs exactly n. world.ErrNotFrozen when the world
+// is not frozen. Runs: anywhere, after Run started.
+func (s *Server) StepTicks(n int64) error {
+	if h := s.players.Load(); h != nil {
+		return h.StepTicks(n)
+	}
+	return world.ErrNotFrozen
+}
+
+// StopStepTicks ends a step early, leaving the world frozen; it reports whether a step was
+// running. Runs: anywhere, after Run started.
+func (s *Server) StopStepTicks() (bool, error) {
+	if h := s.players.Load(); h != nil {
+		return h.StopStepTicks()
+	}
+	return false, nil
+}
+
+// SprintTicks runs n ticks (1 to world.MaxTickRun) of the world as fast as it can, frozen
+// or not, then puts it back to running or frozen, whichever it was, and calls done (nil for
+// none) with how it went, on a goroutine of the scheduler's. A sprint already running is
+// replaced. Runs: anywhere, after Run started.
+func (s *Server) SprintTicks(n int64, done func(world.SprintResult)) error {
+	if h := s.players.Load(); h != nil {
+		return h.SprintTicks(n, done)
+	}
+	return world.ErrTickCount
+}
+
+// StopSprintTicks ends a sprint early; it reports whether one was running. Runs: anywhere,
+// after Run started.
+func (s *Server) StopSprintTicks() (bool, error) {
+	if h := s.players.Load(); h != nil {
+		return h.StopSprintTicks()
+	}
+	return false, nil
+}
+
 // Players returns the players online. Empty until Run started.
 func (s *Server) Players() []*player.Player {
 	if host := s.players.Load(); host != nil {
@@ -879,6 +1042,7 @@ func (s *Server) periodic(host *player.Host, quit <-chan struct{}, done chan<- s
 			return
 		case <-clocks.C:
 			host.SyncClocks()
+			s.operators.ReloadIfChanged()
 		case <-saves.C:
 			if err := s.saveLevel(); err != nil {
 				s.log.Error("Save level.dat", "err", err)

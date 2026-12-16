@@ -99,6 +99,9 @@ func (p *Player) handleInput(*world.Entity) {
 	p.tickShield()
 	p.tickSleep()
 	p.reseat()
+	if r := p.entity.Region(); r != nil {
+		p.keepRideTicking(r)
+	}
 	p.brk.credits = min(p.brk.credits+1, breakCreditMax)
 	p.attackCredits = min(p.attackCredits+1, attackCreditMax)
 	p.placeCredits = min(p.placeCredits+1, placeCreditMax)
@@ -123,6 +126,7 @@ func (p *Player) handleInput(*world.Entity) {
 	p.runQueued()
 	p.mobDebugTick()
 	p.tpsLiveTick()
+	p.debugTick()
 	p.saveLinked()
 	if p.entity != nil {
 		p.tickPortal()
@@ -187,6 +191,9 @@ func vanillaHandlers(s *Setup) error {
 	if err := Handle(s, handleStructureBlockUpdate); err != nil {
 		return err
 	}
+	if err := Handle(s, handleCommandBlockUpdate); err != nil {
+		return err
+	}
 	if err := Handle(s, handleStructureTemplateRequest); err != nil {
 		return err
 	}
@@ -209,6 +216,9 @@ func vanillaHandlers(s *Setup) error {
 		return err
 	}
 	if err := Handle(s, handleLevelSoundEvent); err != nil {
+		return err
+	}
+	if err := Handle(s, handlePositionTrackingRequest); err != nil {
 		return err
 	}
 	if err := Handle(s, handleModalFormResponse); err != nil {

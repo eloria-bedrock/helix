@@ -4,8 +4,10 @@ import (
 	"strings"
 
 	"github.com/go-gl/mathgl/mgl32"
+	"github.com/helix-bedrock/helix-data/blockname"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
+	"github.com/helix-bedrock/world/nbtkey"
 )
 
 // DieFunc runs when the player's health reaches 0.
@@ -30,15 +32,13 @@ const (
 	respawnWaitAction
 )
 
-// keepOnDeathTag is the item tag that keeps an item on a dying player.
-const keepOnDeathTag = "minecraft:keep_on_death"
-
 // dead reports whether the player has no health left.
 func (p *Player) dead() bool { return p.Health() <= 0 }
 
 // vanillaDie is BDS's player death: without keepinventory, vanishing items
 // go, then armour, offhand, the cursor and the inventory are thrown at random;
-// the death event, the death info and the death message follow, and the
+// the entity_die game event (for sculk catalysts and sensors), the death event, the death
+// info and the death message follow, and the
 // respawn sequence starts. What the DeathEvent changed of the message and the
 // items kept holds. Experience is not dropped yet.
 func vanillaDie(p *Player, src DamageSource) {
@@ -47,6 +47,10 @@ func vanillaDie(p *Player, src DamageSource) {
 	p.recordDeath()
 	if !d.keep {
 		p.dropAllOnDeath()
+	}
+	if p.entity != nil {
+		p.stopCrack(p.entity.Region())
+		p.postDeathEvent(p.entity.Region())
 	}
 	p.brk = breakState{}
 	p.move.fall = 0
@@ -110,7 +114,7 @@ func deathMessage(src DamageSource) string {
 	case DamageLava:
 		return "death.attack.lava"
 	case DamageContact:
-		if src.Block == nameBerryBush {
+		if src.Block == blockname.SweetBerryBush {
 			return "death.attack.sweetBerry"
 		}
 		return "death.attack.cactus"
@@ -155,7 +159,7 @@ func (p *Player) dropSlots(slots []ItemStack, vanishingOnly bool) {
 		if s.Empty() {
 			continue
 		}
-		if _, keep := s.Tag[keepOnDeathTag]; keep {
+		if _, keep := s.Tag[nbtkey.KeepOnDeath]; keep {
 			continue
 		}
 		if vanishingOnly {

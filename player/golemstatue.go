@@ -8,11 +8,15 @@ import (
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/entity/definition"
 
+	"github.com/helix-bedrock/helix-data/entityname"
+	"github.com/helix-bedrock/helix-data/itemname"
+	"github.com/helix-bedrock/helix-data/statename"
 	"github.com/helix-bedrock/helix/mob"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/chunk"
 	"github.com/helix-bedrock/world/cube"
+	"github.com/helix-bedrock/world/nbtkey"
 )
 
 // The copper golem statue. A fully oxidized copper golem places the statue block and sends
@@ -25,7 +29,6 @@ import (
 // second golem and the pose sound are BDS's.
 const (
 	golemStatueFamily   = "copper_golem_statue"
-	golemStatueEntityID = "CopperGolemStatue"
 	golemStatueActorTag = "Actor"
 	golemStatuePoseTag  = "Pose"
 	golemStatueIDTag    = "ActorIdentifier"
@@ -87,7 +90,7 @@ func (s *Host) loadGolemStatue(saved map[string]any) *GolemStatue {
 func (g *GolemStatue) SaveData(pos cube.Pos) map[string]any {
 	m := g.NetworkData(pos)
 	if g.actor != nil {
-		m[golemStatueActorTag] = map[string]any{golemStatueIDTag: typeCopperGolem, golemStatueDataTag: g.actor}
+		m[golemStatueActorTag] = map[string]any{golemStatueIDTag: entityname.CopperGolem, golemStatueDataTag: g.actor}
 	}
 	return m
 }
@@ -96,10 +99,10 @@ func (g *GolemStatue) SaveData(pos cube.Pos) map[string]any {
 func (g *GolemStatue) NetworkData(pos cube.Pos) map[string]any {
 	m := maps.Clone(g.saved)
 	if m == nil {
-		m = map[string]any{"isMovable": uint8(1)}
+		m = map[string]any{nbtkey.IsMovable: uint8(1)}
 	}
-	m["id"] = golemStatueEntityID
-	m["x"], m["y"], m["z"] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
+	m[nbtkey.ID] = nbtkey.BlockEntityCopperGolemStatue
+	m[nbtkey.X], m[nbtkey.Y], m[nbtkey.Z] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
 	m[golemStatuePoseTag] = g.pose
 	return m
 }
@@ -149,7 +152,7 @@ func (p *Player) useGolemStatue(r *world.Region, u *BlockUse) bool {
 		return false
 	}
 	axe := p.holdsAxe()
-	if axe && (in.Waxed || in.Stage > 0) || p.inventory.Held().Name == nameHoneycomb && !in.Waxed {
+	if axe && (in.Waxed || in.Stage > 0) || p.inventory.Held().Name == itemname.Honeycomb && !in.Waxed {
 		return false
 	}
 	g := p.s.golemStatueAt(r, u.Pos)
@@ -175,20 +178,20 @@ func (p *Player) useGolemStatue(r *world.Region, u *BlockUse) bool {
 func (s *Host) releaseGolem(r *world.Region, pos cube.Pos, block uint32) bool {
 	blocks := s.reg.Blocks
 	g := s.golemStatueAt(r, pos)
-	facing, _ := blocks.States(block)[stateCardinal].(string)
+	facing, _ := blocks.States(block)[statename.CardinalDirection].(string)
 	yaw := map[string]float32{"south": 0, "west": 90, "north": 180, "east": -90}[facing]
 	at := mgl32.Vec3{float32(pos[0]) + 0.5, float32(pos[1]), float32(pos[2]) + 0.5}
 	var o *Mob
 	if g != nil && g.actor != nil {
 		data := maps.Clone(g.actor)
-		data["Pos"] = []any{at[0], at[1], at[2]}
-		data["Rotation"] = []any{yaw, float32(0)}
+		data[nbtkey.Pos] = []any{at[0], at[1], at[2]}
+		data[nbtkey.Rotation] = []any{yaw, float32(0)}
 		id := itemUniqueIDBase | rand.Int64N(itemUniqueIDBase) //nolint:gosec // an entity ID, not a secret
-		o, _, _, _ = s.restoreMob(chunk.Entity{ID: id, Data: data}, typeCopperGolem)
+		o, _, _, _ = s.restoreMob(chunk.Entity{ID: id, Data: data}, entityname.CopperGolem)
 	}
 	if o == nil {
 		var made bool
-		if o, made = s.newMob(typeCopperGolem, at, yaw, definition.InitSpawned, ""); !made {
+		if o, made = s.newMob(entityname.CopperGolem, at, yaw, definition.InitSpawned, ""); !made {
 			return false
 		}
 	}

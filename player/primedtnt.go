@@ -12,15 +12,16 @@ import (
 	"github.com/helix-bedrock/world/chunk"
 	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/world/mcdb"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/itemname"
+	"github.com/helix-bedrock/helix-data/statename"
 )
 
 // BDS 1.26.60's primed TNT and its definition in the behaviour pack.
 const (
 	nameTNT           = "minecraft:tnt"
-	nameFlintSteel    = "minecraft:flint_and_steel"
-	nameFireCharge    = "minecraft:fire_charge"
 	enchantFireAspect = int16(13)
-	stateExplodeBit   = "explode_bit"
 
 	// tntHalfSize is half of its 0.98 box, tntBlastOffset how far above its feet it
 	// explodes.
@@ -94,7 +95,9 @@ func (s *Host) SpawnTNT(d *world.Dimension, feet mgl32.Vec3, fuse int32, owner *
 		vel: mgl32.Vec3{float32(-math.Sin(angle)) * tntSpread, tntHop, float32(-math.Cos(angle)) * tntSpread},
 	}
 	pos := mgl32.Vec3{feet[0], feet[1] + tntHalfSize, feet[2]}
-	t.entity = d.AddEntity(t.config(itemUniqueIDBase|rand.Int64N(itemUniqueIDBase), s.runtimeIDs.Add(1), pos, world.Rotation{})) //nolint:gosec // an entity ID, not a secret
+	// Set before the entity goes live: its region may tick it before Add returns.
+	t.entity = d.NewEntity(t.config(itemUniqueIDBase|rand.Int64N(itemUniqueIDBase), s.runtimeIDs.Add(1), pos, world.Rotation{})) //nolint:gosec // an entity ID, not a secret
+	d.Add(t.entity)
 	return t
 }
 
@@ -230,10 +233,10 @@ func (t *PrimedTNT) saveEntity(e *world.Entity) (chunk.Entity, bool) {
 		data = map[string]any{}
 	}
 	pos, rot := e.Position(), e.Rotation()
-	data["identifier"] = nameTNT
-	data["Pos"] = []float32{pos[0], pos[1], pos[2]}
-	data["Motion"] = []float32{t.vel[0], t.vel[1], t.vel[2]}
-	data["Rotation"] = []float32{rot.Yaw, rot.Pitch}
+	data[nbtkey.Identifier] = nameTNT
+	data[nbtkey.Pos] = []float32{pos[0], pos[1], pos[2]}
+	data[nbtkey.Motion] = []float32{t.vel[0], t.vel[1], t.vel[2]}
+	data[nbtkey.Rotation] = []float32{rot.Yaw, rot.Pitch}
 	data[tntKeyFuse] = uint8(min(max(t.fuse, 0), math.MaxUint8)) //nolint:gosec // clamped
 	var lit uint8
 	if t.lit {
@@ -245,16 +248,16 @@ func (t *PrimedTNT) saveEntity(e *world.Entity) (chunk.Entity, bool) {
 
 // loadTNT brings back saved TNT with the fields BDS's explode component reads.
 func (s *Host) loadTNT(r *world.Region, at mcdb.ChunkPos, saved chunk.Entity) bool {
-	pos, ok := floats(saved.Data["Pos"])
+	pos, ok := floats(saved.Data[nbtkey.Pos])
 	if !ok || len(pos) != 3 {
 		return false
 	}
 	t := &PrimedTNT{s: s, power: s.redstone.Get().TNT.Power, saved: saved.Data}
-	if v, isList := floats(saved.Data["Motion"]); isList && len(v) == 3 {
+	if v, isList := floats(saved.Data[nbtkey.Motion]); isList && len(v) == 3 {
 		t.vel = mgl32.Vec3{v[0], v[1], v[2]}
 	}
 	var rot world.Rotation
-	if v, isList := floats(saved.Data["Rotation"]); isList && len(v) == 2 {
+	if v, isList := floats(saved.Data[nbtkey.Rotation]); isList && len(v) == 2 {
 		rot = world.Rotation{Yaw: v[0], Pitch: v[1], HeadYaw: v[0]}
 	}
 	fuse, _ := saved.Data[tntKeyFuse].(uint8)
@@ -284,7 +287,7 @@ func (tntBlock) Use(u *BlockUse) bool {
 
 // ignites reports whether an item lights TNT.
 func ignites(s ItemStack) bool {
-	if s.Name == nameFlintSteel || s.Name == nameFireCharge {
+	if s.Name == itemname.FlintAndSteel || s.Name == itemname.FireCharge {
 		return true
 	}
 	for _, e := range s.Enchants() {
@@ -380,7 +383,7 @@ func (s *Host) brokenTNT(r *world.Region, pos cube.Pos, block uint32, p *Player)
 	if blocks.Name(block) != nameTNT || !s.level.TNTExplodes {
 		return
 	}
-	if v, _ := blocks.States(block)[stateExplodeBit].(uint8); v != 0 && s.mayPrime(r, pos, p, nil) {
+	if v, _ := blocks.States(block)[statename.ExplodeBit].(uint8); v != 0 && s.mayPrime(r, pos, p, nil) {
 		s.lightTNT(r, pos, block, p)
 	}
 }

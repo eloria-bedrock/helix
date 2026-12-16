@@ -6,13 +6,18 @@ import (
 	"strings"
 
 	"github.com/go-gl/mathgl/mgl32"
+	"github.com/helix-bedrock/helix/block/liquid"
 	"github.com/helix-bedrock/helix/circuit"
-	"github.com/helix-bedrock/helix/liquid"
-	"github.com/helix-bedrock/helix/registry"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/blockname"
+	"github.com/helix-bedrock/helix-data/itemname"
+	"github.com/helix-bedrock/helix-data/statename"
 )
 
 // Hopper, dispenser and dropper rules from BDS 1.26.60.
@@ -29,10 +34,6 @@ const (
 	ejectDropVertical = -0.125
 	// transferCooldownTag is the saved hopper cooldown.
 	transferCooldownTag = "TransferCooldown"
-	// stateHopperOff turns a hopper off.
-	stateHopperOff = "toggle_bit"
-	// stateFacingDirection is the way these blocks face.
-	stateFacingDirection = "facing_direction"
 )
 
 // machineSpec is what makes each of these block entities differ.
@@ -55,18 +56,18 @@ type machineSpec struct {
 
 // machineSpecs are the blocks that have only slots.
 var machineSpecs = map[string]*machineSpec{
-	"minecraft:hopper":            {id: "Hopper", size: 5, window: byte(protocol.ContainerTypeHopper), hopper: true},
-	"minecraft:dispenser":         {id: "Dispenser", size: 9, window: byte(protocol.ContainerTypeDispenser)},
-	"minecraft:dropper":           {id: "Dropper", size: 9, window: byte(protocol.ContainerTypeDropper), dropper: true},
-	crafterBlock:                  {id: crafterEntityID, size: crafterSize, window: byte(protocol.ContainerTypeCrafter), crafter: true},
-	"minecraft:furnace":           furnaceSpec,
-	"minecraft:lit_furnace":       furnaceSpec,
-	"minecraft:blast_furnace":     blastFurnaceSpec,
-	"minecraft:lit_blast_furnace": blastFurnaceSpec,
-	"minecraft:smoker":            smokerSpec,
-	"minecraft:lit_smoker":        smokerSpec,
-	brewingStandName:              brewingStandSpec,
-	barrelBlock:                   {id: barrelEntityID, size: barrelSize, window: byte(protocol.ContainerTypeContainer), barrel: true},
+	blockname.Hopper:          {id: "Hopper", size: 5, window: byte(protocol.ContainerTypeHopper), hopper: true},
+	blockname.Dispenser:       {id: "Dispenser", size: 9, window: byte(protocol.ContainerTypeDispenser)},
+	blockname.Dropper:         {id: "Dropper", size: 9, window: byte(protocol.ContainerTypeDropper), dropper: true},
+	blockname.Crafter:         {id: nbtkey.BlockEntityCrafter, size: crafterSize, window: byte(protocol.ContainerTypeCrafter), crafter: true},
+	blockname.Furnace:         furnaceSpec,
+	blockname.LitFurnace:      furnaceSpec,
+	blockname.BlastFurnace:    blastFurnaceSpec,
+	blockname.LitBlastFurnace: blastFurnaceSpec,
+	blockname.Smoker:          smokerSpec,
+	blockname.LitSmoker:       smokerSpec,
+	blockname.BrewingStand:    brewingStandSpec,
+	blockname.Barrel:          {id: nbtkey.BlockEntityBarrel, size: barrelSize, window: byte(protocol.ContainerTypeContainer), barrel: true},
 }
 
 // machineByID is the spec of a saved id, nil if it is no such block.
@@ -86,8 +87,8 @@ func (s *Host) loadMachine(pos cube.Pos, saved map[string]any, spec *machineSpec
 	if c.furnace != nil {
 		c.furnace.load(saved)
 	}
-	for _, item := range compounds(saved["Items"]) {
-		slot, _ := item["Slot"].(uint8)
+	for _, item := range compounds(saved[nbtkey.Items]) {
+		slot, _ := item[nbtkey.Slot].(uint8)
 		if int(slot) < spec.size {
 			c.items[slot] = s.loadedItem(item)
 		}
@@ -100,7 +101,7 @@ func (s *Host) loadMachine(pos cube.Pos, saved map[string]any, spec *machineSpec
 		c.brewing.load(saved)
 	}
 	delete(c.saved, disabledSlotsTag)
-	delete(c.saved, "Items")
+	delete(c.saved, nbtkey.Items)
 	delete(c.saved, transferCooldownTag)
 	return c
 }
@@ -124,7 +125,7 @@ func (c *Chest) windowType() byte {
 // frontOf is the block a hopper or dispenser faces. A hopper has no up.
 func (s *Host) frontOf(block uint32, pos cube.Pos) (cube.Face, cube.Pos) {
 	f := cube.FaceDown
-	if v, ok := s.reg.Blocks.States(block)[stateFacingDirection].(int32); ok && v >= int32(cube.FaceDown) && v <= int32(cube.FaceEast) {
+	if v, ok := s.reg.Blocks.States(block)[statename.FacingDirection].(int32); ok && v >= int32(cube.FaceDown) && v <= int32(cube.FaceEast) {
 		f = cube.Face(v)
 	}
 	return f, pos.Side(f)
@@ -157,7 +158,7 @@ func (c *Chest) tickHopper(r *world.Region, pos cube.Pos, depth int) {
 	if depth > 0 {
 		c.tickFed(r, pos, front, depth-1)
 	}
-	if v, _ := c.s.reg.Blocks.States(block)[stateHopperOff].(uint8); v != 0 {
+	if v, _ := c.s.reg.Blocks.States(block)[statename.ToggleBit].(uint8); v != 0 {
 		return
 	}
 	conf := &c.s.redstone.Get().Hopper
@@ -286,16 +287,16 @@ func (c *Chest) pullBoneMeal(r *world.Region, above cube.Pos) bool {
 	if f == nil || !f.EmptyComposter(r, above) {
 		return false
 	}
-	return c.takeOne(r, ItemStack{Name: nameBoneMeal, Count: 1})
+	return c.takeOne(r, ItemStack{Name: itemname.BoneMeal, Count: 1})
 }
 
 // containerBlock reports whether the block is one BDS's block class calls a container:
 // the classes that override that check, by the names of their blocks.
 func containerBlock(name string) bool {
 	switch name {
-	case "minecraft:chest", "minecraft:hopper", "minecraft:dispenser", "minecraft:dropper", "minecraft:barrel",
-		"minecraft:brewing_stand", "minecraft:crafter", "minecraft:furnace", "minecraft:lit_furnace",
-		"minecraft:blast_furnace", "minecraft:lit_blast_furnace", "minecraft:smoker", "minecraft:lit_smoker":
+	case blockname.Chest, blockname.Hopper, blockname.Dispenser, blockname.Dropper, blockname.Barrel,
+		blockname.BrewingStand, blockname.Crafter, blockname.Furnace, blockname.LitFurnace,
+		blockname.BlastFurnace, blockname.LitBlastFurnace, blockname.Smoker, blockname.LitSmoker:
 		return true
 	}
 	return strings.HasSuffix(name, "_chest") || strings.HasSuffix(name, "_shulker_box")
@@ -495,6 +496,17 @@ type CircuitHooks struct {
 	// RedstoneTick reports whether this is the tick after r's circuits evaluated, the only
 	// tick BDS's hoppers act on. Nil means every tick.
 	RedstoneTick func(r *world.Region) bool
+	// IsComponent reports whether a block state is one redstone deals with, for the
+	// redstone debug view. Nil means none is.
+	IsComponent func(block uint32) bool
+	// Links calls in for each circuit part feeding the one at pos and out for each it
+	// feeds, false when pos has none (circuit.Ticker.Links), for the redstone debug view.
+	// Nil means no links are shown.
+	Links func(r *world.Region, pos cube.Pos, in, out circuit.LinkFn) bool
+	// Changes gives the circuit parts of r that changed in its last evaluation, in order,
+	// with a count of the evaluations recorded and the region tick of that one
+	// (circuit.Ticker.Changes), for the redstone ticks debug view. Nil means none is shown.
+	Changes func(r *world.Region) (changes []circuit.PartChange, round uint64, tick int64)
 }
 
 // SetCircuitHooks sets what redstone answers for. Call it before any player joins.
@@ -575,6 +587,13 @@ func (s *Host) PistonBox(e *world.Entity) (lo, hi mgl32.Vec3, mob, ok bool) {
 	case *XPOrb:
 		lo, hi, ok = o.BlastBox()
 		return lo, hi, false, ok
+	case *Projectile:
+		// Those with minecraft:pushable_by_block, as BDS: all but shulker bullets.
+		if o.gone || !o.spec.PushableByBlock {
+			return lo, hi, false, false
+		}
+		lo, hi = o.box(e)
+		return lo, hi, false, true
 	}
 	return s.EntityBox(e)
 }
@@ -613,8 +632,10 @@ func (s *Host) PistonPush(r *world.Region, e *world.Entity, p circuit.Push) bool
 		o.pistonPush(r, p.By, throw, thrown)
 		return false
 	case *Projectile:
-		if o.stuck && !o.gone {
-			o.pistonCarry(e, p.By)
+		switch {
+		case o.gone:
+		default:
+			o.pistonPush(r, e, p.By)
 		}
 		return false
 	}
@@ -880,7 +901,7 @@ func (s *Host) dispenseSpecial(d dispense) bool {
 	case IsCartItem(it.Name) && s.dispenseCart(r, d.front, d.dir, it.Name):
 		d.takeOne()
 		click = true
-	case it.Name == nameBoneMeal:
+	case it.Name == itemname.BoneMeal:
 		s.dispenseBoneMeal(r, c, d.slot, d.front, d.at)
 	case s.dispenseHive(d):
 	case s.dispenseArmour(d):
@@ -968,7 +989,7 @@ func (c *Chest) useBucket(r *world.Region, front cube.Pos, slot int, at mgl32.Ve
 	var next string
 	extra := int32(machineBucketPour)
 	switch it.Name {
-	case emptyBucket:
+	case itemname.Bucket:
 		fill, ok := s.takeLiquid(r, front)
 		if !ok {
 			return false
@@ -979,7 +1000,7 @@ func (c *Chest) useBucket(r *world.Region, front cube.Pos, slot int, at mgl32.Ve
 		if !ok || !s.machinePour(r, front, liq) {
 			return false
 		}
-		next = emptyBucket
+		next = itemname.Bucket
 	}
 	playSound(r, pos, soundEvent{name: packet.SoundEventBlockClick, pos: at, extra: extra}, nil)
 	it.Count--

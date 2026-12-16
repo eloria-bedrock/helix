@@ -2,6 +2,7 @@ package player
 
 import (
 	"math"
+	"strings"
 
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/entity/behavior"
@@ -10,6 +11,10 @@ import (
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
+
+	"github.com/helix-bedrock/helix-data/blockname"
+
+	"github.com/helix-bedrock/helix-data/entityname"
 )
 
 // The wither. Its definition only gives it goals and a boss bar; the boss itself is BDS's
@@ -18,10 +23,6 @@ import (
 // and a death that takes ten seconds and ends in a blast.
 
 const (
-	typeWitherName     = "minecraft:wither"
-	typeWitherSkeleton = "minecraft:wither_skeleton"
-	witherSkull        = "minecraft:wither_skull"
-	witherSkullBlue    = "minecraft:wither_skull_dangerous"
 
 	// witherSpawnTicks is how long a new wither charges up, and witherDeathTicks how long
 	// its death takes.
@@ -43,14 +44,19 @@ const (
 	// witherSpeed is the movement speed BDS gives the wither when its charge-up ends, over
 	// the 0.25 of its entity file.
 	witherSpeed = 0.6
+	// witherFollowRange is the follow range BDS gives the wither in code (its entity file has
+	// none, so the default 16 would drop every target past 16 blocks that its target goal,
+	// with max_dist 70, picks).
+	witherFollowRange = 70
 	// witherBreakTicks is the time from a hurt to the blocks around it breaking.
 	witherBreakTicks = 20
 	// witherLonely is how far players have to be for it to heal.
 	witherLonely = 50
 	// witherIdleShots is how many idle looks a side head takes before the blue skull.
 	witherIdleShots = 15
-	// witherBarEvery is how often the boss bar's viewers are looked up.
-	witherBarEvery = 10
+	// witherBarEvery is how often, in ticks, players who came in range and have no bar yet
+	// are shown it (BDS 1.21.3: once a second).
+	witherBarEvery = 20
 
 	soundWitherSpawn = "spawn"
 	soundWitherShoot = "shoot"
@@ -60,6 +66,8 @@ const (
 
 // witherBoss is a wither's own state.
 type witherBoss struct {
+	// barWhole is the health, rounded up to whole points, the bar's viewers were last told.
+	barWhole int32
 	// spawn is the charge-up left; dying the death left, cause what killed it and flick the
 	// pace its armour flickers at as it dies.
 	spawn, dying, flick int32
@@ -68,6 +76,10 @@ type witherBoss struct {
 	stun, cooldown int32
 	// interval is the time between the middle head's shots and shot the time to the next.
 	interval, shot int32
+	// volleyShots counts middle-head shots since its last blue skull.
+	volleyShots int
+	// alternateVolley selects the longer pause every second armoured volley.
+	alternateVolley bool
 	// next is the tick each side head acts again, idle its looks without a target and
 	// heads their targets.
 	next  [2]int64
@@ -89,30 +101,19 @@ type witherBoss struct {
 	half, step, mark float32
 	// aerial is its first half: flying above its target.
 	aerial bool
-	// sent is the actor data last sent, viewers who is shown its bar and barHealth the
-	// health they were last told.
 	// hold is where it stays while it charges up, is stunned or dies.
 	hold *mgl32.Vec3
 	// spin is how far it turns each tick as it charges up.
-	spin      float32
-	sent      [5]int64
-	viewers   map[*Player]struct{}
-	barHealth float32
-	age       int32
-}
-
-// loadedWither gives a wither loaded from its save its state, once: no charge-up unless the
-// save says so, and the half its health says. A wither that just appeared is left to its
-// first tick, which starts its charge-up.
-func (m *Mob) loadedWither() {
-	if m.wither == nil && !m.witherNew {
-		m.wither = m.newWither()
-		m.witherLoad()
-	}
+	spin float32
+	// sent is the actor data last sent.
+	sent [5]int64
+	// viewers are the players shown its bar, until they leave its range.
+	viewers map[*Player]struct{}
+	age     int32
 }
 
 // isWither reports a wither.
-func (m *Mob) isWither() bool { return m.m.Type() == typeWitherName }
+func (m *Mob) isWither() bool { return m.m.Type() == entityname.Wither }
 
 // newWither is the state of a wither with its health as it is.
 func (m *Mob) newWither() *witherBoss {
@@ -124,6 +125,7 @@ func (m *Mob) newWither() *witherBoss {
 	}
 	// Its death is run here, so the mob's own never ends.
 	m.m.SetDeathTicks(math.MaxInt32)
+	m.m.SetFollowRange(witherFollowRange)
 	return w
 }
 
@@ -139,15 +141,13 @@ func (m *Mob) witherSpawned() {
 	m.wither = m.newWither()
 	m.wither.spawn = witherSpawnTicks
 	m.m.SetHealth(1)
+	// BDS sends movement 0 all through the charge-up, then 0.6 when it ends (recorded on
+	// 1.26.70); the definition's 0.25 is never seen.
+	m.m.SetBaseSpeed(0)
 }
 
 // witherData adds the wither's actor data.
 func (m *Mob) witherData(md protocol.EntityMetadata) {
-	if m.isWither() {
-		// A wither loaded from its save is shown before its first tick: without its state
-		// here the viewer is told nothing of its charge-up and plays it again.
-		m.loadedWither()
-	}
 	w := m.wither
 	if w == nil {
 		return
@@ -158,7 +158,13 @@ func (m *Mob) witherData(md protocol.EntityMetadata) {
 	md[protocol.EntityDataKeyTargetB] = d[2]
 	md[protocol.EntityDataKeyTargetC] = d[3]
 	md[protocol.EntityDataKeyAerialAttack] = int16(d[4]) //nolint:gosec // 0 or 1
-	md[protocol.EntityDataKeySpawningFrames] = w.spawn
+	// Spawning frames: BDS shows 200 when it is summoned and 0 to who joins after the
+	// charge-up, and never sends a change of it (recorded on 1.26.70). 200 to who joins in
+	// the middle of the charge-up is a guess. FlagsChanged leaves the key out.
+	md[protocol.EntityDataKeySpawningFrames] = int32(0)
+	if w.spawn > 0 {
+		md[protocol.EntityDataKeySpawningFrames] = int32(witherSpawnTicks)
+	}
 }
 
 // data is the wither's actor data: the ticks it cannot be hurt, its heads' targets (-1 for
@@ -177,13 +183,13 @@ func (m *Mob) setAerial(on bool) {
 	m.m.SetFlag(behavior.FlagPowered, !on)
 }
 
-// witherCentre is the middle of the wither's body and witherHead where a head is: 0 the
-// middle one, 1 and 2 the side ones.
+// witherCentre returns the middle of the wither's collision box.
 func (m *Mob) witherCentre() mgl32.Vec3 {
 	_, h := m.m.Size()
 	return mglVec(m.m.Pos()).Add(mgl32.Vec3{0, h / 2, 0})
 }
 
+// witherHead returns the central head position for index zero or a side head for one or two.
 func (m *Mob) witherHead(head int) mgl32.Vec3 {
 	p := mglVec(m.m.Pos())
 	if head <= 0 {
@@ -215,7 +221,10 @@ func (m *Mob) tickWither(r *world.Region) {
 		m.witherNew = false
 		m.witherSpawned()
 	}
-	m.loadedWither()
+	if m.wither == nil {
+		m.wither = m.newWither()
+		m.witherLoad()
+	}
 	w := m.wither
 	w.age++
 	m.witherStep(r)
@@ -231,7 +240,7 @@ func (m *Mob) tickWither(r *world.Region) {
 
 // witherStep is one tick of the boss.
 func (m *Mob) witherStep(r *world.Region) {
-	w, b := m.wither, m.m.Body()
+	w := m.wither
 	if w.cooldown > 0 {
 		w.cooldown--
 	}
@@ -244,7 +253,6 @@ func (m *Mob) witherStep(r *world.Region) {
 			return
 		}
 	}
-	b.Vel.Y *= 0.6
 	if w.dying > 0 {
 		m.witherHold(true)
 		m.witherDying(r)
@@ -260,7 +268,6 @@ func (m *Mob) witherStep(r *world.Region) {
 	}
 	w.hold = nil
 	target := m.s.Actor(r, m.m.Target())
-	m.witherFly(target)
 	m.witherAttack(r, target)
 }
 
@@ -322,6 +329,8 @@ func (m *Mob) witherLoad() {
 		if w.spawn == 0 {
 			// Its charge-up is over, so it has the speed that ends it.
 			m.m.SetBaseSpeed(witherSpeed)
+		} else {
+			m.m.SetBaseSpeed(0)
 		}
 	}()
 	num := func(k string) (int32, bool) {
@@ -386,6 +395,7 @@ func (m *Mob) witherDying(r *world.Region) {
 		m.witherBlast(r, m.witherCentre())
 		m.entity.Send(actorEvent(m.entity.RuntimeID(), packet.ActorEventDeath))
 		m.dropsOfDeath(r, w.cause)
+		m.postDeathEvent(r)
 		m.dropExperience(r)
 		m.remove(m.entity)
 		return
@@ -411,12 +421,22 @@ func (m *Mob) witherDied(cause DamageCause) bool {
 	return true
 }
 
+// witherTargetPos returns the actor coordinates used for flight and aim in BDS
+// 1.26.70. A player stores its position at eye height and a mob at its feet.
+func witherTargetPos(a behavior.Actor) mgl32.Vec3 {
+	if a.IsPlayer() {
+		return mglVec(a.Eyes())
+	}
+	return mglVec(a.Pos())
+}
+
 // witherFly sets how the wither rises and falls: up to its target, five blocks above it in
 // its flying half, straight down once armoured until it lands; and the run of a charge.
 func (m *Mob) witherFly(target behavior.Actor) {
 	w, b := m.wither, m.m.Body()
+	b.Vel.Y *= 0.6
 	if target != nil {
-		ty, y := target.Pos().Y, b.Pos.Y
+		ty, y := witherTargetPos(target)[1], b.Pos.Y
 		switch {
 		case m.m.Dashing():
 			// A dash flies straight to the height the move control aims at.
@@ -437,6 +457,22 @@ func (m *Mob) witherFly(target behavior.Actor) {
 			b.Vel.X, b.Vel.Z = 0, 0
 		}
 	}
+	// The body here is the wither's yaw, which viewers draw its body from: it barely moves
+	// sideways, so nothing else turns it, and a yaw left where the charge-up spin stopped
+	// would hold the head (kept within reach of the body) away from its target.
+	_, yaw, head, _ := m.m.Rotation()
+	head, yaw = wrapDegrees(head), wrapDegrees(yaw)
+	if target == nil {
+		m.m.SetHeadYaw(wrapDegrees(head + max(-45, min(45, wrapDegrees(yaw-head)))))
+		return
+	}
+	d := witherTargetPos(target).Sub(mglVec(b.Pos))
+	bearing := float32(math.Atan2(float64(d[2]), float64(d[0]))*180/math.Pi) - 90
+	head = wrapDegrees(head + max(-10, min(10, wrapDegrees(bearing-head))))
+	yaw = wrapDegrees(yaw + max(-45, min(45, wrapDegrees(head-yaw))))
+	m.m.SetHeadYaw(head)
+	m.m.SetYaw(yaw)
+	m.m.SetBodyYaw(yaw)
 }
 
 // canShoot reports that nothing keeps the wither's heads from shooting.
@@ -454,7 +490,7 @@ func (m *Mob) witherAttack(r *world.Region, target behavior.Actor) {
 		w.landing, w.stun = false, witherStun
 		if m.s.Difficulty() != 1 {
 			for range 3 {
-				if o, ok := m.s.newMob(typeWitherSkeleton, mglVec(b.Pos), 0, definition.InitSpawned, ""); ok && o.spawnAllowed(r, SpawnSummoned) {
+				if o, ok := m.s.newMob(entityname.WitherSkeleton, mglVec(b.Pos), 0, definition.InitSpawned, ""); ok && o.spawnAllowed(r, SpawnSummoned) {
 					o.add(r.Dimension())
 				}
 			}
@@ -462,7 +498,7 @@ func (m *Mob) witherAttack(r *world.Region, target behavior.Actor) {
 	}
 	if w.shot--; w.shot <= 0 {
 		if target != nil && m.witherCanShoot() {
-			m.witherShoot(0, mglVec(boxCentre(target.Box())), false)
+			m.witherShoot(0, witherTargetPos(target), w.nextVolleyShot())
 		}
 		w.shot = w.interval
 	}
@@ -496,7 +532,7 @@ func (m *Mob) witherAttack(r *world.Region, target behavior.Actor) {
 			default:
 				w.windup = witherWindup
 				if target != nil {
-					if d := mglVec(target.Pos()).Sub(mglVec(b.Pos)); d.Len() > 1e-4 {
+					if d := witherTargetPos(target).Sub(mglVec(b.Pos)); d.Len() > 1e-4 {
 						w.dir = d.Normalize()
 					}
 				}
@@ -515,6 +551,25 @@ func (m *Mob) witherAttack(r *world.Region, target behavior.Actor) {
 	if w.age%20 == 0 && !m.witherPlayersNear(r, witherLonely) {
 		m.m.SetHealth(m.m.HealthValue() + 1)
 	}
+}
+
+// nextVolleyShot advances the middle head after it has acquired a shot. BDS
+// 1.26.70 ends each four-shot volley with a blue skull and schedules its maneuver.
+func (w *witherBoss) nextVolleyShot() bool {
+	w.volleyShots++
+	if w.volleyShots < 4 {
+		return false
+	}
+	w.volleyShots = 0
+	w.reach = 40
+	if !w.aerial {
+		w.alternateVolley = !w.alternateVolley
+		if !w.alternateVolley {
+			w.reach = 0
+			w.cooldown = 60
+		}
+	}
+	return true
 }
 
 // witherSideHead is a side head's turn: without a target it picks a player in range that
@@ -551,7 +606,7 @@ func (m *Mob) witherSideHead(r *world.Region, i int, tick int64, hard bool) {
 		return
 	}
 	if hard {
-		m.witherShoot(i+1, mglVec(boxCentre(a.Box())), false)
+		m.witherShoot(i+1, witherTargetPos(a), false)
 		w.next[i] = tick + 40 + int64(mobRand{}.IntN(20))
 		w.idle[i] = 0
 	}
@@ -560,13 +615,28 @@ func (m *Mob) witherSideHead(r *world.Region, i int, tick int64, hard bool) {
 // witherShoot fires a skull from a head at a point; the blue one flies slower and breaks
 // more.
 func (m *Mob) witherShoot(head int, at mgl32.Vec3, blue bool) {
-	from := m.witherHead(head)
-	m.witherSound(soundWitherShoot, mglVec(m.m.Pos()))
-	def := witherSkull
+	def := entityname.WitherSkull
 	if blue {
-		def = witherSkullBlue
+		def = entityname.WitherSkullDangerous
 	}
-	m.ShootAlong(m.m, def, vec(from), vec(at.Sub(from)))
+	spec, ok := m.s.ProjectileSpec(def)
+	if !ok {
+		return
+	}
+	from := m.witherHead(head)
+	from[1] = m.m.Eyes().Y + spec.Offset[1]
+	at[1] -= 0.5
+	dir := at.Sub(from)
+	flat := float32(math.Hypot(float64(dir[0]), float64(dir[2])))
+	if flat < 1e-7 {
+		return
+	}
+	from[0] += dir[0] / flat
+	from[2] += dir[2] / flat
+	m.witherSound(soundWitherShoot, mglVec(m.m.Pos()))
+	skull := m.s.newProjectile(spec, from, dir, spec.Power, nil)
+	skull.shooter = m
+	skull.launch(m.entity.Region())
 }
 
 // witherBreak breaks the blocks in the wither's box grown by grow, with their drops, when
@@ -576,7 +646,8 @@ func (m *Mob) witherBreak(r *world.Region, grow int, obsidian bool) {
 		return
 	}
 	b := m.m.Box()
-	fl := func(f float32) int { return int(math.Floor(float64(f))) }
+	// BDS takes the box's cells rounded toward zero, not down.
+	fl := func(f float32) int { return int(f) }
 	blocks, air, broke := m.s.reg.Blocks, m.s.reg.Blocks.Air(), false
 	for x := fl(b.Min.X) - grow; x <= fl(b.Max.X)+grow; x++ {
 		for z := fl(b.Min.Z) - grow; z <= fl(b.Max.Z)+grow; z++ {
@@ -596,15 +667,21 @@ func (m *Mob) witherBreak(r *world.Region, grow int, obsidian bool) {
 	}
 }
 
-// witherProof are the blocks a wither never breaks.
+// witherProof are the blocks a wither never breaks, BDS's fixed list. Liquids are not on it:
+// its break removes water and lava like any block.
 var witherProof = map[string]struct{}{
-	"minecraft:bedrock": {}, "minecraft:end_portal": {}, "minecraft:end_portal_frame": {},
-	"minecraft:command_block": {}, "minecraft:repeating_command_block": {}, "minecraft:chain_command_block": {},
-	"minecraft:barrier": {}, "minecraft:invisible_bedrock": {}, "minecraft:border_block": {},
-	"minecraft:allow": {}, "minecraft:deny": {}, "minecraft:chalkboard": {}, "minecraft:camera": {},
-	"minecraft:structure_block": {}, "minecraft:structure_void": {}, "minecraft:reinforced_deepslate": {},
-	// Liquids are left alone here.
-	"minecraft:water": {}, "minecraft:flowing_water": {}, "minecraft:lava": {}, "minecraft:flowing_lava": {},
+	blockname.Bedrock: {}, blockname.EndPortal: {}, blockname.EndPortalFrame: {},
+	blockname.CommandBlock: {}, blockname.RepeatingCommandBlock: {}, blockname.ChainCommandBlock: {},
+	blockname.Barrier: {}, blockname.InvisibleBedrock: {}, blockname.BorderBlock: {},
+	blockname.Allow: {}, blockname.Deny: {}, blockname.Chalkboard: {}, blockname.Camera: {},
+	blockname.StructureBlock: {}, blockname.StructureVoid: {}, blockname.ReinforcedDeepslate: {},
+}
+
+// witherSpares reports a block a wither skull's blast never breaks: the same list, with
+// obsidian allowed.
+func witherSpares(name string) bool {
+	_, ok := witherProof[name]
+	return ok
 }
 
 // witherBreaks reports whether a wither breaks the block; obsidian only when it is set.
@@ -612,7 +689,7 @@ func witherBreaks(name string, obsidian bool) bool {
 	if _, ok := witherProof[name]; ok {
 		return false
 	}
-	return obsidian || name != "minecraft:obsidian"
+	return obsidian || name != blockname.Obsidian
 }
 
 // witherRam hurts every other mob and player in the charging wither's way.
@@ -682,10 +759,10 @@ func (m *Mob) witherHurting(cause DamageCause, by behavior.ID) bool {
 	if w.spawn > 0 && !out {
 		return false
 	}
-	if !w.aerial && cause == causeProjectile && (m.struckBy == nameArrow || m.struckBy == nameThrownTrident) {
+	if !w.aerial && cause == causeProjectile && (m.struckBy == nameArrow || m.struckBy == entityname.ThrownTrident) {
 		return false
 	}
-	if m.struckBy == witherSkull {
+	if m.struckBy == entityname.WitherSkull {
 		w.stun = witherStun
 	}
 	return true
@@ -728,44 +805,64 @@ func (m *Mob) witherHurt(r *world.Region, dealt float32, by behavior.ID) {
 	}
 }
 
-// witherBar shows the wither's boss bar to the players within its hud range and takes it
-// from those who left.
+// witherBar keeps the wither's boss bar on the clients in its hud range, as BDS 1.21.3 does
+// (read from its boss code; the 1.26.70 copy is unnamed and not checked): a player who comes
+// in range is shown the bar once, at the next round of witherBarEvery ticks; the bar is taken
+// from one who leaves the range or the dimension on the tick it happens; and the health goes
+// to everyone with the bar on each tick its whole points change. An earlier capture showed
+// the bar sent again every second: the capture client never answered it, so BDS kept
+// offering it. A real client answers and is not sent it again.
 func (m *Mob) witherBar(r *world.Region) {
 	w := m.wither
-	uid := m.entity.UniqueID()
+	uid, pos := m.entity.UniqueID(), mglVec(m.m.Pos())
 	health := m.m.HealthValue() / max(m.m.MaxHealth(), 1)
-	if w.age%witherBarEvery == witherBarEvery-1 {
-		pos := mglVec(m.m.Pos())
-		seen := make(map[*Player]struct{}, len(w.viewers))
-		for _, e := range r.AppendEntities(nil) {
-			p, ok := e.Owner().(*Player)
-			if !ok || p.entity == nil || p.feet().Sub(pos).Len() > witherBarRange {
-				continue
-			}
-			seen[p] = struct{}{}
-			if _, ok := w.viewers[p]; !ok {
-				p.entity.SendTo(&packet.BossEvent{
-					BossEntityUniqueID: uid, EventType: packet.BossEventShow, BossBarTitle: m.displayName(),
-					HealthPercentage: health, Colour: packet.BossEventColourRebeccaPurple,
-				})
-			}
+	for p := range w.viewers {
+		// One in another region is out of range: regions keep further apart than the bar
+		// reaches, and its position and sight belong to its own region's tick.
+		if p.entity == nil || p.entity.Region() != r || p.feet().Sub(pos).Len() >= witherBarRange || !p.entity.Sees(m.entity) {
+			witherSend(r, p, &packet.BossEvent{BossEntityUniqueID: uid, EventType: packet.BossEventHide})
+			delete(w.viewers, p)
 		}
-		for p := range w.viewers {
-			if _, ok := seen[p]; !ok && p.entity != nil {
-				p.entity.SendTo(&packet.BossEvent{BossEntityUniqueID: uid, EventType: packet.BossEventHide})
-			}
-		}
-		w.viewers = seen
 	}
-	if health != w.barHealth {
-		w.barHealth = health
+	if whole := int32(math.Ceil(float64(m.m.HealthValue()))); whole != w.barWhole {
+		w.barWhole = whole
 		for p := range w.viewers {
-			if p.entity != nil {
-				p.entity.SendTo(&packet.BossEvent{BossEntityUniqueID: uid, EventType: packet.BossEventHealthPercentage, HealthPercentage: health})
+			p.entity.SendTo(&packet.BossEvent{BossEntityUniqueID: uid, EventType: packet.BossEventHealthPercentage, HealthPercentage: health})
+		}
+	}
+	if w.age%witherBarEvery != witherBarFirst {
+		return
+	}
+	var show *packet.BossEvent
+	for _, e := range r.AppendEntities(nil) {
+		p, ok := e.Owner().(*Player)
+		// Only to who has been shown the wither: a bar that reaches the client before the
+		// wither is never moved as its health changes.
+		if !ok || p.entity == nil || p.feet().Sub(pos).Len() >= witherBarRange || !p.entity.Sees(m.entity) {
+			continue
+		}
+		if _, ok := w.viewers[p]; ok {
+			continue
+		}
+		if show == nil {
+			show = &packet.BossEvent{
+				BossEntityUniqueID: uid, EventType: packet.BossEventShow, BossBarTitle: strings.TrimPrefix(m.displayName(), "%"),
+				HealthPercentage: health, Colour: packet.BossEventColourRebeccaPurple,
 			}
 		}
+		if w.viewers == nil {
+			w.viewers = make(map[*Player]struct{})
+		}
+		w.viewers[p] = struct{}{}
+		p.entity.SendTo(show)
 	}
 }
+
+// witherBarFirst is the tick of its life, counted from 1, on which the wither first shows its
+// bar, and from then on every witherBarEvery ticks. BDS 1.26.70 sends the first bar on the
+// third tick, after the AddActor (recorded): a bar sent on the first tick reached the client
+// before the wither itself, and the client never moved it as the wither healed.
+const witherBarFirst = 3
 
 // witherBarRange is the wither's hud_range.
 const witherBarRange = 55
@@ -775,12 +872,29 @@ func (m *Mob) witherGone() {
 	if m.wither == nil || m.entity == nil {
 		return
 	}
+	r := m.entity.Region()
 	for p := range m.wither.viewers {
-		if p.entity != nil {
-			p.entity.SendTo(&packet.BossEvent{BossEntityUniqueID: m.entity.UniqueID(), EventType: packet.BossEventHide})
-		}
+		witherSend(r, p, &packet.BossEvent{BossEntityUniqueID: m.entity.UniqueID(), EventType: packet.BossEventHide})
 	}
 	m.wither.viewers = nil
+}
+
+// witherSend sends pk to p: at once when p is in r, the wither's region, else through p's
+// own region at its next tick, as only that region may send to it.
+func witherSend(r *world.Region, p *Player, pk packet.Packet) {
+	e := p.entity
+	if e == nil {
+		return
+	}
+	if r != nil && e.Region() == r {
+		e.SendTo(pk)
+		return
+	}
+	p.Run(func(p *Player) {
+		if p.entity != nil {
+			p.entity.SendTo(pk)
+		}
+	})
 }
 
 // Building a wither, matching BDS: a wither skeleton skull placed completes the pattern
@@ -794,9 +908,6 @@ func (m *Mob) witherGone() {
 // particles, turned a quarter when its arms run north to south. Nothing is built on
 // peaceful.
 const (
-	nameWitherSkull = "minecraft:wither_skeleton_skull"
-	nameSoulSand    = "minecraft:soul_sand"
-	nameSoulSoil    = "minecraft:soul_soil"
 	// witherBuildLift is how far above the bottom block's floor it appears and
 	// witherBuildPuffs how many particles show it.
 	witherBuildLift  = 0.05
@@ -812,10 +923,10 @@ func (s *Host) buildWither(r *world.Region, pos cube.Pos) {
 		}
 		return s.reg.Blocks.Name(b)
 	}
-	if name(pos) != nameWitherSkull || s.Difficulty() == 0 {
+	if name(pos) != blockname.WitherSkeletonSkull || s.Difficulty() == 0 {
 		return
 	}
-	soul := func(p cube.Pos) bool { n := name(p); return n == nameSoulSand || n == nameSoulSoil }
+	soul := func(p cube.Pos) bool { n := name(p); return n == blockname.SoulSand || n == blockname.SoulSoil }
 	air := s.reg.Blocks.Name(s.reg.Blocks.Air())
 	faces := [6]cube.Face{cube.FaceUp, cube.FaceDown, cube.FaceNorth, cube.FaceSouth, cube.FaceWest, cube.FaceEast}
 	for _, up := range faces {
@@ -827,7 +938,7 @@ func (s *Host) buildWither(r *world.Region, pos cube.Pos) {
 			// The skull placed may be any of the three.
 			for _, mid := range [3]cube.Pos{pos, pos.Side(arm), pos.Side(arm.Opposite())} {
 				a, b := mid.Side(arm), mid.Side(arm.Opposite())
-				if name(mid) != nameWitherSkull || name(a) != nameWitherSkull || name(b) != nameWitherSkull {
+				if name(mid) != blockname.WitherSkeletonSkull || name(a) != blockname.WitherSkeletonSkull || name(b) != blockname.WitherSkeletonSkull {
 					continue
 				}
 				body := mid.Side(down)
@@ -841,7 +952,7 @@ func (s *Host) buildWither(r *world.Region, pos cube.Pos) {
 					yaw = 90
 				}
 				at := mgl32.Vec3{float32(feet[0]) + 0.5, float32(feet[1]) + witherBuildLift, float32(feet[2]) + 0.5}
-				o, ok := s.newMob(typeWitherName, at, yaw, definition.InitSpawned, "")
+				o, ok := s.newMob(entityname.Wither, at, yaw, definition.InitSpawned, "")
 				if !ok || !o.spawnAllowed(r, SpawnBuilt) {
 					return
 				}

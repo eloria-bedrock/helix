@@ -4,15 +4,20 @@ import (
 	"math"
 
 	"github.com/go-gl/mathgl/mgl32"
+	"github.com/helix-bedrock/entity/attribute"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
+
+	"github.com/helix-bedrock/helix-data/blockname"
+
+	"github.com/helix-bedrock/helix-data/entityname"
 )
 
 // BDS 1.26.60's effects, with the attribute modifiers, buffs and amplifiers BDS gives
 // them at startup. Every effect BDS
 // has is registered, with its ID, name, harmfulness and colour; what each does is in its
-// hooks. Effects whose engine part Helix lacks (raids, trial spawners, the client's own
+// hooks. Effects whose engine part Helix lacks (raids, the client's own
 // movement and screen effects) are registered with no hooks, so they can be given, saved,
 // shown and cleared, and do what the client does with them.
 
@@ -79,6 +84,11 @@ type EffectModifier struct {
 	// instead of its value (BDS's operand).
 	Operation ModifierOperation
 	OnMax     bool
+	// ID is the modifier's UUID on the attribute, BDS's for vanilla's; the zero UUID gets one
+	// made from the effect's ID (effectModifierID). Name is BDS's label for it, saved with
+	// the attribute.
+	ID   attribute.UUID
+	Name string
 }
 
 // ModifierOperation is BDS's AttributeModifierOperation.
@@ -136,14 +146,35 @@ const (
 	EffectFreezing            int32 = 38
 )
 
+// The UUIDs of BDS's effect modifiers (helix-memory research note attributes-modifiers).
+var (
+	// speedModifierID is Speed's "MovementSpeed" on movement.
+	speedModifierID = attribute.MustUUID("91AEAA56-376B-4498-935B-2F7F68070635")
+	// slownessModifierID is Slowness's "MovementSlowdown" on movement.
+	slownessModifierID = attribute.MustUUID("7107DE5E-7CE8-4030-940E-514C1F160890")
+	// healthBoostModifierID is Health Boost's "HealthBoost" on health's maximum.
+	healthBoostModifierID = attribute.MustUUID("5D6F0BA2-1186-46AC-B896-C61C5CEE99CC")
+	// strengthModifierID is Strength's "DamageBoost" on attack damage.
+	strengthModifierID = attribute.MustUUID("648D7064-6A60-4F59-8ABE-C2C23A6DD7A9")
+	// weaknessModifierID is Weakness's "Weakness" on attack damage.
+	weaknessModifierID = attribute.MustUUID("22653B89-116E-49DC-9B6B-9971489B5BE5")
+)
+
 // Numbers of BDS 1.26.60's effects.
 const (
-	// speedAmount and slownessAmount are the movement modifiers a level (0x91AEAA56 and
-	// 0x7107DE5E, multiply total). healthBoostAmount is Health Boost's added maximum
-	// health a level (0x5D6F0BA2, add, on the maximum).
+	// speedAmount and slownessAmount are the movement modifiers a level (multiply total).
+	// healthBoostAmount is Health Boost's added maximum health a level (add, on the
+	// maximum). Their UUIDs are speedModifierID and the rest.
 	speedAmount       = 0.2
 	slownessAmount    = -0.15
 	healthBoostAmount = 4
+	// strengthModifierAmount is Strength's attack damage modifier a level (multiply total)
+	// and weaknessModifierAmount Weakness's (add). BDS puts both on attack damage while the
+	// effect lasts, but reads the damage through the Attack hooks (strengthAttack,
+	// weaknessAttack): attack damage's range is a single value on players and mobs, so the
+	// modifiers never change it.
+	strengthModifierAmount = 1.3
+	weaknessModifierAmount = -0.5
 	// regenerationBase, poisonBase and witherBase are shifted down by the level for the
 	// ticks between their health changes (BDS's spaced amplifiers 50, 25 and 40).
 	regenerationBase = 50
@@ -192,9 +223,7 @@ const (
 	infestedSpeed  = 0.3
 	infestedLift   = 1.5
 
-	nameCobweb     = "minecraft:web"
-	nameSlime      = "minecraft:slime"
-	nameSilverfish = "minecraft:silverfish"
+	nameSlime = "minecraft:slime"
 )
 
 // Damage causes of the effects (BDS's ActorDamageCause, from its buff type table:
@@ -207,15 +236,17 @@ const (
 // vanillaEffects are BDS's effects. Haste and Conduit Power do not add up for breaking:
 // the higher one counts (Haste on a tie).
 func vanillaEffects() []Effect {
-	speed := []EffectModifier{{Attribute: attrMovementName, Amount: speedAmount, Operation: ModifierMultiplyTotal}}
-	slow := []EffectModifier{{Attribute: attrMovementName, Amount: slownessAmount, Operation: ModifierMultiplyTotal}}
-	boost := []EffectModifier{{Attribute: attrHealthName, Amount: healthBoostAmount, Operation: ModifierAdd, OnMax: true}}
+	speed := []EffectModifier{{Attribute: attrMovementName, Amount: speedAmount, Operation: ModifierMultiplyTotal, ID: speedModifierID, Name: "MovementSpeed"}}
+	slow := []EffectModifier{{Attribute: attrMovementName, Amount: slownessAmount, Operation: ModifierMultiplyTotal, ID: slownessModifierID, Name: "MovementSlowdown"}}
+	strength := []EffectModifier{{Attribute: attrAttackDamageName, Amount: strengthModifierAmount, Operation: ModifierMultiplyTotal, ID: strengthModifierID, Name: "DamageBoost"}}
+	weakness := []EffectModifier{{Attribute: attrAttackDamageName, Amount: weaknessModifierAmount, Operation: ModifierAdd, ID: weaknessModifierID, Name: "Weakness"}}
+	boost := []EffectModifier{{Attribute: attrHealthName, Amount: healthBoostAmount, Operation: ModifierAdd, OnMax: true, ID: healthBoostModifierID, Name: "HealthBoost"}}
 	return []Effect{
 		{ID: EffectSpeed, Name: "speed", Description: "potion.moveSpeed", Color: 0x33EBFF, Modifiers: speed},
 		{ID: EffectSlowness, Name: "slowness", Description: "potion.moveSlowdown", Harmful: true, Color: 0x8BAFE0, Modifiers: slow},
 		{ID: EffectHaste, Name: "haste", Description: "potion.digSpeed", Color: 0xD9C043, BreakSpeed: hasteSpeed(EffectHaste)},
 		{ID: EffectMiningFatigue, Name: "mining_fatigue", Description: "potion.digSlowDown", Harmful: true, Color: 0x4A4217, BreakSpeed: fatigueSpeed},
-		{ID: EffectStrength, Name: "strength", Description: "potion.damageBoost", Color: 0xFFC700, Attack: strengthAttack},
+		{ID: EffectStrength, Name: "strength", Description: "potion.damageBoost", Color: 0xFFC700, Attack: strengthAttack, Modifiers: strength},
 		{ID: EffectInstantHealth, Name: "instant_health", Description: "potion.heal", Color: 0xF82423, Instant: true, Apply: instantHealth, MobApply: mobInstantHealth},
 		{ID: EffectInstantDamage, Name: "instant_damage", Description: "potion.harm", Harmful: true, Color: 0xA9656A, Instant: true, Apply: instantDamage, MobApply: mobInstantDamage},
 		// Jump Boost and Levitation move the player on its own client; the fall reads Jump Boost.
@@ -229,7 +260,7 @@ func vanillaEffects() []Effect {
 		{ID: EffectBlindness, Name: "blindness", Description: "potion.blindness", Harmful: true, Color: 0x1F1F23},
 		{ID: EffectNightVision, Name: "night_vision", Description: "potion.nightVision", Color: 0xC2FF66},
 		{ID: EffectHunger, Name: "hunger", Description: "potion.hunger", Harmful: true, Color: 0x587653, Tick: hungerTick},
-		{ID: EffectWeakness, Name: "weakness", Description: "potion.weakness", Harmful: true, Color: 0x484D48, Attack: weaknessAttack},
+		{ID: EffectWeakness, Name: "weakness", Description: "potion.weakness", Harmful: true, Color: 0x484D48, Attack: weaknessAttack, Modifiers: weakness},
 		{ID: EffectPoison, Name: "poison", Description: "potion.poison", Harmful: true, Color: 0x87A363, Tick: poisonTick(false), MobTick: mobPoisonTick(false)},
 		{ID: EffectWither, Name: "wither", Description: "potion.wither", Harmful: true, Color: 0x736156, Tick: witherTick, MobTick: mobWitherTick},
 		{ID: EffectHealthBoost, Name: "health_boost", Description: "potion.healthBoost", Color: 0xF87D23, Modifiers: boost},
@@ -239,7 +270,8 @@ func vanillaEffects() []Effect {
 		{ID: EffectFatalPoison, Name: "fatal_poison", Description: "potion.poison", Harmful: true, Color: 0x4E9331, Tick: poisonTick(true), MobTick: mobPoisonTick(true)},
 		{ID: EffectConduitPower, Name: "conduit_power", Description: "potion.conduitPower", Color: 0x1DC2D1, BreakSpeed: hasteSpeed(EffectConduitPower)},
 		{ID: EffectSlowFalling, Name: "slow_falling", Description: "potion.slowFalling", Color: 0xF3CFB9},
-		// The omens and Hero of the Village wait for raids, trial spawners and trading.
+		// Bad Omen and Trial Omen are read by trial spawners (trialspawner.go); the raid omens
+		// and Hero of the Village wait for raids and trading.
 		{ID: EffectBadOmen, Name: "bad_omen", Description: "effect.badOmen", Color: 0x0B6138},
 		{ID: EffectVillageHero, Name: "village_hero", Description: "effect.villageHero", Color: 0x44FF44},
 		{ID: EffectDarkness, Name: "darkness", Description: "effect.darkness", Harmful: true, Color: 0x44FF44, NoParticles: true},
@@ -387,7 +419,7 @@ func weavingDied(p *Player, _ int32) {
 // weave is Weaving's cobwebs around the site.
 func (at effectSite) weave() {
 	s, r := at.s, at.r
-	web, ok := s.reg.Blocks.Block(nameCobweb)
+	web, ok := s.reg.Blocks.Block(blockname.Web)
 	if !ok || !s.level.MobGriefing {
 		return
 	}
@@ -450,7 +482,7 @@ func (at effectSite) infest() {
 	for range n {
 		yaw := at.rng.Float32() * 360
 		turn := float64(at.rng.Float32())*math.Pi - math.Pi/2
-		m, ok := at.s.spawnMobFor(at.r, nameSilverfish, from, yaw, SpawnEffect)
+		m, ok := at.s.spawnMobFor(at.r, entityname.Silverfish, from, yaw, SpawnEffect)
 		if !ok {
 			continue
 		}

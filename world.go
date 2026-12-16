@@ -9,31 +9,34 @@ import (
 	"time"
 
 	"github.com/go-gl/mathgl/mgl32"
-	"github.com/helix-bedrock/helix/attach"
-	"github.com/helix-bedrock/helix/blockuse"
+	"github.com/helix-bedrock/helix/block/attach"
+	"github.com/helix-bedrock/helix/block/blockuse"
+	"github.com/helix-bedrock/helix/block/bubble"
+	"github.com/helix-bedrock/helix/block/connect"
+	"github.com/helix-bedrock/helix/block/copper"
+	"github.com/helix-bedrock/helix/block/drip"
+	"github.com/helix-bedrock/helix/block/egg"
+	"github.com/helix-bedrock/helix/block/fall"
+	"github.com/helix-bedrock/helix/block/farm"
+	"github.com/helix-bedrock/helix/block/fire"
+	"github.com/helix-bedrock/helix/block/frostedice"
+	"github.com/helix-bedrock/helix/block/liquid"
 	"github.com/helix-bedrock/helix/circuit"
-	"github.com/helix-bedrock/helix/connect"
-	"github.com/helix-bedrock/helix/copper"
-	"github.com/helix-bedrock/helix/daytime"
-	"github.com/helix-bedrock/helix/driedghast"
-	"github.com/helix-bedrock/helix/drip"
-	"github.com/helix-bedrock/helix/fall"
-	"github.com/helix-bedrock/helix/farm"
-	"github.com/helix-bedrock/helix/fire"
-	"github.com/helix-bedrock/helix/frostedice"
+	"github.com/helix-bedrock/helix/game/daytime"
+	"github.com/helix-bedrock/helix/game/portal"
+	"github.com/helix-bedrock/helix/game/weather"
 	"github.com/helix-bedrock/helix/generator"
-	"github.com/helix-bedrock/helix/liquid"
 	"github.com/helix-bedrock/helix/player"
-	"github.com/helix-bedrock/helix/portal"
-	"github.com/helix-bedrock/helix/snifferegg"
-	"github.com/helix-bedrock/helix/turtleegg"
-	"github.com/helix-bedrock/helix/weather"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol/nbt"
 	"github.com/helix-bedrock/world/cube"
+	"github.com/helix-bedrock/world/dbkey"
 	"github.com/helix-bedrock/world/hxdb"
 	"github.com/helix-bedrock/world/mcdb"
 	"github.com/helix-bedrock/world/mcdb/leveldat"
+
+	"github.com/helix-bedrock/helix-data/itemname"
+	"github.com/helix-bedrock/world/nbtkey"
 )
 
 // StorageConfig replaces where the world and its players are kept. Every
@@ -161,6 +164,9 @@ func levelOf(ldat *leveldat.Data) player.Level {
 		BlockMobSpawning:          ldat.DoMobSpawning,
 		PlayersSleepingPercentage: ldat.PlayersSleepingPercentage,
 		SpawnRadius:               ldat.SpawnRadius,
+		CommandBlocksEnabled:      ldat.CommandBlocksEnabled,
+		CommandBlockOutput:        ldat.CommandBlockOutput,
+		MaxCommandChainLength:     ldat.MaxCommandChainLength,
 		GameRules:                 gameRules(ldat),
 	}
 }
@@ -201,7 +207,7 @@ func (s *Server) openOverworld(typeName string, gt generator.Type, seed int64, f
 	conf.EntityViewRadius2 = s.conf.EntityViewRadius2
 	conf.Scheduler, conf.RandomTickSpeed = s.ticker, randomTickSpeed
 	conf.Workers = s.conf.ChunkWorkers
-	if shield, ok := s.reg.Items.ByName("minecraft:shield"); ok {
+	if shield, ok := s.reg.Items.ByName(itemname.Shield); ok {
 		conf.ShieldID = int32(shield.ID)
 	}
 	if err := s.openPortals(); err != nil {
@@ -254,8 +260,8 @@ func (s *Server) openOverworld(typeName string, gt generator.Type, seed int64, f
 }
 
 // vanillaTicker builds vanilla's chain of block tickers, each wrapping the next: redstone,
-// falling blocks, attached blocks, doors and buttons, connections, portals, fire, farming
-// and liquids. It keeps the systems the rest of the server reaches (farm, fire, falling,
+// falling blocks, attached blocks, doors and buttons, connections, portals, bubble columns,
+// fire, farming and liquids. It keeps the systems the rest of the server reaches (farm, fire, falling,
 // circuits) and returns the outermost.
 func (s *Server) vanillaTicker(doFireTick bool) (*circuit.Ticker, error) {
 	table, err := connect.New(s.reg.Blocks)
@@ -282,12 +288,13 @@ func (s *Server) vanillaTicker(doFireTick bool) (*circuit.Ticker, error) {
 	s.falling = falls
 
 	coppers := copper.NewTicker(copper.NewTable(s.reg.Blocks), s.ageCopper, s.fire)
-	eggs := turtleegg.NewTicker(s.reg.Blocks, serverEggs{s}, coppers)
-	snifferEggs := snifferegg.NewTicker(s.reg.Blocks, serverEggs{s}, eggs)
-	driedGhasts := driedghast.NewTicker(s.reg.Blocks, serverEggs{s}, snifferEggs)
+	eggs := egg.NewTurtleTicker(s.reg.Blocks, serverEggs{s}, coppers)
+	snifferEggs := egg.NewSnifferTicker(s.reg.Blocks, serverEggs{s}, eggs)
+	driedGhasts := egg.NewDriedGhastTicker(s.reg.Blocks, serverEggs{s}, snifferEggs)
 	frosted := frostedice.NewTicker(s.reg.Blocks, serverIce{s}, driedGhasts)
 	dripping := drip.NewTicker(s.reg.Blocks, serverCauldrons{s}, serverDripstone{s: s, attached: attached}, frosted)
-	portals := portal.NewTicker(s.portals, s.dimensionOf, dripping)
+	bubbles := bubble.NewTicker(s.reg.Blocks, dripping)
+	portals := portal.NewTicker(s.portals, s.dimensionOf, bubbles)
 	connections := connect.NewTicker(table, portals)
 	uses := blockuse.NewTicker(s.reg.Blocks, connections)
 	attachments := attach.NewTicker(attached, s.fallBlock, uses)
@@ -374,13 +381,13 @@ func (s *Server) openPortals() error {
 	if err != nil {
 		return err
 	}
-	value, err := s.worldStore.LoadLevel(mcdb.LevelKeyPortals)
+	value, err := s.worldStore.LoadLevel(dbkey.Portals)
 	if err != nil && !errors.Is(err, mcdb.ErrNotFound) {
 		return fmt.Errorf("helix: load portals: %w", err)
 	}
 	store := s.worldStore
 	records, err := portal.LoadRecords(value, func(v []byte) {
-		if err := store.StoreLevel(mcdb.LevelKeyPortals, v); err != nil {
+		if err := store.StoreLevel(dbkey.Portals, v); err != nil {
 			s.log.Error("save portal records", "err", err)
 		}
 	})
@@ -546,7 +553,7 @@ func (e serverEggs) TickEgg(r *world.Region, pos cube.Pos, block uint32) {
 	}
 }
 
-// TickDriedGhast implements driedghast.Blocks.
+// TickDriedGhast implements egg.DriedGhastBlocks.
 func (e serverEggs) TickDriedGhast(r *world.Region, pos cube.Pos, block uint32) {
 	if host := e.s.players.Load(); host != nil {
 		host.TickDriedGhast(r, pos, block)
@@ -640,12 +647,12 @@ func (s *Server) saveClock() error {
 	time := s.clock.Time()
 	s.db.LevelDat().Time = int64(time)
 	value, err := nbt.MarshalEncoding(map[string]any{"clocks": []any{map[string]any{
-		"IsPaused": uint8(0), "Name": daytime.OverworldClockName, "Time": time,
+		"IsPaused": uint8(0), nbtkey.Name: daytime.OverworldClockName, "Time": time,
 	}}}, nbt.LittleEndian)
 	if err != nil {
 		return fmt.Errorf("helix: encode world clocks: %w", err)
 	}
-	return s.db.StoreLevel(mcdb.LevelKeyWorldClocks, value)
+	return s.db.StoreLevel(dbkey.WorldClocks, value)
 }
 
 // Weather returns the world's weather. Valid once the world is open. Safe from any goroutine.

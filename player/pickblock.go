@@ -5,6 +5,11 @@ import (
 
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/blockname"
+
+	"github.com/helix-bedrock/helix-data/itemname"
 )
 
 // How far from a block BDS lets a player pick it, measured to the block's corner.
@@ -15,24 +20,24 @@ const (
 
 // unpickable blocks answer no to BDS's pick check.
 var unpickable = map[string]bool{
-	"minecraft:air": true, "minecraft:fire": true, "minecraft:soul_fire": true,
+	blockname.Air: true, blockname.Fire: true, blockname.SoulFire: true,
 }
 
 // pickedAs is the item of each block that looks like another's: what is lit or powered gives
 // the plain item. BDS's block classes override their pick item for these; the names here are
 // read from Helix's block list, not from each override.
 var pickedAs = map[string]string{
-	standingBanner: bannerItem, wallBanner: bannerItem,
-	"minecraft:powered_repeater":           "minecraft:repeater",
-	"minecraft:powered_comparator":         "minecraft:comparator",
-	"minecraft:lit_furnace":                "minecraft:furnace",
-	"minecraft:lit_smoker":                 "minecraft:smoker",
-	"minecraft:lit_blast_furnace":          "minecraft:blast_furnace",
-	"minecraft:lit_redstone_lamp":          "minecraft:redstone_lamp",
-	"minecraft:lit_redstone_ore":           "minecraft:redstone_ore",
-	"minecraft:lit_deepslate_redstone_ore": "minecraft:deepslate_redstone_ore",
-	"minecraft:unlit_redstone_torch":       "minecraft:redstone_torch",
-	"minecraft:frosted_ice":                "minecraft:ice",
+	blockname.StandingBanner: itemname.Banner, blockname.WallBanner: itemname.Banner,
+	blockname.PoweredRepeater:         itemname.Repeater,
+	blockname.PoweredComparator:       itemname.Comparator,
+	blockname.LitFurnace:              blockname.Furnace,
+	blockname.LitSmoker:               blockname.Smoker,
+	blockname.LitBlastFurnace:         blockname.BlastFurnace,
+	blockname.LitRedstoneLamp:         blockname.RedstoneLamp,
+	blockname.LitRedstoneOre:          blockname.RedstoneOre,
+	blockname.LitDeepslateRedstoneOre: blockname.DeepslateRedstoneOre,
+	blockname.UnlitRedstoneTorch:      blockname.RedstoneTorch,
+	blockname.FrostedIce:              blockname.Ice,
 }
 
 // pickedItem is the item picking block gives: one, as BDS makes it.
@@ -63,14 +68,17 @@ func (s *Host) pickedItem(block uint32) (ItemStack, bool) {
 	}
 	stack := ItemStack{Name: item, Count: 1}
 	if id, ok := s.reg.Blocks.Block(item); ok {
-		stack.Block = map[string]any{"name": item, "states": s.reg.Blocks.States(id), "version": s.reg.Blocks.Version(id)}
+		stack.Block = map[string]any{nbtkey.BlockName: item, nbtkey.States: s.reg.Blocks.States(id), nbtkey.Version: s.reg.Blocks.Version(id)}
 	}
 	return stack, true
 }
 
 // findPicked is where the inventory holds s: the held slot first, as BDS looks, then in order.
+// As BDS, the tag counts, so a block picked with its data is not one picked without.
 func (inv *playerItems) findPicked(s ItemStack) int {
-	matches := func(o ItemStack) bool { return !o.Empty() && o.Name == s.Name && o.Meta == s.Meta }
+	matches := func(o ItemStack) bool {
+		return !o.Empty() && o.Name == s.Name && o.Meta == s.Meta && tagsEqual(o.Tag, s.Tag)
+	}
 	if matches(inv.main[inv.held]) {
 		return int(inv.held)
 	}
@@ -84,7 +92,7 @@ func (inv *playerItems) findPicked(s ItemStack) int {
 
 // lockedInSlot says the stack may not leave its slot.
 func lockedInSlot(s ItemStack) bool {
-	lock, _ := s.Tag["minecraft:item_lock"].(uint8)
+	lock, _ := s.Tag[nbtkey.ItemLock].(uint8)
 	return lock == itemLockInSlot
 }
 
@@ -129,9 +137,9 @@ func (inv *playerItems) pick(s ItemStack, creative bool) bool {
 	return true
 }
 
-// handleBlockPick is BDS's handler for picking a block. The hotbar slot and the request for the
-// block's data are not used: BDS reads the slot from the player, and a block's data on an item
-// is not built.
+// handleBlockPick is BDS's handler for picking a block. The hotbar slot is not used: BDS reads
+// it from the player. A pick with the block's data (Ctrl + pick block) puts the block
+// entity's data on the item (withBlockData).
 func handleBlockPick(p *Player, pk *packet.BlockPickRequest) {
 	if p.entity == nil || p.dead() {
 		return
@@ -151,6 +159,9 @@ func handleBlockPick(p *Player, pk *packet.BlockPickRequest) {
 	}
 	// A banner comes with its colour and patterns, as BDS's asItemInstance gives it.
 	stack = bannerDrops(r, pos, []ItemStack{stack})[0]
+	if pk.AddBlockNBT {
+		stack = withBlockData(r, pos, stack)
+	}
 	creative := p.creative()
 	reach := float32(pickReach)
 	if creative {
@@ -164,26 +175,15 @@ func handleBlockPick(p *Player, pk *packet.BlockPickRequest) {
 	stack = p.s.freshStack(stack)
 	inv := &p.inventory
 	if inv.findPicked(stack) == int(inv.held) {
-		// Already in hand: nothing changes, and a GUIDataPickItem without a name shows an
-		// empty name tag on the client.
+		// Already in hand: nothing changes.
 		return
 	}
-	heldBefore := inv.held
 	if !inv.pick(stack, creative) {
 		return
 	}
-	// BDS sends GuiDataPickItem before the inventory; without it the client's hotbar on the HUD can
-	// keep showing the old item after a survival pick swaps the held slot. BDS's name is the item's
-	// localised hover name, which Helix does not have: only a custom name is sent.
-	display, _ := inv.main[inv.held].Tag["display"].(map[string]any)
-	name, _ := display["Name"].(string)
-
-	if name != "" || inv.held == heldBefore {
-		// With no name it is sent only when the held slot's item changed in place, which the
-		// HUD needs; a new slot is shown by PlayerHotBar, and an empty name shows as an
-		// empty name tag.
-		p.send(&packet.GUIDataPickItem{ItemName: name, HotBarSlot: int32(inv.held)})
-	}
+	// BDS sends GuiDataPickItem with the item's localised name before the inventory. Helix
+	// has no localised names, so it sends none and leaves the name to the client, which shows
+	// it when the held item changes (as PowerNukkitX does).
 	p.Inventory().sendAll(p, false)
 	p.sendHotBar()
 	p.sendEquipment()

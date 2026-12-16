@@ -1,7 +1,7 @@
 package player
 
 import (
-	"github.com/helix-bedrock/helix/crafting"
+	"github.com/helix-bedrock/helix/game/crafting"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 )
@@ -9,7 +9,6 @@ import (
 // The stonecutter: a screen with one input slot, UI slot 3 (the offset pmmp's
 // StonecutterInventory uses for BDS's container), making the recipes tagged stonecutter.
 const (
-	stonecutterBlock   = "minecraft:stonecutter_block"
 	stonecutterRecipes = "stonecutter"
 	stonecutterSlot    = 3
 )

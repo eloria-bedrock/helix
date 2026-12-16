@@ -6,6 +6,9 @@ import (
 
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/entity/behavior"
+	"github.com/helix-bedrock/helix-data/blockname"
+	"github.com/helix-bedrock/helix-data/entityname"
+	"github.com/helix-bedrock/helix/mob"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
@@ -103,14 +106,14 @@ func (s *Host) tickHazardsFrom(r *world.Region, l Living, lo, hi, moved mgl32.Ve
 // checked. The client plays the bush's scratch sound (block.sweet_berry_bush.hurt) itself on
 // each hurt; BDS sends no sound for it.
 func (s *Host) contactHurt(l Living, c burnContact, moved mgl32.Vec3) {
-	block := nameCactus
+	block := blockname.Cactus
 	switch c.contact {
 	case contactCactus:
 	case contactBerry:
 		if abs32(moved[0]) <= berryMoveLimit && abs32(moved[2]) <= berryMoveLimit {
 			return
 		}
-		block = nameBerryBush
+		block = blockname.SweetBerryBush
 	default:
 		return
 	}
@@ -215,7 +218,7 @@ func (m *Mob) BlastBox() (lo, hi mgl32.Vec3, ok bool) {
 
 // BlastHit hurts the mob.
 func (m *Mob) BlastHit(damage float32, src DamageSource) {
-	m.chargedBlast = src.Mob == creeperType && src.MobPowered
+	m.chargedBlast = src.Mob == entityname.Creeper && src.MobPowered
 	m.TakeDamage(damage, src)
 	m.chargedBlast = false
 }
@@ -248,6 +251,8 @@ func (m *Mob) tickHazards(r *world.Region) {
 	}
 	m.hazards = thoughtHazards{}
 	m.tickFrostWalk(r, mglVec(b.Pos), b.OnGround)
+	m.tickSoulSpeed(r, mglVec(b.Pos), moved != (mgl32.Vec3{}))
+	m.s.armorKnockbackStep(&m.armorKB, m.m.AttributeInstance(attrKnockbackResistanceName), m.items.stacks[mob.EquipHead:mob.EquipFeet+1])
 	if b.OnGround && !m.Dead() {
 		m.s.standOnDripleaf(r, mglVec(b.Pos))
 		m.tickEggs(r, mglVec(b.Pos), b.Landed)

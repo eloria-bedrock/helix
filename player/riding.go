@@ -7,12 +7,15 @@ import (
 
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/helix/mob"
-	"github.com/helix-bedrock/helix/registry"
 	"github.com/helix-bedrock/helix/ride"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
+
+	"github.com/helix-bedrock/helix-data/blockname"
+	"github.com/helix-bedrock/helix-data/statename"
 )
 
 // playerFamily is the player's type_family that family_types test.
@@ -208,12 +211,12 @@ func (b rideBlocks) PassThrough(pos cube.Pos) bool {
 	}
 	name := b.blocks.Name(s)
 	switch name {
-	case "minecraft:scaffolding", "minecraft:powder_snow":
+	case blockname.Scaffolding, blockname.PowderSnow:
 		return true
 	}
 	if !strings.Contains(name, "door") && !strings.Contains(name, "fence_gate") {
 		return false
 	}
-	open, _ := b.blocks.States(s)["open_bit"].(uint8)
+	open, _ := b.blocks.States(s)[statename.OpenBit].(uint8)
 	return open != 0
 }

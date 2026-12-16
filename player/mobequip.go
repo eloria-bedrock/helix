@@ -8,11 +8,17 @@ import (
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/entity/behavior"
 	"github.com/helix-bedrock/entity/state"
-	"github.com/helix-bedrock/helix/loot"
+	"github.com/helix-bedrock/helix/game/loot"
 	"github.com/helix-bedrock/helix/mob"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/blockname"
+
+	"github.com/helix-bedrock/helix-data/entityname"
+	"github.com/helix-bedrock/helix-data/itemname"
 )
 
 // Mob equipment and death drops, as BDS 1.26.60 does them.
@@ -90,20 +96,14 @@ func (m *Mob) lootContext(r *world.Region) *loot.EntityContext {
 	return c
 }
 
-// witchType is the witch's identifier.
-const witchType = "minecraft:witch"
-
 // firingPos is where the mob's shots start before the projectile's offset: its eyes, the
 // witch's drop attach point (matches BDS, whose witch fires from there).
 func (m *Mob) firingPos() behavior.Vec3 {
-	if m.m.Type() == witchType {
+	if m.m.Type() == entityname.Witch {
 		return m.m.AttachPos(int(AttachDrop))
 	}
 	return m.m.Eyes()
 }
-
-// endermanType is the enderman's identifier.
-const endermanType = "minecraft:enderman"
 
 // defaultDropChance is the drop chance of a slot that minecraft:equipment's slot_drop_chance
 // does not list, as BDS's slot drop chances default: a quarter, before Looting.
@@ -114,13 +114,13 @@ const defaultDropChance = 0.25
 // largest float, so whatever it holds (its carried block) always drops, unworn.
 func typeDropChances(typ string) (c [mob.EquipSlots]float32) {
 	v := float32(defaultDropChance)
-	if typ == endermanType {
+	if typ == entityname.Enderman {
 		v = math.MaxFloat32
 	}
 	for i := range c {
 		c[i] = v
 	}
-	if typ == typeVex {
+	if typ == entityname.Vex {
 		// BDS's vex never drops what it spawned holding.
 		c[mob.EquipMainhand], c[mob.EquipOffhand] = 0, 0
 	}
@@ -160,7 +160,7 @@ func (s *Host) equipSlotFor(it ItemStack) int {
 	switch {
 	case ok && t.Wearable:
 		return mob.EquipHead + int(t.ArmorSlot)
-	case it.Name == bannerItem:
+	case it.Name == itemname.Banner:
 		if typ, _ := tagInt(it.Tag, bannerTypeTag); typ == BannerOminous {
 			return mob.EquipChest
 		}
@@ -290,7 +290,7 @@ func (s *Host) lootStacks(d loot.Drop) []ItemStack {
 	}
 	if id, ok := s.reg.Blocks.Block(it.Name); ok && it.Block == nil {
 		blocks := s.reg.Blocks
-		it.Block = map[string]any{"name": blocks.Name(id), "states": blocks.States(id), "version": blocks.Version(id)}
+		it.Block = map[string]any{nbtkey.BlockName: blocks.Name(id), nbtkey.States: blocks.States(id), nbtkey.Version: blocks.Version(id)}
 	}
 	switch {
 	case d.Ominous >= 0:
@@ -364,20 +364,17 @@ func (m *Mob) killer() *Player {
 	return m.lastPlayer
 }
 
-// creeperType is the creeper, whose charged blast takes heads.
-const creeperType = "minecraft:creeper"
-
 // flagPowered is the actor flag a charged creeper shows.
 const flagPowered = 9
 
 // headDrops are the heads BDS drops for a mob a charged creeper's blast kills: only these
 // exact types (a husk or stray drops none).
 var headDrops = map[string]string{
-	"minecraft:creeper":         "minecraft:creeper_head",
-	"minecraft:zombie":          "minecraft:zombie_head",
-	"minecraft:skeleton":        "minecraft:skeleton_skull",
-	"minecraft:wither_skeleton": "minecraft:wither_skeleton_skull",
-	"minecraft:piglin":          "minecraft:piglin_head",
+	entityname.Creeper:        blockname.CreeperHead,
+	entityname.Zombie:         blockname.ZombieHead,
+	entityname.Skeleton:       blockname.SkeletonSkull,
+	entityname.WitherSkeleton: blockname.WitherSkeletonSkull,
+	entityname.Piglin:         blockname.PiglinHead,
 }
 
 // headDropUp is how far above the mob's feet the head appears.
@@ -420,8 +417,10 @@ func (m *Mob) dropOnDeath(r *world.Region) {
 	c.KillerPlayer = killer != nil
 	c.Looting = m.s.lootingOf(killer)
 	if killer != nil {
-		c.Killer = "minecraft:player"
+		c.Killer = entityname.Player
 		c.Damager = c.Killer
+		// BDS's entity death loot counts the killer player's luck attribute.
+		c.Luck = killer.attributes.get(attrLuck)
 	} else if o := m.killerMob(r); o != nil {
 		c.Killer = o.Type()
 		c.Damager = c.Killer
@@ -475,7 +474,11 @@ func (s *Host) spawnMobDrop(r *world.Region, it ItemStack, at mgl32.Vec3) {
 }
 
 // dropExperience drops the mob's death experience when its death has run its course.
+// None after a sculk catalyst took the death.
 func (m *Mob) dropExperience(r *world.Region) {
+	if m.sculkTaken {
+		return
+	}
 	xp := m.deathXP
 	if !m.deathXPSet {
 		if !m.s.mobLoot() {
@@ -547,10 +550,10 @@ func (m *Mob) Shoot(_ *mob.Mob, target behavior.ID, def string, aux int32, power
 	if pr.isPotion() && aux >= 0 && aux <= math.MaxInt16 {
 		pr.potion = int16(aux)
 	}
-	if def == nameThrownTrident {
+	if def == entityname.ThrownTrident {
 		// A mob's trident carries no item; BDS's pickup item is then a plain
 		// trident, and it stops when it hurts, as a player's does.
-		pr.item = ItemStack{Name: nameTrident, Count: 1}
+		pr.item = ItemStack{Name: itemname.Trident, Count: 1}
 		pr.trident = &tridentState{}
 	}
 	if !pr.launch(r) {
@@ -572,7 +575,7 @@ func (m *Mob) Explode(_ *mob.Mob, at behavior.Vec3, e state.Explosion) {
 	x := NewExplosion(mglVec(at), e.Power)
 	x.Source, x.Cause = m.entity, DamageEntityExplosion
 	x.Kind = ExplosionPlugin
-	if m.m.Type() == "minecraft:creeper" {
+	if m.m.Type() == entityname.Creeper {
 		x.Kind = ExplosionCreeper
 	}
 	x.Fire, x.BreaksBlocks = e.Fire, e.Breaks

@@ -3,9 +3,13 @@ package player
 import (
 	"maps"
 
-	"github.com/helix-bedrock/helix/loot"
+	"github.com/helix-bedrock/helix/game/loot"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/world/cube"
+	"github.com/helix-bedrock/world/nbtkey"
+
+	"github.com/helix-bedrock/helix-data/blockname"
+	"github.com/helix-bedrock/helix-data/statename"
 )
 
 // Flower pots as BDS 1.26.60: the block entity (type 7, saved as "FlowerPot") with its
@@ -15,10 +19,7 @@ import (
 //
 // Not built: the legacy "item"/"mData" save keys (worlds from before PlantBlock).
 const (
-	flowerPotBlock    = "minecraft:flower_pot"
-	flowerPotEntityID = "FlowerPot"
 	flowerPotPlantTag = "PlantBlock"
-	stateUpdateBit    = "update_bit"
 )
 
 // pottablePlants are the blocks BDS 1.26.60 gives the flower_pottable component: the 39
@@ -27,20 +28,20 @@ const (
 // mushroom, cactus, bamboo, wither rose, torchflower, oak sapling) follow no hashed name and
 // are placed by their spot in the registration order.
 var pottablePlants = map[string]bool{
-	"minecraft:dead_bush": true, "minecraft:dandelion": true, "minecraft:brown_mushroom": true,
-	"minecraft:red_mushroom": true, "minecraft:cactus": true, "minecraft:bamboo": true,
-	"minecraft:wither_rose": true, "minecraft:crimson_roots": true, "minecraft:warped_roots": true,
-	"minecraft:crimson_fungus": true, "minecraft:warped_fungus": true, "minecraft:azalea": true,
-	"minecraft:flowering_azalea": true, "minecraft:mangrove_propagule": true,
-	"minecraft:cherry_sapling": true, "minecraft:torchflower": true, "minecraft:oak_sapling": true,
-	"minecraft:spruce_sapling": true, "minecraft:birch_sapling": true, "minecraft:jungle_sapling": true,
-	"minecraft:acacia_sapling": true, "minecraft:dark_oak_sapling": true, "minecraft:poppy": true,
-	"minecraft:blue_orchid": true, "minecraft:allium": true, "minecraft:azure_bluet": true,
-	"minecraft:red_tulip": true, "minecraft:orange_tulip": true, "minecraft:white_tulip": true,
-	"minecraft:pink_tulip": true, "minecraft:oxeye_daisy": true, "minecraft:cornflower": true,
-	"minecraft:lily_of_the_valley": true, "minecraft:fern": true, "minecraft:pale_oak_sapling": true,
-	"minecraft:open_eyeblossom": true, "minecraft:closed_eyeblossom": true,
-	"minecraft:golden_dandelion": true, "minecraft:poplar_sapling": true,
+	"minecraft:dead_bush": true, blockname.Dandelion: true, blockname.BrownMushroom: true,
+	blockname.RedMushroom: true, blockname.Cactus: true, blockname.Bamboo: true,
+	blockname.WitherRose: true, blockname.CrimsonRoots: true, blockname.WarpedRoots: true,
+	blockname.CrimsonFungus: true, blockname.WarpedFungus: true, blockname.Azalea: true,
+	blockname.FloweringAzalea: true, blockname.MangrovePropagule: true,
+	blockname.CherrySapling: true, blockname.Torchflower: true, blockname.OakSapling: true,
+	blockname.SpruceSapling: true, blockname.BirchSapling: true, blockname.JungleSapling: true,
+	blockname.AcaciaSapling: true, blockname.DarkOakSapling: true, blockname.Poppy: true,
+	blockname.BlueOrchid: true, blockname.Allium: true, blockname.AzureBluet: true,
+	blockname.RedTulip: true, blockname.OrangeTulip: true, blockname.WhiteTulip: true,
+	blockname.PinkTulip: true, blockname.OxeyeDaisy: true, blockname.Cornflower: true,
+	blockname.LilyOfTheValley: true, blockname.Fern: true, blockname.PaleOakSapling: true,
+	blockname.OpenEyeblossom: true, blockname.ClosedEyeblossom: true,
+	blockname.GoldenDandelion: true, blockname.PoplarSapling: true,
 }
 
 // FlowerPot is a flower pot's block entity: the plant in it, a block state, or 0 with
@@ -75,14 +76,14 @@ func (fp *FlowerPot) SetPlant(r *world.Region, pos cube.Pos, plant uint32, has b
 	}
 	fp.chunk.Changed()
 	blocks := fp.s.reg.Blocks
-	if b, ok := r.Block(pos, 0); ok && blocks.Name(b) == flowerPotBlock {
+	if b, ok := r.Block(pos, 0); ok && blocks.Name(b) == blockname.FlowerPot {
 		states := maps.Clone(blocks.States(b))
 		var bit uint8
 		if has {
 			bit = 1
 		}
-		states[stateUpdateBit] = bit
-		if next, ok := blocks.StateID(flowerPotBlock, states); ok && next != b {
+		states[statename.UpdateBit] = bit
+		if next, ok := blocks.StateID(blockname.FlowerPot, states); ok && next != b {
 			r.SetBlock(pos, 0, next)
 		}
 	}
@@ -94,15 +95,15 @@ func (fp *FlowerPot) BindBlockEntity(h world.ChunkHandle) { fp.chunk = h }
 
 // KeepBlockEntity keeps the plant when only the pot's update_bit changes.
 func (fp *FlowerPot) KeepBlockEntity(block uint32) bool {
-	return fp.s.reg.Blocks.Name(block) == flowerPotBlock
+	return fp.s.reg.Blocks.Name(block) == blockname.FlowerPot
 }
 
 // loadFlowerPot brings back a saved pot: PlantBlock is the plant's block state.
 func (s *Host) loadFlowerPot(saved map[string]any) *FlowerPot {
 	fp := &FlowerPot{s: s, saved: maps.Clone(saved)}
 	if m, ok := saved[flowerPotPlantTag].(map[string]any); ok {
-		name, _ := m["name"].(string)
-		states, _ := m["states"].(map[string]any)
+		name, _ := m[nbtkey.BlockName].(string)
+		states, _ := m[nbtkey.States].(map[string]any)
 		if id, ok := s.reg.Blocks.StateID(name, states); ok && id != s.reg.Blocks.Air() {
 			fp.plant, fp.has = id, true
 		}
@@ -115,13 +116,13 @@ func (s *Host) loadFlowerPot(saved map[string]any) *FlowerPot {
 func (fp *FlowerPot) SaveData(pos cube.Pos) map[string]any {
 	m := maps.Clone(fp.saved)
 	if m == nil {
-		m = map[string]any{"isMovable": uint8(1)}
+		m = map[string]any{nbtkey.IsMovable: uint8(1)}
 	}
-	m["id"] = flowerPotEntityID
-	m["x"], m["y"], m["z"] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
+	m[nbtkey.ID] = nbtkey.BlockEntityFlowerPot
+	m[nbtkey.X], m[nbtkey.Y], m[nbtkey.Z] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
 	if fp.has {
 		blocks := fp.s.reg.Blocks
-		m[flowerPotPlantTag] = map[string]any{"name": blocks.Name(fp.plant), "states": blocks.States(fp.plant), "version": blocks.Version(fp.plant)}
+		m[flowerPotPlantTag] = map[string]any{nbtkey.BlockName: blocks.Name(fp.plant), nbtkey.States: blocks.States(fp.plant), nbtkey.Version: blocks.Version(fp.plant)}
 	}
 	return m
 }
@@ -153,8 +154,8 @@ func (p *Player) heldPlant(held ItemStack) (uint32, bool) {
 	}
 	blocks := p.s.reg.Blocks
 	if held.Block != nil {
-		name, _ := held.Block["name"].(string)
-		states, _ := held.Block["states"].(map[string]any)
+		name, _ := held.Block[nbtkey.BlockName].(string)
+		states, _ := held.Block[nbtkey.States].(map[string]any)
 		if id, ok := blocks.StateID(name, states); ok && pottablePlants[name] {
 			return id, true
 		}
@@ -218,11 +219,11 @@ func (p *Player) potTake(r *world.Region, pos cube.Pos, fp *FlowerPot) bool {
 // pot plays its break or shatter sound.
 func (p *Player) potWillDestroy(r *world.Region, pos cube.Pos, block uint32) {
 	switch p.s.reg.Blocks.Name(block) {
-	case flowerPotBlock:
+	case blockname.FlowerPot:
 		if fp, ok := FlowerPotAt(r, pos); ok && p.abilities.Flag(AbilityInstantBuild) {
 			fp.has, fp.plant = false, 0
 		}
-	case decoratedPotBlock:
+	case blockname.DecoratedPot:
 		p.decoratedPotBreakSound(r, pos, block)
 	}
 }
