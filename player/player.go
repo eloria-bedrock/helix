@@ -273,6 +273,8 @@ type Player struct {
 	formID uint32
 	// bossBar and sidebar say the player is shown its own boss bar and sidebar.
 	bossBar, sidebar bool
+	bossBarState     BossBar
+	bossBarScreen    uint32
 	// nameTag and scoreTag are what a plugin shows over and under the player's head; an empty
 	// nameTag shows its name.
 	nameTag, scoreTag string

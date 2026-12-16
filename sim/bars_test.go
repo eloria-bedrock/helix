@@ -38,26 +38,40 @@ func TestBossBarAndSidebar(t *testing.T) {
 	on(func(p *player.Player) {
 		p.ShowBossBar(player.BossBar{Title: "Wave 1", Progress: 0.25, Colour: player.BossBarRed})
 		p.ShowBossBar(player.BossBar{Title: "Wave 2", Progress: 2})
+		p.ShowBossBar(player.BossBar{Title: "Wave 2", Progress: 1})
 		p.HideBossBar()
 		p.HideBossBar()
 	})
-	eventually(t, "the boss bars", func() bool { return len(alpha.Received(packet.IDBossEvent)) >= 3 })
+	eventually(t, "the boss bars", func() bool { return len(alpha.Received(packet.IDBossEvent)) >= 5 })
 	time.Sleep(300 * time.Millisecond)
 	bars := alpha.Received(packet.IDBossEvent)
-	if len(bars) != 3 {
-		t.Fatalf("%d boss bar packets, want 3: hiding no bar sends nothing", len(bars))
+	if len(bars) != 5 {
+		t.Fatalf("%d boss bar packets, want 5: unchanged updates and hiding no bar send nothing", len(bars))
 	}
 	first, _ := bars[0].(*packet.BossEvent)
-	second, _ := bars[1].(*packet.BossEvent)
-	gone, _ := bars[2].(*packet.BossEvent)
+	health, _ := bars[1].(*packet.BossEvent)
+	title, _ := bars[2].(*packet.BossEvent)
+	texture, _ := bars[3].(*packet.BossEvent)
+	gone, _ := bars[4].(*packet.BossEvent)
+	for _, b := range []*packet.BossEvent{first, health, title, texture, gone} {
+		if b == nil || b.BossEntityUniqueID != alpha.UniqueID {
+			t.Fatalf("boss bar update changed the boss entity: %+v", b)
+		}
+	}
 	if first.EventType != packet.BossEventShow || first.BossBarTitle != "Wave 1" || first.HealthPercentage != 0.25 ||
-		first.Colour != packet.BossEventColourRed || first.BossEntityUniqueID != alpha.UniqueID {
+		first.Colour != packet.BossEventColourRed {
 		t.Errorf("first bar %+v", first)
 	}
-	if second.BossBarTitle != "Wave 2" || second.HealthPercentage != 1 {
-		t.Errorf("second bar %+v: progress past 1 is full", second)
+	if health.EventType != packet.BossEventHealthPercentage || health.HealthPercentage != 1 {
+		t.Errorf("health update %+v: progress past 1 is full", health)
 	}
-	if gone.EventType != packet.BossEventHide || gone.BossEntityUniqueID != alpha.UniqueID {
+	if title.EventType != packet.BossEventTitle || title.BossBarTitle != "Wave 2" {
+		t.Errorf("title update %+v", title)
+	}
+	if texture.EventType != packet.BossEventTexture || texture.Colour != packet.BossEventColourPink {
+		t.Errorf("texture update %+v", texture)
+	}
+	if gone.EventType != packet.BossEventHide {
 		t.Errorf("hidden bar %+v", gone)
 	}
 
