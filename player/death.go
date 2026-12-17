@@ -30,6 +30,8 @@ const (
 	respawnFind
 	// respawnWaitAction waits for the client's respawn PlayerAction.
 	respawnWaitAction
+	// respawnRestored is a saved death whose client never saw it happen.
+	respawnRestored
 )
 
 // dead reports whether the player has no health left.
@@ -180,19 +182,45 @@ func (p *Player) dropSlots(slots []ItemStack, vanishingOnly bool) {
 // uses the world spawn itself so far.
 func (p *Player) tickRespawn() {
 	switch p.respawn {
+	case respawnRestored:
+		// A saved death did not show this session's client a death screen.
+		// Finish the ordinary respawn on the player's region once it has joined.
+		if !p.initialised.Load() || p.Left() || p.entity == nil || p.dim == nil || p.moving != nil || p.portal.changing {
+			return
+		}
+		if region := p.entity.Region(); region == nil || region.Dimension() != p.dim {
+			return
+		}
+		if !p.dead() {
+			p.respawn = respawnNone
+			return
+		}
+		p.prepareRespawn()
+		p.flush()
+		p.completeRespawn()
+		return
 	case respawnStart:
+		if !p.initialised.Load() {
+			return
+		}
 		p.send(&packet.Respawn{Position: p.entity.Position(), State: packet.RespawnStateSearchingForSpawn})
 		p.respawn = respawnWaitClient
 	case respawnFind:
-		spawn := p.decideRespawn(p.respawnShown())
-		p.moveZones(spawn)
-		p.send(&packet.Respawn{Position: spawn, State: packet.RespawnStateSearchingForSpawn},
-			&packet.Respawn{Position: spawn, State: packet.RespawnStateReadyToSpawn})
-		p.respawn = respawnWaitAction
+		p.prepareRespawn()
 	default:
 		return
 	}
 	p.flush()
+}
+
+// prepareRespawn resolves the normal respawn event, updates zones and sends the
+// client's spawn position. It does not reset the body until completion.
+func (p *Player) prepareRespawn() {
+	spawn := p.decideRespawn(p.respawnShown())
+	p.moveZones(spawn)
+	p.send(&packet.Respawn{Position: spawn, State: packet.RespawnStateSearchingForSpawn},
+		&packet.Respawn{Position: spawn, State: packet.RespawnStateReadyToSpawn})
+	p.respawn = respawnWaitAction
 }
 
 // handleRespawn is vanilla's Respawn handler: the client saying it is ready
@@ -217,6 +245,12 @@ func handlePlayerAction(p *Player, pk *packet.PlayerAction) {
 	if pk.ActionType != protocol.PlayerActionRespawn || pk.EntityRuntimeID != p.runtimeID || p.respawn != respawnWaitAction || !p.dead() {
 		return
 	}
+	p.completeRespawn()
+}
+
+// completeRespawn applies the same plugin-selected or vanilla route whether
+// acknowledged by the client or recovered from an already-saved death.
+func (p *Player) completeRespawn() {
 	if p.respawnSet() || p.respawnAtAnchor() {
 		return
 	}

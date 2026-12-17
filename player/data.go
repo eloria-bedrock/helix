@@ -34,9 +34,10 @@ func (p *Player) load() (pos mgl32.Vec3, rot world.Rotation, ok bool) {
 	p.attributes.load(data)
 	p.loadEffects(data)
 	p.loadArmorVisibility(data)
-	// A player saved dead comes back on the death screen, its items long gone.
+	// A saved death has already been processed. The new client has no death
+	// screen to answer, so its first initialized region tick finishes respawning.
 	if p.dead() {
-		p.respawn = respawnStart
+		p.respawn = respawnRestored
 	}
 	p.inventory.load(data, func() int32 { return p.s.stackIDs.Add(1) })
 	p.inventory.offload(p.s)
