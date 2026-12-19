@@ -57,7 +57,11 @@ type shapeAsker struct {
 // it.
 func (s *Host) boxesAsked(r *world.Region, pos cube.Pos, b uint32, a *shapeAsker) []registry.Box {
 	blocks := s.reg.Blocks
-	props := blocks.Properties(b)
+	table := blocks.PropertyTable()
+	if int(b) >= len(table) {
+		return nil
+	}
+	props := &table[b]
 	if !props.CollisionComputed {
 		return props.CollisionAt(pos[0], pos[2])
 	}
