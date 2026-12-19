@@ -465,8 +465,10 @@ Folders:
   the frozen handlers; vanilla's PlayerAuthInput handler hands movement
   to the movement hook; after a MovePlayer teleport its input is skipped until the client
   acknowledges it (InputFlagHandledTeleport, or 40 inputs at most: `teleportwait.go`, Helix's
-  own rule), so input sent before the teleport does not pull the player back. `join.go`: the join in BDS's order and the read
-  loop. `send.go`: every packet to a player goes through `send` /
+  own rule), so input sent before the teleport does not pull the player back. `join.go`: the join in BDS's order, read
+  loop, and exit. `Setup.SetLeaveSource` optionally chooses a death source on the player's region before a disconnect
+  detaches and saves the player. It uses the normal death path, does not fire on dimension transfers and is skipped
+  during server shutdown. `send.go`: every packet to a player goes through `send` /
   `sendNow`, which check the write and log the first failure (a closed
   connection at debug level). `data.go`: the player's BDS data, loaded
   and saved. `view.go`: what other players see (AddPlayer, MovePlayer)

@@ -27,6 +27,7 @@ type handlerState struct {
 	packets  map[uint32]handlerEntry
 	movement movementEntry
 	think    []thinkEntry
+	leave    func(*Player, *leaveChoice)
 	game     *gameState
 	commands *command.Manager
 	owners   *plugin.Owners
@@ -73,6 +74,28 @@ func (s *Setup) Think(fn ThinkHandler) error {
 	}
 	if fn != nil {
 		s.h.think = append(s.h.think, thinkEntry{hook: hook{owner: s.ownerState(), what: "think"}, fn: fn})
+	}
+	return nil
+}
+
+type leaveChoice struct {
+	source DamageSource
+	kill   bool
+}
+
+// SetLeaveSource optionally chooses a death source on the player's region
+// before the player is removed and saved on disconnect. A false result keeps
+// the player alive. The callback is skipped during server shutdown.
+func (s *Setup) SetLeaveSource(fn func(*Player) (DamageSource, bool)) error {
+	if s.h.frozen {
+		return registry.ErrFrozen
+	}
+	if fn == nil {
+		s.h.leave = nil
+	} else {
+		s.h.leave = replaceHook(s.ownerState(), "leave source", func(p *Player, choice *leaveChoice) {
+			choice.source, choice.kill = fn(p)
+		}, s.h.leave)
 	}
 	return nil
 }
@@ -184,6 +207,7 @@ type handlers struct {
 	packets  []func(p *Player, pk packet.Packet)
 	movement MovementHandler
 	think    []thinkEntry
+	leave    func(*Player, *leaveChoice)
 }
 
 // freeze ends the handler part of the Setup.
@@ -193,7 +217,7 @@ func (s *Setup) freeze() handlers {
 	for id := range s.h.packets {
 		top = max(top, id)
 	}
-	h := handlers{packets: make([]func(*Player, packet.Packet), top+1), movement: s.h.movement.fn, think: s.h.think}
+	h := handlers{packets: make([]func(*Player, packet.Packet), top+1), movement: s.h.movement.fn, think: s.h.think, leave: s.h.leave}
 	for id, e := range s.h.packets {
 		h.packets[id] = e.fn
 	}

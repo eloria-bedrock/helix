@@ -108,6 +108,7 @@ type Player struct {
 	dim     *world.Dimension
 	moving  *dimMove
 	removed chan lastPlace
+	leaving atomic.Bool
 	// input carries world packets from the network goroutine to the
 	// region's tick.
 	input inputQueue

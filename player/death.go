@@ -37,6 +37,12 @@ const (
 // dead reports whether the player has no health left.
 func (p *Player) dead() bool { return p.Health() <= 0 }
 
+func (p *Player) die(src DamageSource) {
+	p.effectsDied()
+	p.decideDeath(src)
+	p.s.game.sys.Die(p, src)
+}
+
 // vanillaDie is BDS's player death: without keepinventory, vanishing items
 // go, then armour, offhand, the cursor and the inventory are thrown at random;
 // the entity_die game event (for sculk catalysts and sensors), the death event, the death

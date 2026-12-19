@@ -197,6 +197,22 @@ func (p *Player) enterWorld(spawn mgl32.Vec3, rot world.Rotation) {
 // leaveWorld takes the player's entity and viewer out of the world and saves the player
 // where its region last had it, or at fallback if the region does not answer in time.
 func (p *Player) leaveWorld(fallback lastPlace) {
+	if p.s.handlers.leave != nil {
+		p.leaving.Store(true)
+		defer func() { p.currentViewer().Close() }()
+		select {
+		case at := <-p.removed:
+			p.save(at.pos, at.rot)
+		case <-p.s.shutdown:
+			select {
+			case at := <-p.removed:
+				p.save(at.pos, at.rot)
+			case <-time.After(removeWait):
+				p.s.log.Warn("player region did not finish before shutdown; keeping last save", "name", p.name)
+			}
+		}
+		return
+	}
 	at := fallback
 	p.entity.Remove()
 	select {
@@ -206,6 +222,28 @@ func (p *Player) leaveWorld(fallback lastPlace) {
 	}
 	p.save(at.pos, at.rot)
 	p.currentViewer().Close()
+}
+
+func (p *Player) finishLeave(e *world.Entity) {
+	if e.Removed() {
+		return
+	}
+	defer e.Remove()
+	defer p.guard()
+	select {
+	case <-p.s.shutdown:
+		return
+	default:
+	}
+	if p.dead() || p.broken.Load() {
+		return
+	}
+	var choice leaveChoice
+	p.s.handlers.leave(p, &choice)
+	if choice.kill {
+		p.SetHealth(0)
+		p.die(choice.source)
+	}
 }
 
 // lastPlace is where the player's entity was when its region took it out.

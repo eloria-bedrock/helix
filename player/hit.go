@@ -515,9 +515,7 @@ func vanillaTakeHit(h *Hit) bool {
 	h.afterHurt(raw)
 	p.effectsHurt(src)
 	if p.dead() {
-		p.effectsDied()
-		p.decideDeath(src)
-		g.sys.Die(p, src)
+		p.die(src)
 	}
 	p.flush()
 	return true

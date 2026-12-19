@@ -81,7 +81,11 @@ func (p *Player) Local(key any, newFn func() any) any {
 
 // handleInput runs the player's queued world packets through the frozen
 // handlers, in order, on its region's tick (world.EntityConfig.Input).
-func (p *Player) handleInput(*world.Entity) {
+func (p *Player) handleInput(e *world.Entity) {
+	if p.leaving.Load() {
+		p.finishLeave(e)
+		return
+	}
 	if p.broken.Load() {
 		return
 	}

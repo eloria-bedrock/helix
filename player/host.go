@@ -158,6 +158,8 @@ type Host struct {
 	enchantIDs atomic.Uint32
 	// soundHandles numbers the sounds that are stopped later.
 	soundHandles atomic.Uint64
+	shutdown     chan struct{}
+	shutdownOnce sync.Once
 	log          *slog.Logger
 	onPanic      func(v any, stack []byte)
 	onTick       func()
@@ -286,10 +288,11 @@ func NewHost(conf HostConfig, setup *Setup) (*Host, error) {
 		conf.Redstone = circuit.NewSettings(circuit.DefaultConfig())
 	}
 	h := &Host{
-		log:     conf.Log,
-		trace:   newPacketTrace(conf.TracePackets),
-		onPanic: conf.OnPanic,
-		onTick:  conf.OnTick,
+		shutdown: make(chan struct{}),
+		log:      conf.Log,
+		trace:    newPacketTrace(conf.TracePackets),
+		onPanic:  conf.OnPanic,
+		onTick:   conf.OnTick,
 
 		onPlayerPanic: conf.OnPlayerPanic,
 		reg:           conf.Registry,
@@ -538,6 +541,9 @@ func (h *Host) Broadcast(pk packet.Packet) {
 // connection gave up waiting (a NetherNet close waits for the client to acknowledge it), all
 // players at the same time. Runs: anywhere.
 func (h *Host) Kick(reason int32) {
+	if reason == packet.DisconnectReasonShutdown {
+		h.beginShutdown()
+	}
 	var wg sync.WaitGroup
 	for _, p := range h.global.online() {
 		wg.Go(func() { h.refuse(p.conn, reason) })
@@ -557,12 +563,19 @@ func (h *Host) panicked(v any, stack []byte) {
 // Close disconnects every player with reason, waits for them to be saved
 // and stops the global owner.
 func (h *Host) Close(reason int32) {
+	h.beginShutdown()
 	h.Kick(reason)
 	h.wg.Wait()
 	h.global.close()
 	h.saveMaps()
 	h.saveVillages()
 	h.stopHeldWriter()
+}
+
+func (h *Host) beginShutdown() {
+	if h.shutdown != nil {
+		h.shutdownOnce.Do(func() { close(h.shutdown) })
+	}
 }
 
 // isClosed reports whether err only says the connection was closed.
