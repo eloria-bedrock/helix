@@ -1,6 +1,8 @@
 package player
 
 import (
+	"slices"
+
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
@@ -35,7 +37,9 @@ type actorMoves struct {
 	sentTo map[*world.Entity]int64
 	// missed holds the players a move was held back from: the fields of a move are what
 	// changed since the last one sent to anyone, so their next one carries every field.
-	missed  map[*world.Entity]bool
+	missed map[*world.Entity]bool
+	// seers is scratch for the players a move went over, to forget the ones gone.
+	seers   []*world.Entity
 	dropped int32
 	far     float32
 	// head is set for mobs, whose moves carry the head yaw.
@@ -84,7 +88,10 @@ func (m *actorMoves) sendNow(e *world.Entity) { m.sendMove(e, true) }
 func (m *actorMoves) sendMove(e *world.Entity, now bool) {
 	pos, rot := e.Position(), e.Rotation()
 	ground := e.OnGround()
-	pk := &packet.MoveActorDelta{EntityRuntimeID: e.RuntimeID(), OnGround: ground}
+	// The move is built here and copied to the heap only once a player is sent it: most
+	// moves of an actor nobody near sees go nowhere.
+	delta := packet.MoveActorDelta{EntityRuntimeID: e.RuntimeID(), OnGround: ground}
+	pk := &delta
 	if pos[0] != m.pos[0] {
 		pk.PositionX = protocol.Option(pos[0])
 	}
@@ -110,7 +117,10 @@ func (m *actorMoves) sendMove(e *world.Entity, now bool) {
 		return
 	}
 	tick := r.CurrentTick()
+	m.seers = m.seers[:0]
+	var shared *packet.MoveActorDelta
 	e.EachSeer(func(p *world.Entity) {
+		m.seers = append(m.seers, p)
 		var ticks int64
 		if same {
 			ticks = moveTicks(m.dropped, m.far, pos.Sub(p.Position()).Len())
@@ -132,13 +142,37 @@ func (m *actorMoves) sendMove(e *world.Entity, now bool) {
 			out = m.fullMove(pk, pos, rot)
 		}
 		if ticks == 0 && out == pk {
-			p.SendTo(pk)
+			if shared == nil {
+				shared = new(packet.MoveActorDelta)
+				*shared = delta
+			}
+			p.SendTo(shared)
 			return
 		}
 		moved := *out
 		moved.Ticks = uint64(ticks) //nolint:gosec // never negative
 		p.SendTo(&moved)
 	})
+	m.forgetGone()
+}
+
+// forgetGone drops the players that no longer see the actor, so one that lives long does
+// not keep every player that ever saw it (and its whole entity) in its maps.
+func (m *actorMoves) forgetGone() {
+	defer clear(m.seers)
+	if len(m.sentTo) <= len(m.seers) && len(m.missed) <= len(m.seers) {
+		return
+	}
+	for p := range m.sentTo {
+		if !slices.Contains(m.seers, p) {
+			delete(m.sentTo, p)
+		}
+	}
+	for p := range m.missed {
+		if !slices.Contains(m.seers, p) {
+			delete(m.missed, p)
+		}
+	}
 }
 
 // fullMove is pk with every field set, for a player that missed moves.

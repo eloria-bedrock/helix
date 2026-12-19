@@ -27,11 +27,18 @@ const (
 	ejectReach = 0.7
 	// machineBucketPour is the click's data when a dispenser pours a bucket.
 	machineBucketPour = 1000
-	ejectLow          = 0.3
-	ejectUp           = 0.2
-	// The item appears this far below where it is thrown from.
+	// ejectLow is how high above the bottom of the block an item thrown sideways starts.
+	ejectLow = 0.3
+	// ejectUp is the upward speed, in blocks per tick, of an item thrown sideways or
+	// down; BDS throws an item from a machine facing down upwards too.
+	ejectUp = 0.2
+	// ejectDropSide and ejectDropVertical are how far below where it is thrown from the
+	// item appears, thrown sideways or up.
 	ejectDropSide     = -0.15625
 	ejectDropVertical = -0.125
+	// ejectDownY is where an item thrown down appears, as an offset from the bottom of
+	// the machine: its centre 0.4 below it, as measured on BDS 1.26.70.
+	ejectDownY = -0.4
 	// transferCooldownTag is the saved hopper cooldown.
 	transferCooldownTag = "TransferCooldown"
 )
@@ -467,6 +474,9 @@ type CircuitHooks struct {
 	Destroy func(r *world.Region, pos cube.Pos, block uint32, item string)
 	// ChestViewers says how many have the trapped chest at pos open.
 	ChestViewers func(r *world.Region, pos cube.Pos, n int32)
+	// ShulkerOpen is a player opening (open) or closing the shulker box at pos, each time
+	// one does, which takes the box out of the circuit while it is open, as in BDS.
+	ShulkerOpen func(r *world.Region, pos cube.Pos, open bool)
 	// RingBell is a player with this yaw clicking the bell at pos, false if that does not
 	// ring it.
 	RingBell func(r *world.Region, pos cube.Pos, block uint32, yaw float32) bool
@@ -511,6 +521,15 @@ type CircuitHooks struct {
 
 // SetCircuitHooks sets what redstone answers for. Call it before any player joins.
 func (s *Host) SetCircuitHooks(h CircuitHooks) { s.circuits = h }
+
+// shulkerCircuit tells the circuit a player opened (open) or closed a shulker box. BDS does
+// it for every player, not only the first to open or the last to close: the first of two
+// viewers to close puts the box back while the lid is still up.
+func (c *Chest) shulkerCircuit(r *world.Region, open bool) {
+	if report := c.s.circuits.ShulkerOpen; report != nil && c.shulker && c.cart == nil && c.boat == nil {
+		report(r, c.pos, open)
+	}
+}
 
 // viewersChanged tells a trapped chest, both halves of a double one, who has it open.
 func (c *Chest) viewersChanged(r *world.Region) {
@@ -770,20 +789,23 @@ func (p *Player) pistonPush(r *world.Region, by, throw mgl32.Vec3, thrown bool) 
 
 // collectItems takes in whatever items overlap the box above the hopper. A stack that
 // fits goes in whole. An item only some players may see stays out, as those players' own;
-// a name tag or lifetime changes nothing about what the item is.
+// a name tag or lifetime changes nothing about what the item is. As BDS, only items kept
+// in the chunks under the shrunk box are looked at (for a hopper, its own chunk), so an
+// item whose center is in the next chunk stays out even while it overlaps the box, and
+// a box only touching the item's box does not take it.
 func (c *Chest) collectItems(r *world.Region, pos cube.Pos, conf *circuit.HopperConfig) bool {
 	x, y, z := float32(pos[0]), float32(pos[1]), float32(pos[2])
+	inset := conf.PickupInset
 	var buf [16]*world.Entity
-	for _, o := range r.AppendEntitiesIn(buf[:0], x, z, x+1, z+1) {
+	for _, o := range r.AppendEntitiesIn(buf[:0], x+inset, z+inset, x+1-inset, z+1-inset) {
 		i, ok := o.Owner().(*ItemActor)
 		if !ok || i.taken || i.rule != nil || i.pickupDelay == itemNeverPickedUp {
 			continue
 		}
 		at := o.Position()
-		inset := conf.PickupInset
-		if at[0]+itemHalfSize < x+inset || at[0]-itemHalfSize > x+1-inset ||
-			at[2]+itemHalfSize < z+inset || at[2]-itemHalfSize > z+1-inset ||
-			at[1]+itemHalfSize < y+conf.PickupLow+inset || at[1]-itemHalfSize > y+conf.PickupHigh-inset {
+		if at[0]+itemHalfSize <= x+inset || at[0]-itemHalfSize >= x+1-inset ||
+			at[2]+itemHalfSize <= z+inset || at[2]-itemHalfSize >= z+1-inset ||
+			at[1]+itemHalfSize <= y+conf.PickupLow+inset || at[1]-itemHalfSize >= y+conf.PickupHigh-inset {
 			continue
 		}
 		left := c.Inventory(r).AddItem(i.stack)
@@ -966,15 +988,18 @@ func (s *Host) eject(r *world.Region, stack ItemStack, pos cube.Pos, dir, at mgl
 	eject := &s.redstone.Get().Dispenser
 	speed := eject.Speed + rand.Float32()*eject.SpeedExtra //nolint:gosec // gameplay randomness
 	vel := mgl32.Vec3{dir[0] * speed, ejectUp, dir[2] * speed}
-	if dir[1] != 0 {
-		vel[1] = dir[1] * speed
+	if dir[1] > 0 {
+		vel[1] = speed
 	}
 	for n := range 3 {
 		vel[n] += float32(rand.NormFloat64()) * eject.Spread //nolint:gosec // gameplay randomness
 	}
-	if dir[1] == 0 {
+	switch {
+	case dir[1] == 0:
 		at[1] += ejectDropSide
-	} else {
+	case dir[1] < 0:
+		at[1] = float32(pos[1]) + ejectDownY
+	default:
 		at[1] += ejectDropVertical
 	}
 	s.spawnItemFor(r, stack, at, vel, chestPickupDelay, 0)
@@ -995,6 +1020,11 @@ func (c *Chest) useBucket(r *world.Region, front cube.Pos, slot int, at mgl32.Ve
 			return false
 		}
 		next, extra = fill.item, -1
+	case itemname.PowderSnowBucket:
+		if !s.machinePowderSnow(r, front) {
+			return false
+		}
+		next = itemname.Bucket
 	default:
 		liq, ok := bucketLiquids[it.Name]
 		if !ok || !s.machinePour(r, front, liq) {
@@ -1046,6 +1076,19 @@ func (s *Host) machinePour(r *world.Region, pos cube.Pos, liq bucketLiquid) bool
 	r.UpdateNeighbours(pos)
 	r.ScheduleTick(pos, block, liquid.TickDelay(liq.kind, false), 0)
 	return true
+}
+
+// machinePowderSnow is BDS's powder snow bucket in a dispenser, which takes the same path as
+// a water bucket: powder snow goes in at pos if the block there may be built over, as when a
+// player pours it (placePowderSnow). False if it may not go there.
+func (s *Host) machinePowderSnow(r *world.Region, pos cube.Pos) bool {
+	blocks := s.reg.Blocks
+	snow, ok := blocks.Block(blockname.PowderSnow)
+	if !ok {
+		return false
+	}
+	target, ok := r.Block(pos, 0)
+	return ok && s.game.replaceableIn(s, r, pos, target, snow) && s.placePowderSnow(r, pos, target, snow)
 }
 
 // pushOne moves one item of a slot into the container at at, false if there is none

@@ -3,7 +3,6 @@ package player
 import (
 	"maps"
 	"math"
-	"math/rand/v2"
 	"slices"
 
 	"github.com/go-gl/mathgl/mgl32"
@@ -16,6 +15,7 @@ import (
 	"github.com/helix-bedrock/world/mcdb"
 	"github.com/helix-bedrock/world/nbtkey"
 
+	"github.com/helix-bedrock/entity/behavior"
 	"github.com/helix-bedrock/helix-data/entityname"
 
 	"github.com/helix-bedrock/helix-data/itemname"
@@ -123,8 +123,12 @@ type Boat struct {
 	motion boatMotion
 	// groups are its component groups the bubble columns change (boatbubble.go).
 	groups boatGroups
-	// near is scratch space for the players that push it.
+	// near is scratch space for the players that push it and the stackable entities
+	// around it.
 	near []*world.Entity
+	// stacked is the boxes of the other stackable entities (boats and minecarts) near it
+	// while it thinks, solids in its own move (is_stackable).
+	stacked []stackSolid
 	// lastEyes is the position the driver's client last sent; traceTicks counts down the
 	// ticks logged at debug level after the driver got out.
 	lastEyes   mgl32.Vec3
@@ -134,6 +138,10 @@ type Boat struct {
 	predicted bool
 	// awayIDs are riders who left the game in it: their seats wait for them.
 	awayIDs []int64
+
+	// leashHolder is the unique ID of the entity holding the boat's lead (boatleash.go),
+	// behavior.NoID for none.
+	leashHolder behavior.ID
 
 	// chest is a chest boat's slots, a [Chest] with no block behind it.
 	chest *Chest
@@ -161,7 +169,7 @@ func (s *Host) SpawnBoat(d *world.Dimension, wood int32, chest bool, feet mgl32.
 	b := s.newBoat(wood, chest)
 	pos := feet.Add(mgl32.Vec3{0, boatHeightOffset, 0})
 	// Set before the entity goes live: its region may tick it before Add returns.
-	b.entity = d.NewEntity(b.config(itemUniqueIDBase|rand.Int64N(itemUniqueIDBase), s.runtimeIDs.Add(1), pos, world.Rotation{Yaw: yaw, HeadYaw: yaw})) //nolint:gosec // an entity ID, not a secret
+	b.entity = d.NewEntity(b.config(s.newUniqueID(), s.runtimeIDs.Add(1), pos, world.Rotation{Yaw: yaw, HeadYaw: yaw}))
 	d.Add(b.entity)
 	return b
 }
@@ -170,7 +178,7 @@ func (s *Host) newBoat(wood int32, chest bool) *Boat {
 	if wood < 0 || int(wood) >= len(boatWoods) {
 		wood = 0
 	}
-	b := &Boat{s: s, wood: wood, integrity: boatIntegrity}
+	b := &Boat{s: s, wood: wood, integrity: boatIntegrity, leashHolder: behavior.NoID}
 	b.seats = ride.New(boatRideRules(wood, chest))
 	if chest {
 		b.chest = &Chest{s: s, lead: true, machine: chestBoatSlots, boat: b}
@@ -225,7 +233,7 @@ func (b *Boat) config(uniqueID int64, runtimeID uint64, pos mgl32.Vec3, rot worl
 // spawnPackets show it to a player. Not yet compared with what BDS sends.
 func (b *Boat) spawnPackets(e *world.Entity) []packet.Packet {
 	meta := protocol.EntityMetadata{
-		protocol.EntityDataKeyFlags:   int64(1<<protocol.EntityDataFlagHasGravity | 1<<protocol.EntityDataFlagHasCollision | 1<<protocol.EntityDataFlagStackable),
+		protocol.EntityDataKeyFlags:   b.flags(),
 		protocol.EntityDataKeyVariant: b.wood,
 		protocol.EntityDataKeyWidth:   float32(boatWidth), protocol.EntityDataKeyHeight: float32(boatHeight),
 		protocol.EntityDataKeyScale:               float32(1),
@@ -243,6 +251,9 @@ func (b *Boat) spawnPackets(e *world.Entity) []packet.Packet {
 	}
 	if b.name != "" {
 		meta[protocol.EntityDataKeyName] = b.name
+	}
+	if b.leashHolder != behavior.NoID {
+		meta[protocol.EntityDataKeyLeashHolder] = int64(b.leashHolder)
 	}
 	rot := e.Rotation()
 	return []packet.Packet{&packet.AddActor{
@@ -277,6 +288,9 @@ func (b *Boat) tick(e *world.Entity) {
 	lo, hi := boatBox(e.Position())
 	b.s.carryMobs(b, lo, hi, b.away())
 	b.dropGoneViewers(r)
+	if b.leashTick(r, e); b.gone {
+		return
+	}
 	if b.Driver() == nil {
 		if b.driven {
 			b.driven, b.traceTicks = false, boatTraceTicks
@@ -396,10 +410,15 @@ func (b *Boat) Break(r *world.Region, drops bool) {
 	b.remove(r)
 }
 
-// remove takes the boat out of the world with its riders and viewers let go.
+// remove takes the boat out of the world with its riders and viewers let go; its own lead
+// drops, and the mobs it holds go free, each dropping its lead.
 func (b *Boat) remove(r *world.Region) {
 	b.gone = true
 	letOffAll(b)
+	b.unleash(r, true)
+	for _, m := range b.s.leashedTo(r, behavior.ID(b.entity.UniqueID())) {
+		m.m.Unleash(true)
+	}
 	if b.chest != nil {
 		b.chest.closeViewers(r)
 	}
@@ -453,9 +472,12 @@ func (b *Boat) keeperGone() bool { return b.gone }
 
 func (b *Boat) rideTop() float32 { return b.entity.Position()[1] - boatHeightOffset + boatHeight }
 
-// use is a player using the boat: get in, or with a chest boat while crouching (which
-// rideable skips) open its chest.
+// use is a player using the boat: its lead (boatleash.go), then get in, or with a chest boat
+// while crouching (which rideable skips) open its chest.
 func (b *Boat) use(p *Player) {
+	if r := p.entity.Region(); r != nil && (p.leashToBoat(r, b) || p.leashBoat(r, b)) {
+		return
+	}
 	if b.chest != nil && p.Moving(MoveSneaking) {
 		p.openBoat(b)
 		return
@@ -607,6 +629,7 @@ func (b *Boat) saveEntity(e *world.Entity) (chunk.Entity, bool) {
 	data[nbtkey.Pos] = []float32{pos[0], pos[1], pos[2]}
 	data[nbtkey.Rotation] = []float32{rot.Yaw, rot.Pitch}
 	data[nbtkey.Variant] = b.wood
+	data[boatKeyDefinitions] = b.definitions()
 	if b.name != "" {
 		data[nbtkey.CustomName] = b.name
 	} else {
@@ -621,6 +644,11 @@ func (b *Boat) saveEntity(e *world.Entity) (chunk.Entity, bool) {
 		}
 		data[nbtkey.Items] = items
 	}
+	if b.leashHolder != behavior.NoID {
+		data[mobKeyLeasher] = int64(b.leashHolder)
+	} else {
+		delete(data, mobKeyLeasher)
+	}
 	saveLinks(data, b)
 	return chunk.Entity{ID: e.UniqueID(), Data: data}, true
 }
@@ -634,8 +662,13 @@ func (s *Host) loadBoat(r *world.Region, at mcdb.ChunkPos, saved chunk.Entity, i
 	wood, _ := saved.Data[nbtkey.Variant].(int32)
 	b := s.newBoat(wood, id == entityname.ChestBoat)
 	b.saved = maps.Clone(saved.Data)
+	// The group stack: a boat saved sunk (no buoyancy, no seats) stays sunk.
+	b.groups = boatGroupsFrom(saved.Data[boatKeyDefinitions])
 	b.name, _ = saved.Data[nbtkey.CustomName].(string)
 	b.awayIDs = loadLinks(saved.Data)
+	if id, isID := saved.Data[mobKeyLeasher].(int64); isID {
+		b.leashHolder = behavior.ID(id)
+	}
 	var rot world.Rotation
 	if v, isList := floats(saved.Data[nbtkey.Rotation]); isList && len(v) == 2 {
 		rot = world.Rotation{Yaw: v[0], Pitch: v[1], HeadYaw: v[0]}

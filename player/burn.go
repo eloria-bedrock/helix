@@ -80,11 +80,12 @@ func (s *Host) touching(r *world.Region, lo, hi mgl32.Vec3) burnContact {
 	lo, hi = lo.Add(shrink), hi.Sub(shrink)
 	from, to := world.BlockAt(lo), world.BlockAt(hi)
 	blocks := s.reg.Blocks
+	var cc world.ChunkCache
 	for x := from[0]; x <= to[0]; x++ {
 		for y := from[1]; y <= to[1]; y++ {
 			for z := from[2]; z <= to[2]; z++ {
 				pos := cube.Pos{x, y, z}
-				b, ok := r.Block(pos, 0)
+				b, ok := r.CachedBlock(&cc, pos, 0)
 				if !ok {
 					continue
 				}
@@ -102,7 +103,7 @@ func (s *Host) touching(r *world.Region, lo, hi mgl32.Vec3) burnContact {
 					c.fire = max(c.fire, soulFireDamage)
 					continue
 				}
-				if m, _ := liquidAt(s.reg, r, pos); m == registry.MaterialLava {
+				if m, _ := cachedLiquidAt(s.reg, r, &cc, pos); m == registry.MaterialLava {
 					c.lava = true
 					if s.liquidTop(r, pos) > lo[1] {
 						c.lavaBurn = true
@@ -145,7 +146,8 @@ func (p *Player) OnFire() int32 { return p.burn.ticks }
 // Protection worn takes 15% off, and a longer fire already burning is kept. Runs: the
 // player's region.
 func (p *Player) SetOnFire(seconds int32) {
-	if seconds <= 0 || p.dead() {
+	// As BDS, a player in water or rain is not set on fire.
+	if seconds <= 0 || p.dead() || p.entity != nil && p.Wet() {
 		return
 	}
 	ticks := seconds * ticksPerSec

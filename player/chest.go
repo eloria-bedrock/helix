@@ -219,6 +219,8 @@ type Chest struct {
 	open   bool
 	lid    float32
 	resend int32
+	// pushed is a shulker box's list of the entities near its lid, kept between ticks.
+	pushed []*world.Entity
 	// inv wraps this chest's slots; whole wraps both halves of a double chest, on the
 	// lead, made for wholeOf.
 	inv, whole *Inventory
@@ -334,6 +336,8 @@ func (e chestEntities) New(block uint32) world.BlockEntity {
 		return &Beacon{s: e.s}
 	case blockname.Conduit:
 		return &Conduit{s: e.s, target: conduitNoTarget}
+	case blockname.EndGateway:
+		return &EndGateway{s: e.s}
 	case blockname.CreakingHeart:
 		return e.s.newCreakingHeart()
 	case blockname.Cauldron:
@@ -428,6 +432,8 @@ func (e chestEntities) Load(pos cube.Pos, saved map[string]any) (world.BlockEnti
 		return e.s.loadBeacon(saved), true
 	case nbtkey.BlockEntityConduit:
 		return e.s.loadConduit(saved), true
+	case nbtkey.BlockEntityEndGateway:
+		return e.s.loadEndGateway(saved), true
 	case nbtkey.BlockEntityCreakingHeart:
 		return e.s.loadCreakingHeart(saved), true
 	case nbtkey.BlockEntityCauldron:
@@ -614,9 +620,15 @@ func (c *Chest) tryPair(r *world.Region, pos cube.Pos) {
 
 // canPair is BDS's rule for two chests: the other has no partner, is on the same
 // level, of the same kind, faces the same way and stands beside this one rather
-// than in front of it.
+// than in front of it. It must also be the block right next to it: a pair loaded
+// from saved data names its partner by position, and a far one would share one
+// inventory across the world (the chest entanglement trick). Helix's own rule,
+// beyond BDS; real pairs are always next to each other.
 func (c *Chest) canPair(r *world.Region, o *Chest) bool {
 	if o.paired || o.pos[1] != c.pos[1] {
+		return false
+	}
+	if dx, dz := o.pos[0]-c.pos[0], o.pos[2]-c.pos[2]; dx*dx+dz*dz != 1 {
 		return false
 	}
 	a, okA := r.Block(c.pos, 0)
@@ -811,6 +823,9 @@ func (c *Chest) TickBlockEntity(r *world.Region, pos cube.Pos) {
 			c.lid = 0
 		}
 	}
+	if c.shulker && c.lid != 0 {
+		c.shulkerPush(r, pos, was)
+	}
 }
 
 // tickPair links a pair loaded from the save once the partner's chunk is here, and
@@ -905,6 +920,7 @@ func (c *Chest) addViewer(r *world.Region, p *Player) {
 	c.viewers = append(c.viewers, p)
 	c.open = true
 	c.viewersChanged(r)
+	c.shulkerCircuit(r, true)
 	if len(c.viewers) == 1 && c.mobViewers == 0 {
 		c.blockEvent(r)
 		c.barrelOpen(r, true)
@@ -919,6 +935,7 @@ func (c *Chest) removeViewer(r *world.Region, p *Player) {
 	}
 	c.viewers = slices.Delete(c.viewers, i, i+1)
 	c.viewersChanged(r)
+	c.shulkerCircuit(r, false)
 	if len(c.viewers) == 0 && c.mobViewers == 0 {
 		c.open = false
 		c.blockEvent(r)

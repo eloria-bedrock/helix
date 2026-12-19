@@ -350,6 +350,7 @@ func (s *Host) pullBack(r *world.Region, e *Explosion, underwater *bool) {
 func (s *Host) blastRays(r *world.Region, e *Explosion) []cube.Pos {
 	seen := map[cube.Pos]struct{}{}
 	var out []cube.Pos
+	var cc world.ChunkCache
 	for x := range explosionGrid {
 		for y := range explosionGrid {
 			for z := range explosionGrid {
@@ -357,7 +358,7 @@ func (s *Host) blastRays(r *world.Region, e *Explosion) []cube.Pos {
 					continue
 				}
 				dir := mgl32.Vec3{gridUnit(x), gridUnit(y), gridUnit(z)}
-				out = s.blastRay(r, e, dir.Mul(1/dir.Len()), seen, out)
+				out = s.blastRay(r, &cc, e, dir.Mul(1/dir.Len()), seen, out)
 			}
 		}
 	}
@@ -373,18 +374,18 @@ func gridUnit(n int) float32 {
 }
 
 // blastRay walks one ray until it fades.
-func (s *Host) blastRay(r *world.Region, e *Explosion, dir mgl32.Vec3, seen map[cube.Pos]struct{}, out []cube.Pos) []cube.Pos {
+func (s *Host) blastRay(r *world.Region, cc *world.ChunkCache, e *Explosion, dir mgl32.Vec3, seen map[cube.Pos]struct{}, out []cube.Pos) []cube.Pos {
 	blocks := s.reg.Blocks
 	left := (rand.Float32()*explosionRandom + explosionBase) * e.Radius //nolint:gosec // an explosion, not a secret
 	at := e.Pos
 	for left > 0 {
 		pos := world.BlockAt(at)
-		b, ok := r.Block(pos, 0)
+		b, ok := r.CachedBlock(cc, pos, 0)
 		if !ok {
 			break
 		}
 		if !e.AllowUnderwater {
-			if extra, has := r.Block(pos, 1); has && blocks.Properties(extra).Material == registry.MaterialWater {
+			if extra, has := r.CachedBlock(cc, pos, 1); has && blocks.Properties(extra).Material == registry.MaterialWater {
 				left = 0
 			}
 		}
@@ -630,7 +631,7 @@ func (s *Host) takeBlocks(r *world.Region, e *Explosion, blocks []cube.Pos) []cu
 		radius = e.DropRadius
 	}
 	var smoke []cube.Pos
-	var drops []blastDrop
+	var drops, released []blastDrop
 	for _, pos := range blocks {
 		if rand.IntN(smokeOdds) == 0 { //nolint:gosec // smoke, not a secret
 			smoke = append(smoke, pos)
@@ -649,6 +650,9 @@ func (s *Host) takeBlocks(r *world.Region, e *Explosion, blocks []cube.Pos) []cu
 		}
 		r.SetBlock(pos, 0, air)
 		r.UpdateNeighbours(pos)
+		if infestedBlock(reg.Name(b)) {
+			released = append(released, blastDrop{pos: pos, block: b})
+		}
 	}
 	if s.level.DoTileDrops {
 		for _, drop := range drops {
@@ -656,13 +660,18 @@ func (s *Host) takeBlocks(r *world.Region, e *Explosion, blocks []cube.Pos) []cu
 			s.spawnItemFor(r, thrown.Stack, thrown.Pos, thrown.Velocity, thrown.PickupDelay, 0)
 		}
 	}
+	for _, d := range released {
+		s.releaseSilverfish(r, d.pos, d.block)
+	}
 	return smoke
 }
 
-// blastDrop is a stack an explosion is about to drop, and the block it came from.
+// blastDrop is a stack an explosion is about to drop, and the position it came from; for an
+// infested block that lets out a silverfish, the block instead.
 type blastDrop struct {
 	stack ItemStack
 	pos   cube.Pos
+	block uint32
 }
 
 // blastDrops adds what a block leaves to the explosion's drops: equal items pile up, as

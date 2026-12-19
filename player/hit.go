@@ -187,13 +187,25 @@ func (h *Hit) Damage() float32 {
 	return h.reduce(v)
 }
 
-// addBonuses is BDS's attack damage after the base: enchantments summed and floored,
-// then the other bonuses in order.
+// addBonuses is BDS's attack damage after the base: Strength and Weakness, then the
+// enchantments summed and floored, then the critical hit and the other bonuses in order.
 func (h *Hit) addBonuses(v float32) float32 {
 	var melee float32
 	for i := range h.Bonuses {
-		if b := &h.Bonuses[i]; b.Kind == PartMelee {
-			melee += b.Value * b.on()
+		b := &h.Bonuses[i]
+		s := b.on()
+		if s == 0 {
+			continue
+		}
+		switch b.Kind {
+		case PartMelee:
+			melee += b.Value * s
+		case PartAttackEffect:
+			if a := h.Source.Attacker; a != nil {
+				if e, ok := a.s.game.effects.Get()[b.ID]; ok && e.Attack != nil {
+					v += (e.Attack(b.Level, v) - v) * s
+				}
+			}
 		}
 	}
 	v += float32(math.Floor(float64(melee)))
@@ -204,12 +216,6 @@ func (h *Hit) addBonuses(v float32) float32 {
 			continue
 		}
 		switch b.Kind {
-		case PartAttackEffect:
-			if a := h.Source.Attacker; a != nil {
-				if e, ok := a.s.game.effects.Get()[b.ID]; ok && e.Attack != nil {
-					v += (e.Attack(b.Level, v) - v) * s
-				}
-			}
 		case PartCritical, PartDealtScale:
 			v *= 1 + (b.Value-1)*s
 		case PartCustom:
@@ -251,7 +257,7 @@ func (h *Hit) reduce(v float32) float32 {
 	return v
 }
 
-// afterArmor is BDS's armour share: v = dmg/(tough*0.25+2) + armour, the
+// afterArmor is BDS's armour share: x = armour - dmg/(tough*0.25+2), the
 // share max(v, armour*0.2)/25 up to 20 points, else the tuned maximum; the attacker's
 // Breach then changes the share.
 func (h *Hit) afterArmor(v float32, armor *Part) float32 {
@@ -264,7 +270,8 @@ func (h *Hit) afterArmor(v float32, armor *Part) float32 {
 		}
 	}
 	tough = max(tough, 0)
-	x := v/(tough*toughnessShare+toughnessBase) + a
+	// BDS adds the health change, which is negative: armour less the damage term.
+	x := a - v/(tough*toughnessShare+toughnessBase)
 	share := t.Tuning(TuneArmorMaxShare)
 	if x <= armorFullPoints {
 		share = max(x, a*armorMinShare) / armorPerPoint
@@ -397,7 +404,7 @@ func vanillaHitParts(h *Hit) {
 	if h.Source.Knockback && h.Source.Attacker != nil && h.Part(PartKnockback, 0) == nil {
 		h.After = append(h.After, part(PartKnockback, h.Source.Extra))
 	}
-	if a := h.Source.Attacker; a != nil && a != p && (cause == DamageEntityAttack || cause == causeProjectile) {
+	if a := h.Source.Attacker; (a != nil && a != p || h.Source.By != nil) && (cause == DamageEntityAttack || cause == causeProjectile) {
 		for slot, s := range p.inventory.armor {
 			if s.Empty() {
 				continue
@@ -533,8 +540,19 @@ func (h *Hit) afterHurt(raw float32) {
 		}
 		switch a.Kind {
 		case PartAfterHurt:
-			if e, ok := p.hitEnchant(int16(a.ID)); ok && e.AfterHurt != nil && h.Source.Attacker != nil { //nolint:gosec // enchantment IDs fit int16
-				e.AfterHurt(p, h.Source.Attacker, int16(a.Level)) //nolint:gosec // levels fit int16
+			var by Living
+			switch {
+			case h.Source.Attacker != nil:
+				by = h.Source.Attacker
+			case h.Source.By != nil && !h.Source.By.gone:
+				by = h.Source.By
+			}
+			if e, ok := p.hitEnchant(int16(a.ID)); ok && e.AfterHurt != nil && by != nil { //nolint:gosec // enchantment IDs fit int16
+				if wear := e.AfterHurt(p, by, int16(a.Level)); wear > 0 && a.Slot >= 0 && int(a.Slot) < len(p.inventory.armor) { //nolint:gosec // levels fit int16
+					if p.hurtStack(&p.inventory.armor[a.Slot], wear) {
+						p.sendArmour()
+					}
+				}
 			}
 		case PartArmorWear:
 			p.wearArmor(raw * s)

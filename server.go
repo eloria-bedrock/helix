@@ -295,6 +295,8 @@ type Server struct {
 	// looked at this run.
 	endGen    world.Generator
 	endPodium atomic.Bool
+	// dragonFightMu keeps the End's level key read, changed and written by one at a time.
+	dragonFightMu sync.Mutex
 
 	// setup is the frozen-at-Run player setup; players runs them once the
 	// world is open.
@@ -423,6 +425,9 @@ func (s *Server) Run(ctx context.Context) (err error) {
 		return err
 	}
 	s.updateStatus()
+	// Every listener is open: players can join. BDS logs the same line here, and tools
+	// that run Helix (the manager) wait for it.
+	s.log.Info("Server started")
 
 	// Players are told first: closing the listener closes the transports, and with them the
 	// sockets the players' connections run over, so a disconnect sent after it never arrives.
@@ -494,6 +499,7 @@ func (s *Server) newHost() (*player.Host, error) {
 		FirstSpawn:   s.conf.FirstSpawn,
 		Portals:      s.portals,
 		OnEnterEnd:   s.enterEnd,
+		EndLand:      s.endLand(),
 		Store:        s.playerStore,
 		WorldStore:   s.worldStore,
 		Level:        s.level,
@@ -554,6 +560,7 @@ func (s *Server) hookCircuits(host *player.Host) {
 		HitBell:       c.HitBell,
 		Destroy:       c.DestroyBlock,
 		ChestViewers:  c.SetChestViewers,
+		ShulkerOpen:   c.SetShulkerOpen,
 		CartOnRail:    c.CartOnRail,
 		HitTarget:     c.HitTarget,
 		StrikeRod:     c.StrikeRod,

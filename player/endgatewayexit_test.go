@@ -1,0 +1,257 @@
+package player
+
+import (
+	"testing"
+	"time"
+
+	"github.com/go-gl/mathgl/mgl32"
+
+	"github.com/helix-bedrock/helix-data/blockname"
+	"github.com/helix-bedrock/helix/world"
+	"github.com/helix-bedrock/protocol/nbt"
+	"github.com/helix-bedrock/world/cube"
+)
+
+// TestGatewayOrigin walks the outer gateway search over fake land: in over land, out
+// over the void, 16 blocks a step and at most 16 steps each way.
+func TestGatewayOrigin(t *testing.T) {
+	from800 := func(cx, _ int32) bool { return cx >= 50 }
+	everywhere := func(int32, int32) bool { return true }
+	for _, c := range []struct {
+		name   string
+		x, z   int
+		land   func(int32, int32) bool
+		ox, oz int
+	}{
+		{"land from x 800", 96, 0, from800, 800, 0},
+		{"no land", 96, 0, nil, 1280, 0},
+		{"land everywhere", 96, 0, everywhere, 768, 0},
+		{"west", -96, 0, nil, -1280, 0},
+		{"no heading", 0, 0, everywhere, 0, 0},
+	} {
+		if ox, oz := gatewayOrigin(c.x, c.z, c.land); ox != c.ox || oz != c.oz {
+			t.Errorf("%s: origin %d, %d, want %d, %d", c.name, ox, oz, c.ox, c.oz)
+		}
+	}
+}
+
+// TestLinkEndGateway links a gateway with no land out on its heading: an island is made
+// 1280 blocks out at height 75, the outer gateway goes 10 above it with its exit by the
+// first gateway, the first gateway's exit is on the island under the outer frame, and a
+// player walking in lands there.
+func TestLinkEndGateway(t *testing.T) {
+	p, d := meleeScene(t)
+	p.s.end = d
+	at := cube.Pos{8, -1, 0}
+	var g *EndGateway
+	runIn(t, d, func(r *world.Region) {
+		setNamed(t, p, r, at, blockname.EndGateway, nil)
+		g = p.s.gatewayAt(r, at)
+	})
+	if g == nil {
+		t.Fatal("no gateway block entity")
+	}
+	done := make(chan cube.Pos, 1)
+	p.s.LinkEndGateway(at, false, func(outer cube.Pos, ok bool) {
+		if !ok {
+			t.Error("link failed")
+		}
+		done <- outer
+	})
+	var outer cube.Pos
+	select {
+	case outer = <-done:
+	case <-time.After(time.Minute):
+		t.Fatal("link never finished")
+	}
+	if want := (cube.Pos{1280, 85, 0}); outer != want {
+		t.Fatalf("outer gateway at %v, want %v", outer, want)
+	}
+	var outerGate *EndGateway
+	d.RunAt(chunkAt(outer), func(r *world.Region) {
+		defer close(done)
+		blocks := p.s.reg.Blocks
+		for dy, want := range map[int]string{0: blockname.EndGateway, 2: blockname.Bedrock, -2: blockname.Bedrock, -10: blockname.EndStone} {
+			if b, _ := r.Block(outer.Add(cube.Pos{0, dy, 0}), 0); blocks.Name(b) != want {
+				t.Errorf("%d above the outer gateway: %s, want %s", dy, blocks.Name(b), want)
+			}
+		}
+		outerGate = p.s.gatewayAt(r, outer)
+	})
+	<-done
+	if outerGate == nil || outerGate.Exit() != (cube.Pos{8, -2, 0}) {
+		t.Fatalf("outer gateway %v, want its exit on the stone by the first", outerGate)
+	}
+	if want := (cube.Pos{1280, 76, 0}); g.Exit() != want {
+		t.Fatalf("first gateway's exit %v, want %v", g.Exit(), want)
+	}
+	// A test player loads no chunks around itself: hold the landing chunk as a real
+	// player's view would.
+	hold := d.KeepLoaded(world.Chunks(chunkAt(g.Exit())), true)
+	defer hold.Release()
+	runIn(t, d, func(*world.Region) { p.teleportFeet(mgl32.Vec3{8.5, -1, 0.5}, p.entity.Rotation()) })
+	want := mgl32.Vec3{1280.5, 77, 0.5}
+	deadline := time.Now().Add(10 * time.Second)
+	for p.entity.Position().Sub(mgl32.Vec3{0, eyeHeight, 0}) != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("player at %v, want feet at %v", p.entity.Position().Sub(mgl32.Vec3{0, eyeHeight, 0}), want)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestEndGatewayNBT saves a gateway through NBT, as a chunk save does, and loads it back
+// with its exit: the exit list then comes back as []int32.
+func TestEndGatewayNBT(t *testing.T) {
+	p := testPlayer(t)
+	g := &EndGateway{s: p.s, age: 7, exit: cube.Pos{1280, 76, -3}}
+	b, err := nbt.MarshalEncoding(g.SaveData(cube.Pos{1, 2, 3}), nbt.LittleEndian)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := nbt.UnmarshalEncoding(b, &m, nbt.LittleEndian); err != nil {
+		t.Fatal(err)
+	}
+	if back := p.s.loadEndGateway(m); back.exit != g.exit || back.age != 7 || back.findExit {
+		t.Fatalf("loaded exit %v age %d find %v, want %v 7 false", back.exit, back.age, back.findExit, g.exit)
+	}
+}
+
+// TestLinkRingGateway builds a ring gateway with its partner, as a dragon's death does:
+// the ring gateway gets its frame and an exit by the outer one.
+func TestLinkRingGateway(t *testing.T) {
+	p, d := meleeScene(t)
+	p.s.end = d
+	at := cube.Pos{96, 20, 0}
+	done := make(chan bool, 1)
+	p.s.LinkEndGateway(at, true, func(_ cube.Pos, ok bool) { done <- ok })
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("link failed")
+		}
+	case <-time.After(time.Minute):
+		t.Fatal("link never finished")
+	}
+	checked := make(chan struct{})
+	d.RunAt(chunkAt(at), func(r *world.Region) {
+		defer close(checked)
+		blocks := p.s.reg.Blocks
+		for dy, want := range map[int]string{0: blockname.EndGateway, 1: blockname.Bedrock, 2: blockname.Bedrock} {
+			if b, _ := r.Block(at.Add(cube.Pos{0, dy, 0}), 0); blocks.Name(b) != want {
+				t.Errorf("%d above the ring gateway: %s, want %s", dy, blocks.Name(b), want)
+			}
+		}
+		if g := p.s.gatewayAt(r, at); g == nil || g.Exit() != (cube.Pos{1280, 76, 0}) {
+			t.Errorf("ring gateway %v, want its exit at 1280, 76, 0", g)
+		}
+	})
+	<-checked
+}
+
+// TestGatewayUnloadedExit sends a dropped item through a gateway whose exit chunk no
+// region holds: it waits for the chunk to load and then goes.
+func TestGatewayUnloadedExit(t *testing.T) {
+	p, d := meleeScene(t)
+	p.s.end = d
+	at, exit := cube.Pos{4, -1, 4}, cube.Pos{2000, 60, 2000}
+	var item *ItemActor
+	runIn(t, d, func(r *world.Region) {
+		setNamed(t, p, r, at, blockname.EndGateway, nil)
+		p.s.gatewayAt(r, at).SetExit(r, at, exit)
+		p.teleportFeet(mgl32.Vec3{12.5, -1, 12.5}, p.entity.Rotation())
+		item = p.s.SpawnItem(d, ItemStack{Name: "minecraft:stone", Count: 1}, mgl32.Vec3{4.5, -0.9, 4.5}, mgl32.Vec3{})
+	})
+	if item == nil {
+		t.Fatal("no item")
+	}
+	want := mgl32.Vec3{2000.5, 61, 2000.5}
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		var at mgl32.Vec3
+		done := make(chan struct{})
+		d.RunAt(chunkAt(world.BlockAt(item.entity.Position())), func(*world.Region) { at = item.entity.Position(); close(done) })
+		<-done
+		// It falls once there: x and z tell it went.
+		if at[0] == want[0] && at[2] == want[2] && at[1] <= want[1] {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("item at %v, want it at the exit %v", at, want)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestVerifyEndGateway checks exits as a load does: one on firm ground stays, one in the
+// air gets an island built at it and moves onto its top, and a near-origin exit never
+// checked moves out on the gateway's heading.
+func TestVerifyEndGateway(t *testing.T) {
+	p, d := meleeScene(t)
+	p.s.end = d
+	firm, air := cube.Pos{4, -1, 4}, cube.Pos{8, -1, 8}
+	var gFirm, gAir *EndGateway
+	runIn(t, d, func(r *world.Region) {
+		setNamed(t, p, r, firm, blockname.EndGateway, nil)
+		setNamed(t, p, r, air, blockname.EndGateway, nil)
+		gFirm, gAir = p.s.gatewayAt(r, firm), p.s.gatewayAt(r, air)
+		gFirm.SetExit(r, firm, cube.Pos{12, -1, 12})
+		gAir.SetExit(r, air, cube.Pos{40, 5, 40})
+	})
+	p.s.VerifyEndGateway(firm, cube.Pos{12, -1, 12}, false)
+	p.s.VerifyEndGateway(air, cube.Pos{40, 5, 40}, false)
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		var exit cube.Pos
+		runIn(t, d, func(*world.Region) { exit = gAir.exit })
+		if exit == (cube.Pos{40, 5, 40}) {
+			// Not moved yet, or moved onto the island's middle: the island tells.
+			var stone string
+			done := make(chan struct{})
+			d.RunAt(chunkAt(exit), func(r *world.Region) {
+				b, _ := r.Block(exit, 0)
+				stone = p.s.reg.Blocks.Name(b)
+				close(done)
+			})
+			<-done
+			if stone == blockname.EndStone {
+				break
+			}
+		} else {
+			t.Fatalf("air exit moved to %v, want the island's middle", exit)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no island at the air exit")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	runIn(t, d, func(*world.Region) {
+		if gFirm.exit != (cube.Pos{12, -1, 12}) {
+			t.Errorf("firm exit moved to %v", gFirm.exit)
+		}
+	})
+
+	// With no land the heading walks out to 1280 blocks: 905, 905 on the diagonal.
+	p.s.VerifyEndGateway(firm, cube.Pos{12, -1, 12}, true)
+	for {
+		var exit cube.Pos
+		runIn(t, d, func(*world.Region) { exit = gFirm.exit })
+		if exit[0] >= 905-16 && exit[0] <= 905+16 && exit[2] >= 905-16 && exit[2] <= 905+16 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("bad exit at %v, want it by 905, 905", exit)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	saved := gAir.SaveData(air)
+	saved[endGatewayCheckedTag] = uint8(0)
+	if g := p.s.loadEndGateway(saved); !g.verify || g.checked {
+		t.Errorf("loaded verify %v checked %v, want true false", g.verify, g.checked)
+	}
+	if g := p.s.loadEndGateway(gAir.SaveData(air)); !g.checked {
+		t.Error("saved gateway not marked checked")
+	}
+}

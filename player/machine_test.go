@@ -147,6 +147,31 @@ func TestHopperLeavesItemOnFullBlockAbove(t *testing.T) {
 	})
 }
 
+// An item whose center is in the next chunk stays out of a hopper at the chunk's edge, even
+// while its box overlaps the hopper's, as BDS: only the hopper's own chunk is searched.
+func TestHopperLeavesItemInNextChunk(t *testing.T) {
+	p, d := machineWorld(t)
+	ticket := d.KeepLoaded(world.Chunks(mcdb.ChunkPos{1, 0}), true)
+	t.Cleanup(ticket.Release)
+	// The next chunk is in the hopper's region once it is loaded beside it.
+	waitRegion(t, d, func(r *world.Region) bool { _, ok := r.Block(cube.Pos{16, 69, 1}, 0); return ok })
+	at := cube.Pos{15, 69, 1}
+	var c *Chest
+	onRegion(d, func(r *world.Region) {
+		setNamed(t, p, r, at, "minecraft:hopper", nil)
+		setNamed(t, p, r, cube.Pos{16, 69, 1}, "minecraft:stone", nil)
+		c = p.s.chestAt(r, at)
+	})
+	i := p.s.spawnItem(d, ItemStack{Name: "minecraft:emerald", Count: 2}, mgl32.Vec3{16.05, 70.3, 1.5}, mgl32.Vec3{}, 0, 0)
+	waitRegion(t, d, func(*world.Region) bool { return i.onGround || i.taken })
+	time.Sleep(300 * time.Millisecond)
+	onRegion(d, func(r *world.Region) {
+		if !c.Inventory(r).Item(0).Empty() {
+			t.Error("the hopper took an item from the next chunk")
+		}
+	})
+}
+
 func TestHopperDoesNotCollectThroughContainer(t *testing.T) {
 	if !containerBlock("minecraft:trapped_chest") || !containerBlock("minecraft:red_shulker_box") || !containerBlock("minecraft:oxidized_copper_chest") {
 		t.Error("a container was not seen as one")
@@ -239,6 +264,31 @@ func TestDispenserPoursAndFillsBuckets(t *testing.T) {
 	})
 }
 
+// TestDispenserPlacesPowderSnow fires a powder snow bucket into air: the snow goes in front and
+// an empty bucket stays; an empty bucket then takes the snow back.
+func TestDispenserPlacesPowderSnow(t *testing.T) {
+	p, d := machineWorld(t)
+	at, front := cube.Pos{1, 69, 1}, cube.Pos{2, 69, 1}
+	onRegion(d, func(r *world.Region) {
+		setNamed(t, p, r, at, "minecraft:dispenser", map[string]any{"facing_direction": int32(5)})
+		c := p.s.chestAt(r, at)
+		c.Inventory(r).SetItem(0, ItemStack{Name: itemname.PowderSnowBucket, Count: 1})
+		block, _ := r.Block(at, 0)
+		p.s.Dispense(r, at, block)
+		b, _ := r.Block(front, 0)
+		if got := p.s.reg.Blocks.Name(b); got != "minecraft:powder_snow" {
+			t.Errorf("front is %s", got)
+		}
+		if got := c.Inventory(r).Item(0); got.Name != itemname.Bucket || got.Count != 1 {
+			t.Errorf("after placing the dispenser holds %+v", got)
+		}
+		p.s.Dispense(r, at, block)
+		if got := c.Inventory(r).Item(0); got.Name != itemname.PowderSnowBucket {
+			t.Errorf("after taking the snow back the dispenser holds %+v", got)
+		}
+	})
+}
+
 func TestDispenserThrowsBucketItCannotPour(t *testing.T) {
 	p, d := machineWorld(t)
 	at, front := cube.Pos{1, 69, 1}, cube.Pos{2, 69, 1}
@@ -276,4 +326,78 @@ func TestDropperFillsContainerInFront(t *testing.T) {
 			t.Errorf("%d left", n)
 		}
 	})
+}
+
+// TestPowderSnowIntoBubbleColumn pours powder snow into a bubble column, from a dispenser and
+// as a player's bucket places it: as in BDS the column stays on layer 0 and the snow takes
+// the water's place in the second layer. A plain water source is replaced by the snow.
+func TestPowderSnowIntoBubbleColumn(t *testing.T) {
+	p, d := machineWorld(t)
+	at, front := cube.Pos{1, 69, 1}, cube.Pos{2, 69, 1}
+	blocks := p.s.reg.Blocks
+	name := func(r *world.Region, pos cube.Pos, layer uint8) string {
+		b, _ := r.Block(pos, layer)
+		return blocks.Name(b)
+	}
+	column := func(r *world.Region, pos cube.Pos) {
+		water, _ := blocks.Block("minecraft:water")
+		r.SetBlock(pos, 0, water)
+		setNamed(t, p, r, pos, "minecraft:bubble_column", nil)
+	}
+	onRegion(d, func(r *world.Region) {
+		setNamed(t, p, r, at, "minecraft:dispenser", map[string]any{"facing_direction": int32(5)})
+		column(r, front)
+		if got := name(r, front, 1); got != "minecraft:water" {
+			t.Fatalf("column holds %s", got)
+		}
+		c := p.s.chestAt(r, at)
+		c.Inventory(r).SetItem(0, ItemStack{Name: itemname.PowderSnowBucket, Count: 1})
+		block, _ := r.Block(at, 0)
+		p.s.Dispense(r, at, block)
+		if a, b := name(r, front, 0), name(r, front, 1); a != "minecraft:bubble_column" || b != "minecraft:powder_snow" {
+			t.Errorf("dispensed into a column: layers %s, %s", a, b)
+		}
+
+		snow, _ := blocks.Block("minecraft:powder_snow")
+		cell := cube.Pos{4, 69, 4}
+		column(r, cell)
+		target, _ := r.Block(cell, 0)
+		if !p.s.game.replaceable(p, r, cell, target, snow) || !p.s.placePowderSnow(r, cell, target, snow) {
+			t.Fatal("a bucket may not pour powder snow into a column")
+		}
+		if a, b := name(r, cell, 0), name(r, cell, 1); a != "minecraft:bubble_column" || b != "minecraft:powder_snow" {
+			t.Errorf("poured into a column: layers %s, %s", a, b)
+		}
+
+		water, _ := blocks.Block("minecraft:water")
+		pool := cube.Pos{6, 69, 6}
+		r.SetBlock(pool, 0, water)
+		target, _ = r.Block(pool, 0)
+		if !p.s.game.replaceable(p, r, pool, target, snow) || !p.s.placePowderSnow(r, pool, target, snow) {
+			t.Fatal("a bucket may not pour powder snow into water")
+		}
+		if a, b := name(r, pool, 0), name(r, pool, 1); a != "minecraft:powder_snow" || b != "minecraft:air" {
+			t.Errorf("poured into water: layers %s, %s", a, b)
+		}
+	})
+}
+
+// TestItemPushedOffStairStep checks an item dropped into the lower half of a stair, as a
+// dispenser facing down drops it: BDS 1.26.70 moves it off the step onto the slab top,
+// to the low side, instead of letting it fall through (measured on BDS).
+func TestItemPushedOffStairStep(t *testing.T) {
+	p, d := machineWorld(t)
+	at := cube.Pos{1, 69, 1}
+	for _, c := range []struct {
+		weirdo int32
+		wantX  float32
+	}{{1, 1.625}, {0, 1.375}} {
+		onRegion(d, func(r *world.Region) {
+			setNamed(t, p, r, at, "minecraft:stone_stairs", map[string]any{"weirdo_direction": c.weirdo, "upside_down_bit": uint8(0)})
+			got, pushed := p.s.depenetrate(r, mgl32.Vec3{1.5, 69.6, 1.5}, itemHalfSize)
+			if !pushed[0] || !pushed[1] || abs32(got[0]-c.wantX) > 1e-4 || abs32(got[1]-69.625) > 1e-4 || got[2] != 1.5 {
+				t.Errorf("weirdo %d: at %v, pushed %v", c.weirdo, got, pushed)
+			}
+		})
+	}
 }

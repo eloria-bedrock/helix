@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"maps"
 	"math"
-	"math/rand/v2"
 	"reflect"
 	"sync"
 
@@ -205,7 +204,7 @@ func (s *Host) SpawnMobEvent(d *world.Dimension, typ string, pos mgl32.Vec3, yaw
 // newMob makes a mob that is not in the world yet: its definition runs once add puts it
 // there. initEvent is the event to start with when method is definition.InitEvent.
 func (s *Host) newMob(typ string, pos mgl32.Vec3, yaw float32, method definition.InitMethod, initEvent string) (*Mob, bool) {
-	uid := itemUniqueIDBase | rand.Int64N(itemUniqueIDBase) //nolint:gosec // an entity ID, not a secret
+	uid := s.newUniqueID()
 	return s.newMobID(uid, typ, pos, yaw, method, initEvent)
 }
 
@@ -561,6 +560,7 @@ func (m *Mob) hurtWith(amount float32, by behavior.ID, cause DamageCause, ignore
 		m.golemCracked(dealt)
 	}
 	m.effectsHurt(cause)
+	m.thornsHurt(r, by, cause)
 	m.witherHurt(r, dealt, by)
 	if m.m.Dead() && !m.died {
 		m.died = true
@@ -586,8 +586,8 @@ func (p *Player) feet() mgl32.Vec3 {
 // --- mob.Hooks ---
 
 // Attack is the mob's melee hit: on a player its attack damage through the TakeHit system
-// (scaled by the difficulty there), then a push away from the mob and its weapon's extra
-// knockback and after-attack enchantments; on another mob, attackMob.
+// (scaled by the difficulty there), after its weapon's Knockback push and after-attack
+// enchantments, then a push away from the mob; on another mob, attackMob.
 func (m *Mob) Attack(_ *mob.Mob, target behavior.ID) (hit, killed bool) {
 	// BDS swings and broadcasts ActorEvent 4 before it
 	// looks at the target.
@@ -610,13 +610,16 @@ func (m *Mob) Attack(_ *mob.Mob, target behavior.ID) (hit, killed bool) {
 	if !ok || p.entity == nil || p.dead() {
 		return false, false
 	}
+	// BDS runs the weapon's after-attack enchantments (Fire Aspect, Bane) before the hurt, so
+	// they land even when the hurt is refused; its Knockback push comes first.
+	m.weaponKnockback(p)
+	m.afterAttack(p)
 	if !m.hitPlayer(r, p, m.meleeDamage(p), true) {
 		return false, false
 	}
 	if m.isGolem() {
 		m.golemThrowPlayer(p)
 	}
-	m.afterAttack(p)
 	return true, p.dead()
 }
 
@@ -640,7 +643,6 @@ func (m *Mob) hitPlayerCause(r *world.Region, p *Player, damage float32, cause D
 		def := hitPush{push: p.Tuning(TuneKnockbackPush), lift: p.Tuning(TuneKnockbackLift), liftCap: p.Tuning(TuneKnockbackCap), retain: p.Tuning(TuneKnockbackRetain)}
 		k := m.hitKnockback(r, behavior.ID(p.entity.UniqueID()), feet, playerHeight, damage, def)
 		vel := knockbackOf(p.move.velocity, away[0], away[2], k.push*resist, k.lift*resist, k.retain, p.Tuning(TuneKnockbackLiftScale), k.liftCap)
-		vel = m.pushPlayerExtra(p, vel, resist)
 		p.move.velocity = vel
 		p.send(&packet.SetActorMotion{EntityRuntimeID: p.runtimeID, Velocity: vel, Tick: p.entity.Tick()})
 		p.flush()
@@ -656,10 +658,11 @@ func (m *Mob) attackMob(o *Mob) (hit, killed bool) {
 	if o == m || o.entity == nil || o.Dead() || o.stand != nil || r == nil {
 		return false, false
 	}
+	m.weaponKnockback(o) // before the hurt, as for a player target
+	m.afterAttack(o)
 	if !m.hitMob(r, o, m.meleeDamage(o), true) {
 		return false, false
 	}
-	m.afterAttack(o)
 	return true, o.Dead()
 }
 
@@ -684,7 +687,6 @@ func (m *Mob) hitMobCause(r *world.Region, o *Mob, damage float32, cause DamageC
 		v := knockbackOf(mglVec(o.m.Body().Vel), away[0], away[2], k.push, k.lift, k.retain, s.Tuning(TuneKnockbackLiftScale), k.liftCap)
 		o.m.Knock(vec(v))
 		o.entity.Send(&packet.SetActorMotion{EntityRuntimeID: o.entity.RuntimeID(), Velocity: v, Tick: o.entity.Tick()})
-		o.pushExtra(m.yawOf(), m.knockbackExtra())
 	}
 	return true
 }
@@ -728,6 +730,15 @@ func (m *Mob) Sound(_ *mob.Mob, n int, at behavior.Vec3) {
 		return
 	}
 	m.entity.Send(soundEvent{name: name, pos: mglVec(at), extra: -1, entity: m.m.Type(), actor: m.entity.UniqueID()}.packet())
+}
+
+// Splash implements mob.SplashHooks: the splash sound of the mob getting into water, with
+// no entity type, to those who see it, matching BDS.
+func (m *Mob) Splash(_ *mob.Mob, at behavior.Vec3, data int32) {
+	if m.entity == nil || m.entity.Region() == nil {
+		return
+	}
+	m.entity.Send(soundEvent{name: packet.SoundEventSplash, pos: mglVec(at), extra: data}.packet())
 }
 
 // ActorEvent sends an actor event about the mob to those who see it.
@@ -965,8 +976,17 @@ func (s *Host) Actor(r *world.Region, id behavior.ID) behavior.Actor {
 	sc.list = r.AppendEntities(sc.list)
 	for _, e := range sc.list {
 		if behavior.ID(e.UniqueID()) == id {
-			if i, ok := e.Owner().(*ItemActor); ok && !i.taken {
-				return itemEntity{i}
+			switch o := e.Owner().(type) {
+			case *ItemActor:
+				if !o.taken {
+					return itemEntity{o}
+				}
+			case *Boat:
+				// A boat holds the leads of the mobs tied to it (boatleash.go).
+				if !o.gone {
+					return boatActor{o}
+				}
+				return nil
 			}
 			return actorOf(e)
 		}
@@ -984,6 +1004,29 @@ func (s *Host) Entities(r *world.Region, dst []behavior.Actor, self behavior.ID,
 	for _, e := range sc.list {
 		a := actorOf(e)
 		if a == nil || a.ID() == self {
+			continue
+		}
+		bx := a.Box()
+		if bx.Min.X < b.Max.X && bx.Max.X > b.Min.X && bx.Min.Y < b.Max.Y && bx.Max.Y > b.Min.Y && bx.Min.Z < b.Max.Z && bx.Max.Z > b.Min.Z {
+			dst = append(dst, a)
+		}
+	}
+	return dst
+}
+
+// Collidables appends the boats and chest boats whose boxes touch b: they carry
+// is_collidable but are not mobs, so Entities leaves them out.
+func (s *Host) Collidables(r *world.Region, dst []behavior.Actor, self behavior.ID, b behavior.Box) []behavior.Actor {
+	sc := s.scratch()
+	defer sc.done()
+	sc.list = r.AppendEntitiesIn(sc.list, b.Min.X-boatWidth, b.Min.Z-boatWidth, b.Max.X+boatWidth, b.Max.Z+boatWidth)
+	for _, e := range sc.list {
+		o, ok := e.Owner().(*Boat)
+		if !ok || o.gone {
+			continue
+		}
+		a := boatActor{o}
+		if a.ID() == self {
 			continue
 		}
 		bx := a.Box()

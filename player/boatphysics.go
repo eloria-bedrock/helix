@@ -101,7 +101,8 @@ func (b *Boat) physics(r *world.Region, e *world.Entity) {
 	}
 }
 
-// plan is the boat's move from the blocks and players alone.
+// plan is the boat's move from the blocks, the players that push it and the other
+// stackable entities (boats and minecarts) it lands on or runs into.
 func (b *Boat) plan(r *world.Region, e *world.Entity) thought {
 	m := &b.motion
 	pos := e.Position()
@@ -111,11 +112,13 @@ func (b *Boat) plan(r *world.Region, e *world.Entity) thought {
 	floats, resurface := b.s.boatFloat(r, at, pos[1])
 	buoyant, waving := b.groups.buoyant()
 	if !buoyant {
-		// Sunk: no buoyant component, so nothing floats it. Its gravity is kept as the
-		// buoyant one's; what BDS pulls a boat without it down by is not read.
+		// Sunk: no buoyant component, so nothing floats it and, as BDS, nothing pulls it
+		// down either: its gravity is the buoyant one's. It keeps whatever up or down speed
+		// it has (the drag down kick of a live sink) until it hits something.
 		floats, resurface = false, false
+	} else {
+		m.vel[1] = (m.vel[1] - boatGravity) * boatGravityDrag
 	}
-	m.vel[1] = (m.vel[1] - boatGravity) * boatGravityDrag
 	if floats || resurface {
 		sub, waves := float32(1), float32(0)
 		if floats {
@@ -138,8 +141,12 @@ func (b *Boat) plan(r *world.Region, e *world.Entity) thought {
 	}
 	lo, hi := boatBox(pos)
 	hitY := false
+	b.near, b.stacked = appendStacked(r, e, b.near, b.stacked, lo, hi)
 	for _, axis := range [...]int{1, 0, 2} {
 		d := b.s.clipSweep(r, lo, hi, axis, m.vel[axis])
+		for _, o := range b.stacked {
+			d = clipBox(lo, hi, o.at, o.box, axis, d)
+		}
 		if d != m.vel[axis] {
 			hitY = hitY || axis == 1
 			if axis != 1 {

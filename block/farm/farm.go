@@ -201,6 +201,8 @@ type Ticker struct {
 	bambooKit *bambooKit
 	// saplingKit holds the saplings and their trees.
 	saplingKit *saplingKit
+	// mossKit holds the moss blocks.
+	mossKit *mossKit
 	// composterKit holds the composter.
 	composterKit *composterKit
 	// foliageKit holds what flowers and grass stand on.
@@ -301,6 +303,7 @@ func NewTicker(reg *registry.Registry, fall FallFunc, next world.BlockTicker) *T
 	t.plantKit = t.newPlantKit()
 	t.bambooKit = t.newBambooKit()
 	t.saplingKit = t.newSaplingKit()
+	t.mossKit = t.newMossKit()
 	t.composterKit = t.newComposterKit()
 	t.foliageKit = t.newFoliageKit()
 	t.grassBlockKit = t.newGrassBlockKit()
@@ -339,8 +342,24 @@ func (t *Ticker) state(block uint32) stateInfo {
 // crop returns the definition of a crop kind, its MaxAge held to the stages the block has.
 func (t *Ticker) crop(i uint8) Crop {
 	defs := *t.defs.Load()
-	c := defs[i]
+	c := defs[i].safe()
 	c.MaxAge = min(max(c.MaxAge, 0), len(t.crops[i].stages)-1)
+	return c
+}
+
+// maxGrowthBase caps a crop's GrowthBase so the growth odds stay a positive int.
+const maxGrowthBase = 1 << 30
+
+// safe is the definition with values a plugin may have set out of range held in range, so
+// the growth and bone meal rolls never get a count of zero or less: GrowthBase from 0 to
+// maxGrowthBase (NaN is 0), BoneMealMin at least 0 and BoneMealMax at least BoneMealMin.
+func (c Crop) safe() Crop {
+	if !(c.GrowthBase >= 0) {
+		c.GrowthBase = 0
+	}
+	c.GrowthBase = min(c.GrowthBase, maxGrowthBase)
+	c.BoneMealMin = max(c.BoneMealMin, 0)
+	c.BoneMealMax = max(c.BoneMealMax, c.BoneMealMin)
 	return c
 }
 

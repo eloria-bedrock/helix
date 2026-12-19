@@ -41,11 +41,15 @@ func (p pathfinder) settings() *path.Settings {
 		BreakBlocks:            m.breakable != nil, Breakable: m.breakable,
 		Avoid: m.avoid,
 		// BDS lets a mob a hot block is hurting search through hurting nodes, as a lava walker.
-		LavaComponent: m.onHotBlock,
-		// BDS binds the climb check to either powder snow component; the equipment one is
-		// what leather boots give.
-		ClimbPowderSnow: m.states != nil && m.states.CanStandOnPowderSnow || m.Equipment(EquipFeet).Name == itemname.LeatherBoots,
+		LavaComponent:   m.onHotBlock,
+		ClimbPowderSnow: m.climbsPowderSnow(),
 	}
+}
+
+// climbsPowderSnow is BDS's powder snow climb check: either powder snow component, the
+// equipment one being what leather boots give.
+func (m *Mob) climbsPowderSnow() bool {
+	return m.states != nil && m.states.CanStandOnPowderSnow || m.Equipment(EquipFeet).Name == itemname.LeatherBoots
 }
 
 // homeRestriction matches BDS: a mob whose home restricts all movement keeps its search
@@ -175,11 +179,7 @@ func (n *navigator) Stop() {
 func (n *navigator) Flags() uint32     { return uint32(n.m.nv.Flags) }
 func (n *navigator) SetFlags(f uint32) { n.m.nv.Flags = nav.Flags(f) }
 
-// SetSpeed changes the speed of the path being followed: the next follow takes it.
-func (n *navigator) SetSpeed(s float32) {
-	m := n.m
-	if p, _ := m.nv.Path(); p != nil {
-		nm := m.navMob()
-		m.nv.Follow(pathWorld{&m.v}, &nm, p, s)
-	}
-}
+// SetSpeed changes the speed of the path being followed, as BDS does: only the speed. It
+// must not re-follow the path, which would restart the stuck check every tick a goal sets
+// its speed and keep a stuck mob on its path for ever.
+func (n *navigator) SetSpeed(s float32) { n.m.nv.SetSpeed(s) }

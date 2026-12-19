@@ -290,6 +290,7 @@ func (t *Ticker) entitiesOnPlates(c *regionCircuit) {
 		return
 	}
 	c.moving = c.r.AppendEntities(c.moving[:0])
+	var cc world.ChunkCache
 	for _, e := range c.moving {
 		lo, hi, _, ok := t.boxOf(e)
 		if !ok {
@@ -299,7 +300,7 @@ func (t *Ticker) entitiesOnPlates(c *regionCircuit) {
 			for z := floor(lo[2]); z <= floor(hi[2]); z++ {
 				for y := floor(lo[1]); y <= floor(hi[1]); y++ {
 					pos := cube.Pos{x, y, z}
-					b, ok := c.r.Block(pos, 0)
+					b, ok := c.r.CachedBlock(&cc, pos, 0)
 					if !ok {
 						continue
 					}
@@ -334,6 +335,34 @@ func (t *Ticker) SetJukeboxPower(r *world.Region, pos cube.Pos, power int32) {
 func (t *Ticker) SetChestViewers(r *world.Region, pos cube.Pos, n int32) {
 	if comp := t.circuitOf(r).sys.Component(toPos(pos), redstone.KindProducer); comp != nil {
 		comp.SetStrength(min(n, fullPower))
+	}
+}
+
+// SetShulkerOpen is a player opening (open) or closing the shulker box at pos. As in BDS,
+// each open takes the box out of the circuit and each close puts it back at once, before
+// the lid shuts: while it is out, nothing stands on the corner past it, so wire steps up
+// or down past an open box as it would past air. Runs: owner of the region.
+func (t *Ticker) SetShulkerOpen(r *world.Region, pos cube.Pos, open bool) {
+	block, ok := r.Block(pos, 0)
+	if !ok || t.kind(block) != kindShulker {
+		return
+	}
+	c, p := t.circuitOf(r), toPos(pos)
+	if open {
+		c.sys.Remove(p)
+	} else {
+		shulkerConsumer(c, p)
+	}
+	c.sys.Invalidate(p)
+}
+
+// shulkerConsumer makes the shulker box at p what BDS has while it is shut, measured on a
+// running BDS 1.26.70: a consumer set as the lamp is, which power does nothing to. A box
+// already in the circuit keeps its component.
+func shulkerConsumer(c *regionCircuit, p redstone.Pos) {
+	if comp := c.sys.Create(p, redstone.KindConsumer, redstone.Down); comp != nil {
+		comp.SetSideInput(true)
+		comp.SetFromCapacitor(false)
 	}
 }
 

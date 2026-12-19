@@ -82,6 +82,10 @@ const (
 	enchantPower    = int16(19)
 	enchantPunch    = int16(20)
 	enchantInfinity = int16(22)
+	// enchantFlame is BDS's Flame enchantment ID; flameArrowTicks how long its arrow burns
+	// (BDS sets it on fire for 5 seconds as it is made, whatever the level).
+	enchantFlame    = int16(21)
+	flameArrowTicks = 5 * ticksPerSec
 
 	// dispenseProjectilePitch is the data of that sound, BDS's.
 	dispenseProjectilePitch = 78642
@@ -155,6 +159,9 @@ type ProjectileSpec struct {
 	Bounce bool
 	// HitSound is the sound it makes on hitting something, empty for none.
 	HitSound string
+	// HitGroundSound is the sound it makes on hitting a block instead of HitSound, empty to
+	// play HitSound there too (hit_ground_sound: a trident's vibrates, its stab is for entities).
+	HitGroundSound string
 	// StopOnHurt stops it when it hurts what it hits (stop_on_hurt).
 	StopOnHurt bool
 	// Offset is how far from its shooter's eyes it starts, turned with the shooter.
@@ -285,6 +292,7 @@ type projectileComponent struct {
 	UncertaintyBase float32   `json:"uncertainty_base"`
 	UncertaintyMult float32   `json:"uncertainty_multiplier"`
 	HitSound        string    `json:"hit_sound"`
+	HitGroundSound  string    `json:"hit_ground_sound"`
 	ShouldBounce    string    `json:"should_bounce"`
 	StopOnHurt      bool      `json:"stop_on_hurt"`
 	ReflectOnHurt   bool      `json:"reflect_on_hurt"`
@@ -423,7 +431,7 @@ func parseProjectileSpec(id, group string, definition []byte) (ProjectileSpec, e
 		ID: id, Width: box.Width, Height: box.Height, Power: c.Power, Gravity: c.Gravity,
 		Inertia: projectileInertia, LiquidInertia: projectileLiquidInertia,
 		UncertaintyBase: c.UncertaintyBase, UncertaintyPerDifficulty: c.UncertaintyMult,
-		HitSound: c.HitSound, Bounce: c.ShouldBounce == projectileBounceNoDamage, StopOnHurt: c.StopOnHurt,
+		HitSound: c.HitSound, HitGroundSound: c.HitGroundSound, Bounce: c.ShouldBounce == projectileBounceNoDamage, StopOnHurt: c.StopOnHurt,
 		RemoveOnHit: c.OnHit.Remove != nil, TeleportOwner: c.OnHit.Teleport != nil,
 		AngleOffset: c.AngleOffset, SplashPotion: c.OnHit.Thrown != nil, SplashRange: projectileSplashRange,
 		DouseFire: c.OnHit.Douse != nil,
@@ -577,7 +585,13 @@ type Projectile struct {
 	age, stuckTicks int32
 	stuck           bool
 	stuckAt         cube.Pos
-	shake           int32
+	// stuckPoint is where it was when it stuck, set while pointKnown. As BDS, it stays stuck
+	// while the block at stuckAt has a box there, even after a piston pushed it away from
+	// that block (helix-bedrock/helix#10). pointKnown is false for one loaded from disk until
+	// its first stuck tick, which takes where it is.
+	stuckPoint mgl32.Vec3
+	pointKnown bool
+	shake      int32
 	// loose is set for the one tick a stuck one flies after a piston pushed it or knocked it
 	// loose: it hits what it is in, then lies down again where a block holds it, with no
 	// landing (no shake or sound), as BDS's move puts its on ground flag back.
@@ -591,8 +605,12 @@ type Projectile struct {
 	critical bool
 	power    int32
 	punch    float32
-	pickup   arrowPickup
-	item     ItemStack
+	// fireTicks is how long it still burns, in ticks: an arrow from a Flame bow starts at
+	// flameArrowTicks, one through fire or lava catches fire for burnSeconds, and water or
+	// rain puts it out. What a burning projectile hurts burns for projectileFireSeconds.
+	fireTicks int32
+	pickup    arrowPickup
+	item      ItemStack
 	// pierce is how many more entities it may fly through (a crossbow's Piercing), and
 	// pierced those it already went through, which it does not hit again.
 	pierce  int32
@@ -679,7 +697,7 @@ func (s *Host) newProjectile(spec ProjectileSpec, pos, dir mgl32.Vec3, speed flo
 func (t *Projectile) add(d *world.Dimension) {
 	t.rot = flightRotation(t.vel)
 	// Set before the entity goes live: its region may tick it before Add returns.
-	t.entity = d.NewEntity(t.config(itemUniqueIDBase|rand.Int64N(itemUniqueIDBase), t.s.runtimeIDs.Add(1), t.start, t.rot)) //nolint:gosec // an ID, not a secret
+	t.entity = d.NewEntity(t.config(t.s.newUniqueID(), t.s.runtimeIDs.Add(1), t.start, t.rot))
 	d.Add(t.entity)
 }
 
@@ -727,7 +745,7 @@ func (t *Projectile) flags() int64 {
 	if t.trident != nil && t.trident.returning {
 		f |= 1 << protocol.EntityDataFlagReturnTrident
 	}
-	if burningProjectiles[t.spec.ID] {
+	if burningProjectiles[t.spec.ID] || t.fireTicks > 0 {
 		f |= 1 << protocol.EntityDataFlagOnFire
 	}
 	if t.spec.ID == nameLingeringPotion {
@@ -774,12 +792,77 @@ func (t *Projectile) tick(e *world.Entity) {
 	if t.gone {
 		return
 	}
+	t.tickFire(r, e)
 	if !t.ticked {
 		t.ticked = true
 	} else if !t.shown {
 		t.shown = true
 		t.sendFlags(e)
 	}
+}
+
+// tickFire is BDS's burning for a projectile other than the fireballs (which burn all the
+// way): fire, soul fire or lava where it is lights it for burnSeconds unless it is in water
+// or rain; water or rain puts it out with a fizz; else it burns down a tick. Those who see
+// it are told when it starts or stops burning.
+func (t *Projectile) tickFire(r *world.Region, e *world.Entity) {
+	if burningProjectiles[t.spec.ID] {
+		t.lightCampfire(r, e.Position())
+		return
+	}
+	was := t.fireTicks > 0
+	pos := e.Position()
+	wet := t.s.inWater(r, pos) || t.s.inRain(r, pos)
+	switch {
+	case !wet && t.inFire(r, pos):
+		t.fireTicks = max(t.fireTicks, burnSeconds*ticksPerSec)
+	case t.fireTicks > 0 && wet:
+		t.fireTicks = 0
+		h := mgl32.Vec3{0.25, 0.25, 0.25}
+		fizzOut(r, pos.Sub(h), pos.Add(h))
+	case t.fireTicks > 0:
+		t.fireTicks--
+	}
+	if (t.fireTicks > 0) != was && t.shown {
+		t.sendFlags(e)
+	}
+	if t.fireTicks > 0 {
+		t.lightCampfire(r, pos)
+	}
+}
+
+// lightCampfire matches BDS's campfire for something burning inside it: a burning projectile
+// in an unlit campfire's block lights it, as a burning player or mob does.
+func (t *Projectile) lightCampfire(r *world.Region, pos mgl32.Vec3) {
+	if t.s.fire == nil {
+		return
+	}
+	at := floorBlock(pos)
+	b, ok := r.Block(at, 0)
+	if !ok {
+		return
+	}
+	switch t.s.reg.Blocks.Name(b) {
+	case blockname.Campfire, blockname.SoulCampfire:
+		var c campfireTouch
+		t.s.touchCampfire(&c, at, b)
+		if c.unlit {
+			t.s.fire.LightCampfire(r, at)
+		}
+	}
+}
+
+// inFire reports fire, soul fire or lava in the block at pos.
+func (t *Projectile) inFire(r *world.Region, pos mgl32.Vec3) bool {
+	b, ok := r.Block(floorBlock(pos), 0)
+	if !ok {
+		return false
+	}
+	switch t.s.reg.Blocks.Name(b) {
+	case blockname.Fire, blockname.SoulFire, blockname.Lava, blockname.FlowingLava:
+		return true
+	}
+	return false
 }
 
 // fly is one tick of what it does. BDS tells clients only where it is: they fly it themselves
@@ -846,6 +929,7 @@ func (t *Projectile) fly(r *world.Region, e *world.Entity) {
 		t.loose = false
 		if at, held := t.holderAt(r, pos); held {
 			t.stuck, t.stuckAt, t.stuckTicks, t.vel = true, at, 0, mgl32.Vec3{}
+			t.stuckPoint, t.pointKnown = pos, true
 			e.Apply(world.Movement{Pos: pos, Rot: t.rot, OnGround: true, Tick: e.Tick()})
 		}
 	}
@@ -1189,7 +1273,7 @@ func (t *Projectile) apply(r *world.Region, e *world.Entity, hit projectileHit, 
 		// An enderman teleported away: BDS's onHit stops before any of the hit's effects.
 		return true
 	}
-	t.hitSound(r, hit.pos)
+	t.hitSound(r, hit.pos, kind)
 	if kind == projectileHitEntity && hit.bullet != nil {
 		if be := hit.bullet.entity; be != nil {
 			hit.bullet.remove(be)
@@ -1253,10 +1337,14 @@ func (t *Projectile) apply(r *world.Region, e *world.Entity, hit projectileHit, 
 	return true
 }
 
-// hitSound plays its sound of hitting something.
-func (t *Projectile) hitSound(r *world.Region, at mgl32.Vec3) {
-	if t.spec.HitSound != "" {
-		playSound(r, world.BlockAt(at), soundEvent{name: t.spec.HitSound, pos: at, extra: -1, entity: t.spec.ID}, nil)
+// hitSound plays its sound of hitting something: on a block its ground sound, if it has one.
+func (t *Projectile) hitSound(r *world.Region, at mgl32.Vec3, kind projectileHitKind) {
+	name := t.spec.HitSound
+	if kind != projectileHitEntity && t.spec.HitGroundSound != "" {
+		name = t.spec.HitGroundSound
+	}
+	if name != "" {
+		playSound(r, world.BlockAt(at), soundEvent{name: name, pos: at, extra: -1, entity: t.spec.ID}, nil)
 	}
 }
 
@@ -1270,6 +1358,7 @@ func (t *Projectile) remove(e *world.Entity) {
 func (t *Projectile) stickIn(e *world.Entity, hit projectileHit) {
 	t.vel = mgl32.Vec3{}
 	t.stuck, t.stuckAt, t.stuckTicks, t.shake, t.critical = true, hit.block, 0, t.spec.ShakeTicks, false
+	t.stuckPoint, t.pointKnown = hit.pos, true
 	t.loose = false
 	t.stuckMoveDue = true
 	// BDS's on ground flag is what stuck is; its moves carry it to the client.
@@ -1281,8 +1370,13 @@ func (t *Projectile) stickIn(e *world.Entity, hit projectileHit) {
 // gone after projectileLife (a trident never is), and a player touching it may pick it up.
 func (t *Projectile) tickStuck(r *world.Region, e *world.Entity) {
 	pos := e.Position()
-	if !t.heldBy(r, pos) {
-		t.stuck, t.stuckTicks = false, 0
+	if !t.pointKnown {
+		t.stuckPoint, t.pointKnown = pos, true
+	}
+	if !t.heldBy(r) {
+		// Its block no longer holds it, or a piston took it from there: it flies from
+		// rest (see loose).
+		t.loosen()
 		e.Apply(world.Movement{Pos: pos, Rot: t.rot, Tick: e.Tick()})
 		return
 	}
@@ -1319,24 +1413,17 @@ func (t *Projectile) box(e *world.Entity) (lo, hi mgl32.Vec3) {
 }
 
 // pistonPush moves it out of a piston's arm or a moved block, stopped by blocks, as BDS
-// moves any actor with minecraft:pushable_by_block. A stuck one stays stuck if a block
-// still holds it where it lands (a trident lying on the floor slides along it), else it
-// falls.
+// moves any actor with minecraft:pushable_by_block. A stuck one stays stuck to the block
+// it is in: its next stuck tick lets it fly for a tick if that block (now perhaps the
+// piston's arm or a block moving in) has no box where it stuck, as BDS. So it hangs on
+// where a block moving in already fills its block half way, which with BDS's rounding is
+// a push to the north or west (helix-bedrock/helix#10).
 func (t *Projectile) pistonPush(r *world.Region, e *world.Entity, by mgl32.Vec3) {
 	moved, ok := t.s.clipBoxMove(r, e, by)
 	if !ok {
 		return
 	}
-	pos := e.Position().Add(moved)
-	wasStuck := t.stuck
-	if wasStuck {
-		// BDS's sideways move clears the on ground flag: it flies for a tick (see loose).
-		t.loosen()
-	}
-	// Clients still see a stuck one on the ground, as in BDS: told it left the ground, a
-	// client flies it from rest and it sinks into its block until the next move. If no
-	// block holds it after its tick, the moves that follow tell them it falls.
-	e.Apply(world.Movement{Pos: pos, Rot: t.rot, OnGround: wasStuck, Tick: e.Tick()})
+	e.Apply(world.Movement{Pos: e.Position().Add(moved), Rot: t.rot, OnGround: t.stuck, Tick: e.Tick()})
 }
 
 // loosen takes a stuck one off the ground for one tick of flight from rest (see loose).
@@ -1385,6 +1472,7 @@ func (s *Host) PistonGround(r *world.Region, e *world.Entity, lo, hi mgl32.Vec3,
 			at = world.BlockAt(pos)
 		}
 		t.stuck, t.stuckAt, t.stuckTicks, t.vel, t.planned = true, at, 0, mgl32.Vec3{}, false
+		t.stuckPoint, t.pointKnown = pos, true
 	} else {
 		t.loosen()
 	}
@@ -1394,8 +1482,10 @@ func (s *Host) PistonGround(r *world.Region, e *world.Entity, lo, hi mgl32.Vec3,
 // arrowTouchReach is how far around a player's box it picks up arrows.
 var arrowTouchReach = mgl32.Vec3{1, 0.5, 1}
 
-// heldBy reports whether its block still has a collision box where it sits.
-func (t *Projectile) heldBy(r *world.Region, pos mgl32.Vec3) bool {
+// heldBy reports whether the block it is stuck in still has a collision box where it
+// stuck, as BDS: not where it is now, which a piston may have moved it from.
+func (t *Projectile) heldBy(r *world.Region) bool {
+	pos := t.stuckPoint
 	if _, ok := r.Block(t.stuckAt, 0); !ok {
 		return true
 	}
@@ -1484,6 +1574,9 @@ func (t *Projectile) hitPlayer(target *Player) {
 	hurt := damage > 0 && g.sys.Hurt(target, damage, src)
 	if hurt {
 		t.giveHitEffects(target.GiveEffect)
+		if !target.creative() {
+			t.hitFireFlame(target)
+		}
 	}
 	if hurt && t.spec.StopOnHurt {
 		t.tridentHurt()
@@ -1685,7 +1778,7 @@ func (t *Projectile) giveHitEffects(give func(ActiveEffect)) {
 // hitMob hurts a mob as hitPlayer hurts a player: the projectile's damage (a definition that
 // damages only one family damages only mobs of that family), with its shooter as the
 // attacker, which also pushes the mob away from the shooter. BDS's knockback along the flight
-// and Punch on mobs were not read; the hit's push stands in.
+// was not read; the hit's push stands in. Punch adds its extra push along the flight.
 func (t *Projectile) hitMob(target *Mob) {
 	var damage float32
 	if t.spec.DamageOnly == "" || target.hasFamily(t.spec.DamageOnly) {
@@ -1710,6 +1803,11 @@ func (t *Projectile) hitMob(target *Mob) {
 	}
 	if hurt {
 		t.giveHitEffects(target.giveEffect)
+		t.hitFireFlame(target)
+	}
+	if hurt && t.punch > 0 {
+		// Punch, as BDS: the extra push of 1.6 a level, along the arrow's flight.
+		target.pushExtra(float32(math.Atan2(float64(-t.vel[0]), float64(t.vel[2])))*180/math.Pi, t.punch)
 	}
 	if hurt && t.spec.ID == entityname.ShulkerBullet {
 		target.m.ShulkerBulletHit()
@@ -1717,6 +1815,15 @@ func (t *Projectile) hitMob(target *Mob) {
 	if damage > 0 && !hurt && t.spec.Bounce {
 		t.vel = t.vel.Mul(projectileBounce)
 		t.spec.DestroyOnHit = false
+	}
+}
+
+// hitFireFlame sets what a burning arrow (Flame, or lit by fire or lava) hurt on fire for
+// projectileFireSeconds, as BDS lights an entity a burning arrow hurts. A target in water
+// or rain is not lit (SetOnFire).
+func (t *Projectile) hitFireFlame(target Living) {
+	if t.fireTicks > 0 {
+		target.SetOnFire(projectileFireSeconds)
 	}
 }
 
@@ -2063,6 +2170,9 @@ func (p *Player) releaseBow(held ItemStack, pulled int32) {
 	}
 	t.power = heldEnchant(held, enchantPower)
 	t.punch = float32(heldEnchant(held, enchantPunch)) * punchPerLevel
+	if heldEnchant(held, enchantFlame) > 0 {
+		t.fireTicks = flameArrowTicks
+	}
 	if infinity || creative {
 		t.pickup = arrowPickupCreative
 	}

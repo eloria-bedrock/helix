@@ -35,8 +35,11 @@ const (
 	// 0.8 + 0.4 * a draw in [0, 1), cut to a whole number as the sound's data is.
 	boatSplashPitch       = 0.8
 	boatSplashPitchSpread = 0.4
-	// gameEventSplash is the splash game event's ID.
-	gameEventSplash int32 = 61
+	// gameEventSplash is the splash game event's ID (61 is single_item_swap).
+	gameEventSplash int32 = 62
+	// boatDragDown is the column groups' drag_down_on_buoyancy_removed: taken off the
+	// boat's up speed once when sink takes the buoyancy away.
+	boatDragDown = 0.7
 )
 
 // boatColumnBuoyancyData is the buoyant component of above_bubble_column_down and _up as BDS
@@ -159,6 +162,8 @@ func (b *Boat) sink() {
 	g := &b.groups
 	g.down, g.up, g.sinkTicks = false, false, 0
 	g.noFloat, g.noRide = true, true
+	// The column group's buoyant goes: its drag_down_on_buoyancy_removed, once.
+	b.motion.vel[1] -= boatDragDown
 	letOffAll(b)
 	b.awayIDs = b.awayIDs[:0]
 }
@@ -179,22 +184,27 @@ func (b *Boat) splash(r *world.Region, pos mgl32.Vec3) {
 // sendGroups tells viewers the boat's out_of_control flag and buoyancy after a change.
 func (b *Boat) sendGroups(e *world.Entity) {
 	meta := protocol.EntityMetadata{protocol.EntityDataKeyFlagsTwo: b.flagsTwo()}
-	if data, ok := b.buoyancyData(); ok {
-		meta[protocol.EntityDataKeyBuoyancyData] = data
-	}
+	// With the buoyant gone BDS sets the data to the empty string and sends that.
+	data, _ := b.buoyancyData()
+	meta[protocol.EntityDataKeyBuoyancyData] = data
 	e.Send(actorData(e.RuntimeID(), meta))
 }
 
-// flagsTwo is the boat's second actor flag word: out_of_control while a column group is on.
+// boatCollidable is the collidable actor flag (is_collidable) in the second flag word.
+const boatCollidable = int64(1 << (protocol.EntityDataFlagCollidable - 64))
+
+// flagsTwo is the boat's second actor flag word: collidable (is_collidable) always, so a
+// player's client stands on it, and out_of_control while a column group is on.
 func (b *Boat) flagsTwo() int64 {
+	f := boatCollidable
 	if b.groups.outOfControl() {
-		return 1 << (protocol.EntityDataFlagOutOfControl - 64)
+		f |= 1 << (protocol.EntityDataFlagOutOfControl - 64)
 	}
-	return 0
+	return f
 }
 
 // buoyancyData is the boat's buoyant component as actor data 121, false when it has none
-// (sunk): then nothing is sent for it, BDS's data on removal not being read.
+// (sunk): then it is the empty string BDS sets on removal, and a spawn sends nothing.
 func (b *Boat) buoyancyData() (string, bool) {
 	has, waves := b.groups.buoyant()
 	switch {

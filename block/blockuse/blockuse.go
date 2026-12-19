@@ -228,9 +228,9 @@ func IsDoor(blocks *registry.Blocks, block uint32) bool {
 
 // DoorFits reports whether a door may stand at pos: its upper half goes in the
 // block above, which replaceable must allow, on a block that holds it up.
-func DoorFits(blocks *registry.Blocks, r *world.Region, pos cube.Pos, replaceable func(block uint32) bool) bool {
+func DoorFits(blocks *registry.Blocks, r *world.Region, pos cube.Pos, holds DoorHold, replaceable func(block uint32) bool) bool {
 	above, ok := r.Block(pos.Side(cube.FaceUp), 0)
-	return ok && replaceable(above) && holdsDoor(blocks, r, pos)
+	return ok && replaceable(above) && holdsDoor(blocks, r, pos, holds)
 }
 
 // PlaceDoor sets both halves of the door with lower state block at pos. The
@@ -274,20 +274,34 @@ func hingeOnRight(blocks *registry.Blocks, r *world.Region, pos cube.Pos, d dire
 	return rightSolid > leftSolid
 }
 
-// holdsDoor reports whether the block under pos holds a door up.
-func holdsDoor(blocks *registry.Blocks, r *world.Region, pos cube.Pos) bool {
+// DoorHold reports whether the top face of block holds a door's lower half with
+// BDS's full-face hold (attach.Table.HoldsDoor). Any region may call it.
+type DoorHold func(block uint32) bool
+
+// holdsDoor reports whether the block under pos holds a door up: a full-face hold
+// on its top, or a grass path, as BDS. With no holds, a solid block holds it.
+func holdsDoor(blocks *registry.Blocks, r *world.Region, pos cube.Pos, holds DoorHold) bool {
 	b, ok := r.Block(pos.Side(cube.FaceDown), 0)
-	return ok && blocks.Properties(b).SolidMaterial
+	if !ok {
+		return false
+	}
+	if blocks.Name(b) == blockname.GrassPath {
+		return true
+	}
+	if holds == nil {
+		return blocks.Properties(b).SolidMaterial
+	}
+	return holds(b)
 }
 
 // doorStands reports whether a door half at pos still has its other half and,
 // for a lower half, a block holding it up.
-func doorStands(blocks *registry.Blocks, r *world.Region, pos cube.Pos, block uint32) bool {
+func doorStands(blocks *registry.Blocks, r *world.Region, pos cube.Pos, block uint32, holds DoorHold) bool {
 	upper := bit(blocks, block, statename.UpperBlockBit)
 	otherPos := pos.Side(cube.FaceUp)
 	if upper {
 		otherPos = pos.Side(cube.FaceDown)
-	} else if !holdsDoor(blocks, r, pos) {
+	} else if !holdsDoor(blocks, r, pos, holds) {
 		return false
 	}
 	other, ok := r.Block(otherPos, 0)
@@ -320,20 +334,47 @@ func PressButton(blocks *registry.Blocks, r *world.Region, pos cube.Pos, block u
 	r.ScheduleTick(pos, next, ButtonTicks(blocks.Name(block)), 0)
 }
 
+// BreakFunc removes the block at pos with its drops, particles included, as a block that
+// lost what held it. Runs: owner of the region.
+type BreakFunc func(r *world.Region, pos cube.Pos, block uint32)
+
+// doorBreakDelay is how many ticks after losing its support or other half a door half
+// breaks, as BDS queues it.
+const doorBreakDelay = 1
+
 // Ticker adds the blocks that react later to another BlockTicker: buttons pop
 // out, doors fall apart.
 type Ticker struct {
 	world.BlockTicker
+	// blocks is the block registry the states are read from.
 	blocks *registry.Blocks
+	// brk breaks a door half that lost its hold, with its drops; nil removes it with
+	// particles only.
+	brk BreakFunc
+	// doorHold says which blocks hold a door up; nil means any solid block.
+	doorHold DoorHold
 }
+
+// SetBreak sets what breaks a door half that lost its support or other half: as BDS, it
+// goes with its drops (the lower half's door item). Call it before the world runs.
+func (t *Ticker) SetBreak(fn BreakFunc) { t.brk = fn }
+
+// SetDoorHold sets which blocks hold a door's lower half up. Call it before the world runs.
+func (t *Ticker) SetDoorHold(fn DoorHold) { t.doorHold = fn }
 
 // NewTicker returns a Ticker that hands everything else to next.
 func NewTicker(blocks *registry.Blocks, next world.BlockTicker) *Ticker {
 	return &Ticker{BlockTicker: next, blocks: blocks}
 }
 
-// QueuedTick pops a pressed button out.
+// QueuedTick pops a pressed button out and breaks a door half that still has no hold.
 func (t *Ticker) QueuedTick(r *world.Region, pos cube.Pos, block uint32) {
+	if IsDoor(t.blocks, block) {
+		if now, ok := r.Block(pos, 0); ok && IsDoor(t.blocks, now) && !doorStands(t.blocks, r, pos, now, t.doorHold) {
+			t.breakDoor(r, pos, now)
+		}
+		return
+	}
 	if kindOf(t.blocks.Name(block)) != kindButton {
 		t.BlockTicker.QueuedTick(r, pos, block)
 		return
@@ -346,7 +387,8 @@ func (t *Ticker) QueuedTick(r *world.Region, pos cube.Pos, block uint32) {
 	sound(t.blocks, r, pos, packet.SoundEventButtonClickOff, now)
 }
 
-// NeighbourChanged breaks a door that lost its other half or its support.
+// NeighbourChanged queues the break of a door half that lost its other half or its
+// support, one tick on as BDS does, unless one is queued already.
 func (t *Ticker) NeighbourChanged(r *world.Region, pos, from cube.Pos, block uint32, layer uint8) {
 	if layer == 0 && IsBed(t.blocks, block) {
 		if from == BedOther(t.blocks, pos, block) && !bedWhole(t.blocks, r, pos, block) {
@@ -356,8 +398,19 @@ func (t *Ticker) NeighbourChanged(r *world.Region, pos, from cube.Pos, block uin
 		t.BlockTicker.NeighbourChanged(r, pos, from, block, layer)
 		return
 	}
-	if layer != 0 || !IsDoor(t.blocks, block) || doorStands(t.blocks, r, pos, block) {
+	if layer != 0 || !IsDoor(t.blocks, block) || doorStands(t.blocks, r, pos, block, t.doorHold) {
 		t.BlockTicker.NeighbourChanged(r, pos, from, block, layer)
+		return
+	}
+	if !r.HasScheduledTick(pos, block) {
+		r.ScheduleTick(pos, block, doorBreakDelay, 0)
+	}
+}
+
+// breakDoor removes a door half that lost its hold, with its drops when a BreakFunc is set.
+func (t *Ticker) breakDoor(r *world.Region, pos cube.Pos, block uint32) {
+	if t.brk != nil {
+		t.brk(r, pos, block)
 		return
 	}
 	setAndUpdate(r, pos, t.blocks.Air())

@@ -65,7 +65,7 @@ func (m *Mob) armourShare(v float32, c DamageCause) float32 {
 	if armor <= 0 {
 		return v
 	}
-	x := v/(tough*toughnessShare+toughnessBase) + armor
+	x := armor - v/(tough*toughnessShare+toughnessBase)
 	share := float32(armorMaxShare)
 	if x <= armorFullPoints {
 		share = max(x, armor*armorMinShare) / armorPerPoint
@@ -121,6 +121,49 @@ func (m *Mob) wearArmour(damage float32, c DamageCause) {
 		playSound(r, world.BlockAt(at), soundEvent{name: packet.SoundEventBreak, pos: at, extra: -1, entity: m.m.Type(), actor: m.entity.UniqueID()}, nil)
 	}
 	m.entity.Send(m.armourPacket())
+}
+
+// thornsHurt runs the after-hurt enchantments (Thorns) of each armour piece the mob wears
+// on whoever hit it, as a player's do: for a melee hit or a projectile, a player or a mob
+// attacker, the piece taking the wear the enchantment asks for.
+func (m *Mob) thornsHurt(r *world.Region, by behavior.ID, cause DamageCause) {
+	g := m.s.game
+	if g == nil || cause != DamageEntityAttack && cause != causeProjectile {
+		return
+	}
+	attacker, ok := m.s.entityByID(r, by).(Living)
+	if !ok || attacker == Living(m) {
+		return
+	}
+	worn := false
+	for _, slot := range mobArmourSlots {
+		s := &m.items.stacks[slot]
+		if s.Empty() {
+			continue
+		}
+		enchantLevels(*s, func(id, level int16) {
+			e, ok := g.enchant(id)
+			if !ok || e.AfterHurt == nil {
+				return
+			}
+			if wear := e.AfterHurt(m, attacker, level); wear > 0 {
+				g.wearStack(s, wear, lootRandom{})
+				worn = true
+			}
+		})
+	}
+	if worn && m.entity != nil {
+		m.entity.Send(m.armourPacket())
+	}
+}
+
+// enchantDepthStrider is Depth Strider's enchantment ID.
+const enchantDepthStrider = int16(7)
+
+// DepthStrider is the Depth Strider level of the boots the mob wears, which speeds it in
+// water as a player's does.
+func (m *Mob) DepthStrider(*mob.Mob) int32 {
+	return heldEnchant(m.items.stacks[mob.EquipFeet], enchantDepthStrider)
 }
 
 // witchMagicShare is the part of magic damage a witch takes.

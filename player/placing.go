@@ -340,6 +340,9 @@ func (p *Player) useSpecialOn(r *world.Region, clicked cube.Pos, face int32, cli
 	if held.Name == blockname.Scaffolding {
 		return p.placeScaffolding(r, clicked, face, click, held), true
 	}
+	if used, ok := p.mergeSlab(r, clicked, face, held); ok {
+		return used, true
+	}
 	return false, false
 }
 
@@ -532,7 +535,7 @@ func vanillaPlaceCheck(pl *Placement) bool {
 		return false
 	}
 	blocks := p.s.reg.Blocks
-	if blockuse.IsDoor(blocks, pl.Block) && !blockuse.DoorFits(blocks, r, pl.Pos, func(above uint32) bool {
+	if blockuse.IsDoor(blocks, pl.Block) && !blockuse.DoorFits(blocks, r, pl.Pos, p.s.attach.HoldsDoor, func(above uint32) bool {
 		return p.s.game.replaceable(p, r, pl.Pos.Side(cube.FaceUp), above, pl.Block)
 	}) {
 		return false

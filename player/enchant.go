@@ -27,6 +27,8 @@ const (
 	thornsFixedFrom = 11
 	thornsFixedBase = 10
 	thornsRandom    = 4
+	// thornsWear is the wear a worn piece takes when its Thorns strikes back.
+	thornsWear      = 3
 	smiteLikeDamage = 2.5
 	// fireAspectSeconds is how long Fire Aspect sets the target on fire, per level.
 	fireAspectSeconds = 4
@@ -110,8 +112,10 @@ type Enchantment struct {
 	// Breach changes the share of a hit the target's armour takes off, for an
 	// enchantment on the attacker's held item. Nil changes nothing.
 	Breach func(level int16, share float32) float32
-	// AfterHurt runs for each worn piece with the enchantment when attacker hits wearer.
-	AfterHurt func(wearer, attacker *Player, level int16)
+	// AfterHurt runs for each worn piece with the enchantment when attacker (a player or a
+	// mob) hits wearer (a player or a mob). It returns the wear the piece then takes, 0 for
+	// none (Thorns: 3 when it struck back).
+	AfterHurt func(wearer, attacker Living, level int16) (wear int32)
 	// AfterAttack runs on target after a melee hit by an item with the enchantment hurt it,
 	// whether a player or a mob held the item (Fire Aspect, Bane of Arthropods).
 	AfterAttack func(target Living, level int16)
@@ -520,21 +524,69 @@ func breachShare(level int16, share float32) float32 {
 	return max(min(share-breachPerLevel*float32(level), 1), 0)
 }
 
-// thornsAfterHurt is BDS's Thorns: a chance by level to hurt the attacker, a fixed
-// amount from level 11 on.
-func thornsAfterHurt(wearer, attacker *Player, level int16) {
-	if attacker == wearer || wearer.rng == nil || wearer.rng.Float32() >= thornsPerLevel*float32(level) {
-		return
+// thornsAfterHurt is BDS's Thorns, on a player's or a mob's armour: a 15% chance a level
+// to hurt the attacker, player or mob, by 1 to 4 (level - 10 from level 11 on); the piece
+// then takes thornsWear.
+func thornsAfterHurt(wearer, attacker Living, level int16) int32 {
+	if attacker == wearer {
+		return 0
+	}
+	var rng thornsRoll
+	switch w := wearer.(type) {
+	case *Player:
+		if w.rng == nil {
+			return 0
+		}
+		rng = w.rng
+	case *Mob:
+		rng = globalRoll{}
+	default:
+		return 0
+	}
+	if rng.Float32() >= thornsPerLevel*float32(level) {
+		return 0
 	}
 	damage := int32(level) - thornsFixedBase
 	if level < thornsFixedFrom {
-		damage = wearer.rng.Int32N(thornsRandom) + 1
+		damage = rng.Int32N(thornsRandom) + 1
 	}
-	if !attacker.s.game.sys.Hurt(attacker, float32(damage), DamageSource{Cause: damageThorns, Attacker: wearer}) || attacker.entity == nil {
-		return
+	src := DamageSource{Cause: damageThorns}
+	switch w := wearer.(type) {
+	case *Player:
+		src.Attacker = w
+	case *Mob:
+		src.Mob, src.By = w.m.Type(), w
 	}
-	attacker.playSound(packet.SoundEventThorns)
+	switch a := attacker.(type) {
+	case *Player:
+		if a.s.game.sys.Hurt(a, float32(damage), src) && a.entity != nil {
+			a.playSound(packet.SoundEventThorns)
+		}
+	case *Mob:
+		if a.TakeDamage(float32(damage), src) && a.entity != nil {
+			if r := a.entity.Region(); r != nil {
+				pos := a.entity.Position()
+				playSound(r, floorBlock(pos), soundEvent{name: packet.SoundEventThorns, pos: pos, extra: -1}, nil)
+			}
+		}
+	}
+	return thornsWear
 }
+
+// thornsRoll is the random Thorns draws from.
+type thornsRoll interface {
+	Float32() float32
+	Int32N(n int32) int32
+}
+
+// globalRoll is thornsRoll from the shared random source, for mobs.
+type globalRoll struct{}
+
+// Float32 is a number in [0, 1).
+func (globalRoll) Float32() float32 { return rand.Float32() } //nolint:gosec // gameplay randomness
+
+// Int32N is a number in [0, n).
+func (globalRoll) Int32N(n int32) int32 { return rand.Int32N(n) } //nolint:gosec // gameplay randomness
 
 // EnchantLevel is an enchantment and its level on an item.
 type EnchantLevel struct {

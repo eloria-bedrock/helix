@@ -81,7 +81,14 @@ func (s *Server) openWorld() error {
 	}
 	ldat.Generator = gt.Level
 	s.useStores(db)
+	// BDS never saves a count of 0: it starts at -1 and goes down. A Helix world made before
+	// Helix kept the count has 0, and its players saved small IDs, which -1 stays clear of.
+	if ldat.WorldStartCount == 0 {
+		ldat.WorldStartCount = -1
+	}
 	s.level = levelOf(ldat)
+	// As BDS: this run's entity IDs take the count read, and the next run takes one less.
+	ldat.WorldStartCount--
 	if !s.conf.MobSpawning {
 		noMobSpawning(&s.level)
 	}
@@ -108,6 +115,8 @@ func (s *Server) openWorld() error {
 // first weather times.
 func (s *Server) newLevel(ldat *leveldat.Data) {
 	ldat.LevelName = s.conf.LevelName
+	// What BDS reads for a world it has never started.
+	ldat.WorldStartCount = -1
 	ldat.RandomSeed = randomSeed()
 	if s.conf.Seed != nil {
 		ldat.RandomSeed = *s.conf.Seed
@@ -143,6 +152,7 @@ func levelOf(ldat *leveldat.Data) player.Level {
 	return player.Level{
 		Name:                      ldat.LevelName,
 		Seed:                      ldat.RandomSeed,
+		StartCount:                ldat.WorldStartCount,
 		GameMode:                  ldat.GameType,
 		Difficulty:                ldat.Difficulty,
 		Spawn:                     [3]int32{ldat.SpawnX, ldat.SpawnY, ldat.SpawnZ},
@@ -297,6 +307,8 @@ func (s *Server) vanillaTicker(doFireTick bool) (*circuit.Ticker, error) {
 	portals := portal.NewTicker(s.portals, s.dimensionOf, bubbles)
 	connections := connect.NewTicker(table, portals)
 	uses := blockuse.NewTicker(s.reg.Blocks, connections)
+	uses.SetBreak(s.fallBlock)
+	uses.SetDoorHold(attached.HoldsDoor)
 	attachments := attach.NewTicker(attached, s.fallBlock, uses)
 	falling := fall.NewTicker(falls, s.startFalling, s.destroySnow, attachments)
 	falling.SetBreak(s.fallBlock)

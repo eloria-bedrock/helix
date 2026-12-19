@@ -43,9 +43,13 @@ import (
 // Level holds the level.dat values players need, copied once when the
 // world opens so player goroutines never touch the world's level.dat.
 type Level struct {
-	Name     string
-	Seed     int64
-	GameMode int32
+	Name string
+	Seed int64
+	// StartCount is level.dat's worldStartCount as this run of the server read it: the high
+	// 32 bits of every entity unique ID handed out in this run (newUniqueID). A world BDS
+	// has never started reads -1; each start saves one less.
+	StartCount int64
+	GameMode   int32
 	// Difficulty is the difficulty the world opened with; Host.Difficulty is the live one.
 	Difficulty int32
 	Spawn      [3]int32
@@ -113,7 +117,11 @@ type HostConfig struct {
 	// OnEnterEnd runs when a player arrives in the End through a portal, on its
 	// region: the server builds the exit portal the first time.
 	OnEnterEnd func()
-	Store      mcdb.PlayerStore
+	// EndLand reports whether the End's generator puts land in chunk (chunkX, chunkZ),
+	// loaded or not: end gateways read it to find where a new gateway goes. Nil sees
+	// land nowhere, so new gateways go as far out as they can and on islands they build.
+	EndLand func(chunkX, chunkZ int32) bool
+	Store   mcdb.PlayerStore
 	// WorldStore holds the world's level keys, where maps are saved; nil keeps maps in
 	// memory only.
 	WorldStore mcdb.WorldStore
@@ -176,7 +184,9 @@ type Host struct {
 	portals       *portal.Portals
 	farm          *farm.Ticker
 	onEnterEnd    func()
-	playerStore   mcdb.PlayerStore
+	// endLand is HostConfig.EndLand.
+	endLand     func(chunkX, chunkZ int32) bool
+	playerStore mcdb.PlayerStore
 	// held moves big contents of items to disk; nil without HostConfig.Items.
 	held         *heldWriter
 	level        Level
@@ -238,6 +248,8 @@ type Host struct {
 	// for the network, as BDS does with one counter for the whole server.
 	runtimeIDs atomic.Uint64
 	stackIDs   atomic.Int32
+	// uniqueIDs is the last entity unique ID handed out (newUniqueID).
+	uniqueIDs atomic.Uint64
 	// storageIDs numbers storage items (bundles) for the network, BDS's dynamic
 	// container IDs: one counter for the level, the first being 0.
 	storageIDs atomic.Int32
@@ -273,6 +285,12 @@ type Host struct {
 	wg     sync.WaitGroup
 }
 
+// newUniqueID hands out the next entity unique ID as BDS's level does: the start count
+// in the high 32 bits and one counter for every entity in the low ones, counted up before
+// it is taken, so the first player in a world BDS never started is -4294967295. A saved
+// entity keeps the ID it was saved with. Runs: anywhere.
+func (s *Host) newUniqueID() int64 { return int64(s.uniqueIDs.Add(1)) } //nolint:gosec // the ID's bits
+
 // NewHost freezes setup and returns the Host that runs players with it.
 // Close stops it.
 func NewHost(conf HostConfig, setup *Setup) (*Host, error) {
@@ -303,6 +321,7 @@ func NewHost(conf HostConfig, setup *Setup) (*Host, error) {
 		firstSpawn:    conf.FirstSpawn,
 		portals:       conf.Portals,
 		onEnterEnd:    conf.OnEnterEnd,
+		endLand:       conf.EndLand,
 		playerStore:   conf.Store,
 		level:         conf.Level,
 		viewDistance:  conf.ViewDistance,
@@ -350,6 +369,7 @@ func NewHost(conf HostConfig, setup *Setup) (*Host, error) {
 	setup.h.owners.OnChange(g.refreshPlugins)
 	h.setUpMobs()
 	h.difficulty.Store(conf.Level.Difficulty)
+	h.uniqueIDs.Store(uint64(uint32(conf.Level.StartCount)) << 32) //nolint:gosec // the low 32 bits are the ID's high half, as BDS takes them
 	h.tuning = newTuningOver(g.tuning)
 	setup.h.owners.OnChange(h.tuning.server.Refresh)
 	setup.h.owners.OnChange(h.refreshVisibility)

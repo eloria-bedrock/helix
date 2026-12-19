@@ -3,7 +3,6 @@ package player
 import (
 	"maps"
 	"math"
-	"math/rand/v2"
 
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/helix-data/blockname"
@@ -146,7 +145,7 @@ func (s *Host) DestroySnow(r *world.Region, pos cube.Pos, block uint32) {
 func (s *Host) SpawnFallingBlock(d *world.Dimension, pos mgl32.Vec3, block uint32) *FallingBlock {
 	f := &FallingBlock{s: s, block: block}
 	// Set before the entity goes live: its region may tick it before Add returns.
-	f.entity = d.NewEntity(f.config(itemUniqueIDBase|rand.Int64N(itemUniqueIDBase), s.runtimeIDs.Add(1), pos, world.Rotation{})) //nolint:gosec // an entity ID, not a secret
+	f.entity = d.NewEntity(f.config(s.newUniqueID(), s.runtimeIDs.Add(1), pos, world.Rotation{}))
 	d.Add(f.entity)
 	return f
 }
@@ -279,10 +278,11 @@ func (f *FallingBlock) touchesWeb(r *world.Region, pos mgl32.Vec3) bool {
 	}
 	h := float32(fallingHalf - webBoxShrink)
 	lo, hi := world.BlockAt(pos.Sub(mgl32.Vec3{h, h, h})), world.BlockAt(pos.Add(mgl32.Vec3{h, h, h}))
+	var cc world.ChunkCache
 	for x := lo[0]; x <= hi[0]; x++ {
 		for y := lo[1]; y <= hi[1]; y++ {
 			for z := lo[2]; z <= hi[2]; z++ {
-				if b, ok := r.Block(cube.Pos{x, y, z}, 0); ok && b == web {
+				if b, ok := r.CachedBlock(&cc, cube.Pos{x, y, z}, 0); ok && b == web {
 					return true
 				}
 			}

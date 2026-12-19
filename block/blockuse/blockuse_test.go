@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/helix-bedrock/helix/block/attach"
 	"github.com/helix-bedrock/helix/block/blockuse"
 	"github.com/helix-bedrock/helix/block/liquid"
 	"github.com/helix-bedrock/helix/server/registry"
@@ -19,6 +20,12 @@ const surfaceY = -60
 // open starts a flat world with the zone around chunk 0,0 loaded and returns a
 // way to run code on its region.
 func open(t *testing.T) (*registry.Registry, func(func(*world.Region))) {
+	t.Helper()
+	return openBreaking(t, nil)
+}
+
+// openBreaking is open with brk breaking door halves that lost their hold.
+func openBreaking(t *testing.T, brk blockuse.BreakFunc) (*registry.Registry, func(func(*world.Region))) {
 	t.Helper()
 	s := registry.NewSetup(nil, "minecraft")
 	if err := registry.Vanilla(s); err != nil {
@@ -40,7 +47,9 @@ func open(t *testing.T) (*registry.Registry, func(func(*world.Region))) {
 	}
 	conf := world.DefaultConfig()
 	conf.Store, conf.Blocks, conf.Biomes, conf.Generator = db, reg.Blocks, reg.Biomes, flat
-	conf.Ticker = blockuse.NewTicker(reg.Blocks, liquid.New(reg.Blocks))
+	uses := blockuse.NewTicker(reg.Blocks, liquid.New(reg.Blocks))
+	uses.SetBreak(brk)
+	conf.Ticker = uses
 	d, err := world.New(conf)
 	if err != nil {
 		t.Fatal(err)
@@ -88,10 +97,56 @@ func TestDoor(t *testing.T) {
 		}
 		r.SetBlock(lower, 0, reg.Blocks.Air())
 		r.UpdateNeighbours(lower)
-		if b, _ := r.Block(upper, 0); b != reg.Blocks.Air() {
-			t.Error("upper half stayed without its lower half")
-		}
 	})
+	waitFor(t, run, func(r *world.Region) bool {
+		b, _ := r.Block(upper, 0)
+		return b == reg.Blocks.Air()
+	}, "upper half stayed without its lower half")
+}
+
+// waitFor runs done on the region until it holds, failing with msg after a minute.
+func waitFor(t *testing.T, run func(func(*world.Region)), done func(r *world.Region) bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(time.Minute)
+	for time.Now().Before(deadline) {
+		var ok bool
+		run(func(r *world.Region) { ok = done(r) })
+		if ok {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Error(msg)
+}
+
+// TestDoorBreaksWithDrops breaks a door's upper half and checks its lower half goes through
+// the break func, which throws out the door item, as BDS breaks it with its drops.
+func TestDoorBreaksWithDrops(t *testing.T) {
+	broke := make(chan cube.Pos, 4)
+	var reg *registry.Registry
+	reg, run := openBreaking(t, func(r *world.Region, pos cube.Pos, _ uint32) {
+		r.SetBlock(pos, 0, reg.Blocks.Air())
+		r.UpdateNeighbours(pos)
+		broke <- pos
+	})
+	door, _ := reg.Blocks.Block("minecraft:wooden_door")
+	lower := cube.Pos{8, surfaceY, 8}
+	upper := lower.Side(cube.FaceUp)
+	run(func(r *world.Region) {
+		if !blockuse.PlaceDoor(reg.Blocks, r, lower, door) {
+			t.Fatal("door not placed")
+		}
+		r.SetBlock(upper, 0, reg.Blocks.Air())
+		r.UpdateNeighbours(upper)
+	})
+	select {
+	case at := <-broke:
+		if at != lower {
+			t.Errorf("broke %v, want the lower half at %v", at, lower)
+		}
+	case <-time.After(time.Minute):
+		t.Fatal("the lower half was never broken with its drops")
+	}
 }
 
 // TestIronDoorRefuses checks an iron door leaves the click to the held item.
@@ -126,4 +181,32 @@ func TestButtonPopsOut(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Error("button never popped out")
+}
+
+// TestDoorHold checks a door stands only where BDS gives a full-face hold on top:
+// on stone, a composter's rim and a grass path, not on a fence, wall or pane.
+func TestDoorHold(t *testing.T) {
+	reg, run := open(t)
+	table, err := attach.New(reg.Blocks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos := cube.Pos{8, surfaceY + 1, 8}
+	for name, want := range map[string]bool{
+		"minecraft:stone": true, "minecraft:composter": true, "minecraft:grass_path": true,
+		"minecraft:hopper": true, "minecraft:oak_fence": false, "minecraft:cobblestone_wall": false,
+		"minecraft:glass_pane": false, "minecraft:iron_chain": false, "minecraft:oak_leaves": false,
+	} {
+		below, ok := reg.Blocks.Block(name)
+		if !ok {
+			t.Fatalf("no block %s", name)
+		}
+		run(func(r *world.Region) {
+			r.SetBlock(pos.Side(cube.FaceDown), 0, below)
+			got := blockuse.DoorFits(reg.Blocks, r, pos, table.HoldsDoor, func(uint32) bool { return true })
+			if got != want {
+				t.Errorf("door on %s: fits %v, want %v", name, got, want)
+			}
+		})
+	}
 }

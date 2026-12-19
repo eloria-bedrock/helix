@@ -9,6 +9,7 @@ import (
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/helix/mob"
 	"github.com/helix-bedrock/helix/ride"
+	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
@@ -109,8 +110,7 @@ const (
 	// cartReach is how far a player may be from a cart to use it.
 	cartReach = 12
 	// cartScan is how far to look for what touches a cart.
-	cartScan = 2
-
+	cartScan  = 2
 	cartFlags = 1<<protocol.EntityDataFlagHasGravity | 1<<protocol.EntityDataFlagHasCollision | 1<<protocol.EntityDataFlagStackable
 
 	cartKeyFuse = "Fuse"
@@ -189,8 +189,14 @@ type Minecart struct {
 	lit  bool
 	fuse int32
 
+	// saved is what a saved cart held that Helix does not read, written back unchanged.
 	saved map[string]any
-	near  []*world.Entity
+	// near is pushes' list of the entities around the cart, kept between ticks.
+	near []*world.Entity
+	// stacked is moveBy's list of the entities around the cart while it thinks, and
+	// stackedAt the boxes of the other stackable entities (carts and boats) among them.
+	stacked   []*world.Entity
+	stackedAt []stackSolid
 }
 
 // Entity returns the cart's entity.
@@ -231,7 +237,7 @@ func (s *Host) SpawnMinecart(d *world.Dimension, id string, pos mgl32.Vec3) *Min
 		return nil
 	}
 	// Set before the entity goes live: its region may tick it before Add returns.
-	m.entity = d.NewEntity(m.config(itemUniqueIDBase|rand.Int64N(itemUniqueIDBase), s.runtimeIDs.Add(1), pos, world.Rotation{})) //nolint:gosec // an entity ID, not a secret
+	m.entity = d.NewEntity(m.config(s.newUniqueID(), s.runtimeIDs.Add(1), pos, world.Rotation{}))
 	d.Add(m.entity)
 	return m
 }
@@ -575,8 +581,12 @@ func (m *Minecart) moveBy(r *world.Region, pos, step mgl32.Vec3) mgl32.Vec3 {
 	lo := mgl32.Vec3{pos[0] - cartHalfWidth, pos[1] - cartOffset, pos[2] - cartHalfWidth}
 	hi := mgl32.Vec3{pos[0] + cartHalfWidth, lo[1] + cartHeight, pos[2] + cartHalfWidth}
 	hitY := false
+	m.stacked, m.stackedAt = appendStacked(r, m.entity, m.stacked, m.stackedAt, lo, hi)
 	for _, axis := range [...]int{1, 0, 2} {
 		d := m.s.clipSweep(r, lo, hi, axis, step[axis])
+		for _, o := range m.stackedAt {
+			d = clipBox(lo, hi, o.at, o.box, axis, d)
+		}
 		if d != step[axis] {
 			m.vel[axis] = 0
 			if axis == 1 {
@@ -590,6 +600,9 @@ func (m *Minecart) moveBy(r *world.Region, pos, step mgl32.Vec3) mgl32.Vec3 {
 	m.onGround = hitY && step[1] < 0
 	return pos
 }
+
+// cartStackBox is a cart's box from its lower corner, as another cart's move meets it.
+var cartStackBox = registry.Box{0, 0, 0, 2 * cartHalfWidth, cartHeight, 2 * cartHalfWidth}
 
 // clampAbs holds v to within limit of 0.
 func clampAbs(v, limit float32) float32 { return max(-limit, min(limit, v)) }

@@ -139,6 +139,13 @@ type ArmorHooks interface {
 	AfterArmor(m *Mob, amount float32, cause int, by behavior.ID) float32
 }
 
+// DepthStriderHooks is what an engine whose mobs wear enchanted boots implements on its
+// Hooks: the Depth Strider level of the boots the mob wears, 0 for none. It is asked each
+// tick the mob was in water, before it moves.
+type DepthStriderHooks interface {
+	DepthStrider(m *Mob) int32
+}
+
 // HurtingHooks is what an engine that lets others refuse or change a mob's hurts implements on
 // its Hooks: the damage amount of cause from by the mob takes once its damage sensors and its
 // hurt time let the hurt through, before the hurt time starts and the armour takes its share;
@@ -334,6 +341,10 @@ type Mob struct {
 	chargeAmount            int8
 	// pushNear is scratch space for the actors pushActors finds.
 	pushNear []behavior.Actor
+	// selfTester is the state components' tester of the mob alone (readStates).
+	selfTester definition.Tester
+	// shulkerNear is scratch space for the actors physWorld.shulkerBoxes looks through.
+	shulkerNear []behavior.Actor
 	// standBoxes is scratch space for StandingOn.
 	standBoxes []path.Box
 	lastCause  int
@@ -549,6 +560,15 @@ func (rt *Runtime) NewWithEvent(typ string, uniqueID int64, runtimeID uint64, po
 	m.geneEvents = method != definition.InitLoaded
 	m.ride.addRiders = method != definition.InitLoaded
 	m.setSize(0.6, 1.8)
+	// A new shulker gets its block-sized box at once, as in BDS; a loaded one keeps the
+	// default size until its first tick off a vehicle (shulkerTick).
+	if typ == entityname.Shulker {
+		if method == definition.InitLoaded {
+			m.shulker.waitSeat = true
+		} else {
+			m.setSize(1, 1)
+		}
+	}
 	m.markElder()
 	m.startHorns()
 	m.startBat()
@@ -1014,6 +1034,13 @@ func (m *Mob) navMob() nav.Mob {
 		FireImmune: m.flags.Has(behavior.FlagFireImmune), OpensDoors: m.flags.Has(behavior.FlagDoorOpener),
 		BreakDoors: m.breakDoorsOf(),
 		Amphibious: m.hasMove && m.movement.Name == movementAmphibious,
+		NoNewPath:  m.flags.Has(behavior.FlagCannotTarget),
+		Riding:     m.ride.vehicle != behavior.NoID,
+		Wither:     m.typ == entityname.Wither, PreferredPath: m.prefPath != nil, OnHotBlock: m.onHotBlock,
+		ClimbPowderSnow: m.climbsPowderSnow(),
+	}
+	if nm.Riding {
+		nm.VehicleOnGround = actorOnGround(m.actor(m.ride.vehicle))
 	}
 	if m.hasMove {
 		nm.MoveControl = &m.ctl
@@ -1024,6 +1051,19 @@ func (m *Mob) navMob() nav.Mob {
 	return nm
 }
 
+// actorOnGround reports whether a is on the ground: from its snapshot for another mob, so
+// it reads nothing another mob's think may be writing. It is false for nil.
+func actorOnGround(a behavior.Actor) bool {
+	switch v := a.(type) {
+	case *Snapshot:
+		return v.onGround
+	case moveActor:
+		return v.OnGround()
+	}
+	return false
+}
+
+// flagActor is the navigation's view of the mob's actor flags.
 type flagActor struct{ m *Mob }
 
 func (a flagActor) Flag(n int) bool        { return a.m.flags.Has(n) }
@@ -1121,6 +1161,14 @@ func (m *Mob) physicsTick() {
 	m.body.Flags.Set(flagMoving, m.ctlMoving)
 	m.body.NoBlockCollision = !m.flags.Has(FlagCollision)
 	m.body.MovementSpeed = m.travelSpeed()
+	// A rider-steered flyer without gravity (a harnessed happy ghast) loses its up and down
+	// speed as it loses its level speed, as BDS's float travel damps all three axes alike;
+	// otherwise a climb or a drift down it was given never stopped.
+	m.body.VerticalFriction = m.flags.Has(state.FlagWASDFreeCameraControlled) && !m.flags.Has(FlagHasGravity)
+	m.body.DepthStrider = 0
+	if h, ok := m.hooks.(DepthStriderHooks); ok && m.body.WasInWater {
+		m.body.DepthStrider = h.DepthStrider(m)
+	}
 	air, steered := m.steerMove()
 	m.body.Attrs.Underwater, m.body.Attrs.Lava = &m.underwaterSpeed, &m.lavaSpeed
 	m.body.Jumping = m.jump.Jumping
@@ -1152,7 +1200,9 @@ func (m *Mob) physicsTick() {
 	if !m.customBox {
 		m.body.Box = boxAt(m.body.Pos, m.body.Width, m.body.Height)
 	}
+	wasIn := m.body.WasInWater
 	m.body.UpdateLiquid(physWorld{&m.v}, m.ridingBoat())
+	m.waterSplash(wasIn)
 	m.body.HeadInWater = m.headInWater()
 	m.blockSlowdown()
 	m.traceBlocks()

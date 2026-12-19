@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"strings"
+	"sync/atomic"
 
 	"github.com/helix-bedrock/helix-data/data"
 	"github.com/helix-bedrock/helix/block/attach"
@@ -72,6 +73,9 @@ const (
 	kindLectern
 	kindSculk
 	kindShrieker
+	// kindShulker is a shulker box of any colour: a consumer that does nothing with power, so
+	// the box acts in the circuit as a solid block that conducts, as BDS.
+	kindShulker
 	// kindCatalyst is a sculk catalyst: no power, only its queued tick ending its bloom.
 	kindCatalyst
 	// kindHead is a mob head or skull: a consumer that takes a torch's half pulse, whose
@@ -161,6 +165,8 @@ func kindOf(name string) kind {
 		return kindRod
 	case strings.HasSuffix(name, "copper_bulb"):
 		return kindBulb
+	case strings.HasSuffix(name, "shulker_box"):
+		return kindShulker
 	case name == blockname.Lectern:
 		return kindLectern
 	}
@@ -212,6 +218,11 @@ type Ticker struct {
 	// pistons is what pistons do with each block, moving the moving block's state.
 	pistons pistonRules
 	moving  uint32
+	// wireStates holds, for each block state, the state wireState gives for each of
+	// its 81 sets of connections, filled the first time the state is asked about.
+	wireStates []atomic.Pointer[[wireCombos]uint32]
+	// withs holds, for each block state, the answers with gave for it so far.
+	withs []atomic.Pointer[[]withEntry]
 	// dispense fires dispensers and droppers. Set before any player joins.
 	dispense DispenseFunc
 	// sculk is what the player package does for sculk blocks.
@@ -297,6 +308,8 @@ func NewTicker(reg *registry.Registry, attached *attach.Table, fall FallFunc, ne
 		return nil, fmt.Errorf("circuit: %w", err)
 	}
 	t := &Ticker{settings: NewSettings(DefaultConfig()), BlockTicker: next, blocks: blocks, items: reg.Items, attach: attached, fall: fall}
+	t.wireStates = make([]atomic.Pointer[[wireCombos]uint32], blocks.Count())
+	t.withs = make([]atomic.Pointer[[]withEntry], blocks.Count())
 	if t.pistons, err = loadPistonRules(); err != nil {
 		return nil, fmt.Errorf("circuit: %w", err)
 	}
@@ -457,6 +470,11 @@ func (t *Ticker) Placed(r *world.Region, pos cube.Pos, block uint32, layer uint8
 	// components of those rails out as it sets them, and what is on its way out is not asked
 	// for its sources.
 	if isRailKind(k) {
+		// As BDS: a rail set down checks its support first, with the shape it came with, so one
+		// a piston leaves over a gap drops a tick later.
+		if !t.railSurvives(r, pos, block) {
+			r.ScheduleTick(pos, block, 1, 0)
+		}
 		t.railPlaced(c, pos)
 	}
 	c.sys.Invalidate(p)
@@ -571,8 +589,9 @@ var wireNames = [...]string{"none", "side", "up"}
 // runs on straight through; with none it joins all four.
 func (t *Ticker) wireState(r *world.Region, pos cube.Pos, block uint32) uint32 {
 	var v [4]int
+	var cc world.ChunkCache
 	for i, f := range wireSides {
-		v[i] = t.wireConnection(r, pos, f.face)
+		v[i] = t.wireConnection(r, &cc, pos, f.face)
 	}
 	n, e, s, w := v[0], v[1], v[2], v[3]
 	if n|s|v[3] == 0 {
@@ -587,6 +606,33 @@ func (t *Ticker) wireState(r *world.Region, pos cube.Pos, block uint32) uint32 {
 	if s|v[1]|v[3] == 0 {
 		s = wireSide
 	}
+	return t.wireStateOf(block, n, e, s, w)
+}
+
+// wireCombos is how many sets of connections wire has: three values on each of four sides.
+const wireCombos = 81
+
+// wireStateOf is block with its connection states set to n, e, s and w, or block if it
+// has no such state. The registry never changes, so the answer is looked up once per
+// state and set of connections; filling a table twice at once is harmless, as both fill
+// it the same.
+func (t *Ticker) wireStateOf(block uint32, n, e, s, w int) uint32 {
+	if int(block) >= len(t.wireStates) {
+		return t.lookupWireState(block, n, e, s, w)
+	}
+	tab := t.wireStates[block].Load()
+	if tab == nil {
+		tab = new([wireCombos]uint32)
+		for i := range tab {
+			tab[i] = t.lookupWireState(block, i/27, i/9%3, i/3%3, i%3)
+		}
+		t.wireStates[block].Store(tab)
+	}
+	return tab[n*27+e*9+s*3+w]
+}
+
+// lookupWireState is wireStateOf through the registry.
+func (t *Ticker) lookupWireState(block uint32, n, e, s, w int) uint32 {
 	next := maps.Clone(t.blocks.States(block))
 	for i, val := range [...]int{n, e, s, w} {
 		next[wireSides[i].state] = wireNames[val]
@@ -611,19 +657,19 @@ func (t *Ticker) refreshWire(c *regionCircuit, pos cube.Pos) {
 // wireConnection is how wire at pos joins the block on side f. Wire one level up
 // comes first, unless a conductor above stops it, then what is on the side, then
 // wire one level down, unless a conductor on the side stops it.
-func (t *Ticker) wireConnection(r *world.Region, pos cube.Pos, f redstone.Face) int {
+func (t *Ticker) wireConnection(r *world.Region, cc *world.ChunkCache, pos cube.Pos, f redstone.Face) int {
 	side := fromPos(toPos(pos).Side(f))
 	aboveSide := cube.Pos{side[0], side[1] + 1, side[2]}
-	above, _ := r.Block(cube.Pos{pos[0], pos[1] + 1, pos[2]}, 0)
+	above, _ := r.CachedBlock(cc, cube.Pos{pos[0], pos[1] + 1, pos[2]}, 0)
 	if !t.stopsWire(above) {
-		if b, ok := r.Block(aboveSide, 0); ok && t.kind(b) == kindWire && t.attach.WireSurvives(r, aboveSide) {
-			if s, ok := r.Block(side, 0); ok && t.attach.Supports(s, cube.Face(f.Opposite())) {
+		if b, ok := r.CachedBlock(cc, aboveSide, 0); ok && t.kind(b) == kindWire && t.attach.WireSurvives(r, aboveSide) {
+			if s, ok := r.CachedBlock(cc, side, 0); ok && t.attach.Supports(s, cube.Face(f.Opposite())) {
 				return wireUp
 			}
 			return wireSide
 		}
 	}
-	b, ok := r.Block(side, 0)
+	b, ok := r.CachedBlock(cc, side, 0)
 	if !ok {
 		return wireNone
 	}
@@ -633,7 +679,7 @@ func (t *Ticker) wireConnection(r *world.Region, pos cube.Pos, f redstone.Face) 
 	if t.stopsWire(b) {
 		return wireNone
 	}
-	if under, ok := r.Block(cube.Pos{side[0], side[1] - 1, side[2]}, 0); ok && t.kind(under) == kindWire {
+	if under, ok := r.CachedBlock(cc, cube.Pos{side[0], side[1] - 1, side[2]}, 0); ok && t.kind(under) == kindWire {
 		return wireSide
 	}
 	return wireNone
@@ -839,11 +885,14 @@ func (t *Ticker) setup(c *regionCircuit, pos cube.Pos, block uint32, load bool) 
 		if comp := c.sys.Create(p, redstone.KindConsumer, redstone.Down); comp != nil {
 			comp.SetStrength(onOff(bitState(states, statename.ToggleBit)))
 			comp.SetAllowUp(true)
+			// As BDS 1.26.70 (measured): the only block wire may not run down from.
+			comp.SetAllowDown(false)
 		}
 	case kindShelf:
 		if comp := c.sys.Create(p, redstone.KindConsumer, redstone.Down); comp != nil {
 			comp.SetStrength(onOff(bitState(states, statename.PoweredBit)))
-			comp.SetAllowUp(true)
+			// As BDS 1.26.70 (measured): no power from a capacitor's own side, the rest default.
+			comp.SetFromCapacitor(false)
 		}
 	case kindDispenser:
 		// A dispenser, dropper or crafter is solid to the circuit as in BDS: wire does not
@@ -904,18 +953,34 @@ func (t *Ticker) setup(c *regionCircuit, pos cube.Pos, block uint32, load bool) 
 		// As in BDS, a note block passes power on like the solid block it is, so dust
 		// on top turns off a torch on its side; the lamp has the same setting.
 		if comp := c.sys.Create(p, redstone.KindConsumer, redstone.Down); comp != nil {
-			comp.SetAllowUp(true)
 			comp.SetSideInput(true)
+			comp.SetFromCapacitor(false)
 		}
-	case kindTNT, kindBell, kindDripleaf, kindStructure:
+	case kindStructure:
 		if comp := c.sys.Create(p, redstone.KindConsumer, redstone.Down); comp != nil {
 			comp.SetAllowUp(true)
 		}
+	case kindBell, kindDripleaf:
+		// As BDS 1.26.70 (measured): set as the lamp is.
+		if comp := c.sys.Create(p, redstone.KindConsumer, redstone.Down); comp != nil {
+			comp.SetSideInput(true)
+			comp.SetFromCapacitor(false)
+		}
+	case kindTNT, kindShrieker:
+		// Measured on a running BDS 1.26.70: a consumer that takes no power from a
+		// capacitor's own side and keeps every other default. Power does nothing to a
+		// shrieker; TNT reacts to it elsewhere.
+		if comp := c.sys.Create(p, redstone.KindConsumer, redstone.Down); comp != nil {
+			comp.SetFromCapacitor(false)
+		}
+	case kindShulker:
+		shulkerConsumer(c, p)
 	case kindCommand:
-		// As BDS, a consumer facing the block's facing_direction that is no source of power.
-		// Wire running up past it is set as for the structure block: not checked against BDS.
-		if comp := c.sys.Create(p, redstone.KindConsumer, faceFromIndex(intState(states, statename.FacingDirection))); comp != nil {
-			comp.SetAllowUp(true)
+		// As BDS 1.26.70 (measured): made by the same pass as the lamp's and set as the lamp
+		// is, whatever way the block faces; no source of power.
+		if comp := c.sys.Create(p, redstone.KindConsumer, redstone.Down); comp != nil {
+			comp.SetSideInput(true)
+			comp.SetFromCapacitor(false)
 		}
 	case kindHead:
 		// As BDS's skull: a consumer facing down that accepts a half pulse. Its strength is
@@ -1099,8 +1164,55 @@ func (t *Ticker) setByCircuit(c *regionCircuit, pos cube.Pos, block uint32) {
 	c.sys.Lock(false)
 }
 
-// with returns block with one state changed.
+// withEntry is one answer of with: block with key set to v is id.
+type withEntry struct {
+	key string
+	v   any
+	id  uint32
+}
+
+// maxWiths is how many answers with keeps for one block state: far more than any
+// block's circuit code asks for.
+const maxWiths = 32
+
+// with returns block with one state changed. The registry never changes, so each answer
+// is looked up once and kept with the block state; a value of any type but the ones block
+// states hold is looked up every time.
 func (t *Ticker) with(block uint32, key string, v any) uint32 {
+	switch v.(type) {
+	case uint8, int32, string, bool:
+	default:
+		return t.lookupWith(block, key, v)
+	}
+	if int(block) >= len(t.withs) {
+		return t.lookupWith(block, key, v)
+	}
+	slot := &t.withs[block]
+	old := slot.Load()
+	if old != nil {
+		for _, e := range *old {
+			if e.key == key && e.v == v {
+				return e.id
+			}
+		}
+	}
+	id := t.lookupWith(block, key, v)
+	for old == nil || len(*old) < maxWiths {
+		var next []withEntry
+		if old != nil {
+			next = append(next, *old...)
+		}
+		next = append(next, withEntry{key: key, v: v, id: id})
+		if slot.CompareAndSwap(old, &next) {
+			break
+		}
+		old = slot.Load()
+	}
+	return id
+}
+
+// lookupWith is with through the registry.
+func (t *Ticker) lookupWith(block uint32, key string, v any) uint32 {
 	states := t.blocks.States(block)
 	if _, ok := states[key]; !ok {
 		return block
