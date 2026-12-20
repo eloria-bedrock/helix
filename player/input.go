@@ -112,6 +112,7 @@ func (p *Player) handleInput(e *world.Entity) {
 	p.swings = 0
 	p.earnCommand()
 	p.tickTakes()
+	p.tickEnderStand()
 	// The packets the think step took, so its handlers saw the same ones.
 	run := p.batch
 	if !p.thought {

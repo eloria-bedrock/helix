@@ -1147,6 +1147,9 @@ func (p *Player) openCart(m *Minecart) {
 // its slots then, and the items in memory may already be saved, so taking them would make
 // more.
 func (p *Player) windowChest(r *world.Region) *Chest {
+	if m := p.window.menu; m != nil && m.kind == menuEnderChest {
+		return nil
+	}
 	if m := p.window.cart; m != nil {
 		if m.gone || m.entity.Region() != r {
 			return nil

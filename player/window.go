@@ -20,9 +20,10 @@ const (
 // windowState is the player's container window: BDS's per-player window ID
 // counter and what is open. Owned by the player's region.
 type windowState struct {
-	id   byte
-	open bool
-	kind ContainerKind
+	id          byte
+	closedEnder [2]uint64
+	open        bool
+	kind        ContainerKind
 	// inv is the open container's slots: a block's, a cart's or the player's ender
 	// chest. Nil for the player's own inventory and for screens.
 	inv *Inventory
@@ -43,7 +44,12 @@ type windowState struct {
 	// menu is the menu whose window is open; menuOpenIn the ticks until a double chest's
 	// window opens on the client (tickMenu).
 	menu       *Menu
+	restore    *Menu // Ender chest stand-in to remove on the next tick after a client close.
 	menuOpenIn int32
+}
+
+func (w *windowState) pendingEnderMenu() bool {
+	return w.menuOpenIn > 0 && w.menu != nil && w.menu.kind == menuEnderChest
 }
 
 // closeType is the type a ContainerClose the server sends itself carries: the open window's
@@ -62,6 +68,7 @@ func (w *windowState) nextID() {
 	if w.id >= maxWindowID {
 		w.id = 1
 	}
+	w.closedEnder[w.id/64] &^= uint64(1) << (w.id % 64)
 }
 
 // ContainerOpenEvent is a player about to open a container's window: its own inventory,
@@ -185,8 +192,21 @@ func (p *Player) closeWindow(r *world.Region, serverSide bool) {
 	was.horse.leaveHorse(p)
 	w.open, w.kind, w.inv, w.cart, w.boat, w.trader, w.horse = false, ContainerNone, nil, nil, nil, nil, nil
 	w.menu, w.menuOpenIn = nil, 0
+	if serverSide && was.menu != nil && was.menu.kind == menuEnderChest {
+		if !was.pendingEnderMenu() {
+			p.send(&packet.BlockEvent{Position: blockPos(was.pos), EventType: packet.BlockEventChangeChestState})
+			w.closedEnder[was.id/64] |= uint64(1) << (was.id % 64)
+			p.send(&packet.ContainerClose{WindowID: was.id, ContainerType: was.closeType(), ServerSide: true})
+		}
+		serverSide = false
+	}
 	if was.menu != nil {
-		p.leaveMenu(r, was.menu)
+		was.menu.enderAllowed = nil
+		if was.menu == w.restore {
+			was.menu.viewer.CompareAndSwap(p, nil)
+		} else {
+			p.leaveMenu(r, was.menu)
+		}
 	}
 	if was.trader != nil && was.trader.trades != nil && was.trader.trades.player == p {
 		was.trader.endTrade()
@@ -280,13 +300,23 @@ func (p *Player) openInventory(r *world.Region) {
 // handleContainerClose is vanilla's ContainerClose handler: BDS closes
 // whatever is open, whatever window the client names, and answers with
 // its own window ID and no type.
-func handleContainerClose(p *Player, _ *packet.ContainerClose) {
+func handleContainerClose(p *Player, pk *packet.ContainerClose) {
+	if id := pk.WindowID; id < maxWindowID && p.window.closedEnder[id/64]&(uint64(1)<<(id%64)) != 0 {
+		p.window.closedEnder[id/64] &^= uint64(1) << (id % 64)
+		p.send(&packet.ContainerClose{WindowID: pk.WindowID, ContainerType: containerTypeNone})
+		p.flush()
+		return
+	}
+	if m := p.window.menu; m != nil && m.kind == menuEnderChest && p.enderClose(pk) {
+		return
+	}
 	var r *world.Region
 	if p.entity != nil {
 		r = p.entity.Region()
 	}
+	id := p.window.id
 	p.leaveWindow(r, false)
-	p.send(&packet.ContainerClose{WindowID: p.window.id, ContainerType: containerTypeNone})
+	p.send(&packet.ContainerClose{WindowID: id, ContainerType: containerTypeNone})
 	p.flush()
 }
 
@@ -384,6 +414,9 @@ func (p *Player) fireChestItems() bool {
 	work := st.work.open
 	if len(work) == 0 {
 		return true
+	}
+	if m := p.window.menu; m != nil && m.kind == menuEnderChest {
+		m.enderRetries = enderOpenRetries
 	}
 	g := p.s.game
 	if !g.containerItemEv.Has() {

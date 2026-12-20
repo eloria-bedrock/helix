@@ -298,7 +298,7 @@ func (inv *Inventory) windowFor(p *Player) (uint32, bool) {
 	if inv.kind.own() {
 		return inv.window, inv.owner == p
 	}
-	return uint32(p.window.id), p.window.open && p.window.inv == inv
+	return uint32(p.window.id), p.window.open && p.window.inv == inv && !p.window.pendingEnderMenu()
 }
 
 // viewed reports whether anything changes how the items look to players.

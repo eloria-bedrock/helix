@@ -31,6 +31,7 @@ const (
 	MenuHopper
 	// MenuDispenser is a dispenser's 9.
 	MenuDispenser
+	menuEnderChest
 )
 
 // The menus' numbers.
@@ -109,7 +110,9 @@ type Menu struct {
 	// viewer is the player who has it open, nil for none.
 	viewer atomic.Pointer[Player]
 	// at is where its stand-ins are shown, the lead's first.
-	at [2]cube.Pos
+	at           [2]cube.Pos
+	enderAllowed func(*Player) bool
+	enderRetries int32
 }
 
 // NewMenu makes an empty menu of kind with title, shown at the top of its window (the
@@ -156,26 +159,31 @@ func (menuHolder) inventoryChanged(int) {}
 // the world or has a window open, or someone else has m open. Close it with CloseWindow.
 // Runs: the player's region.
 func (p *Player) OpenMenu(m *Menu) bool {
-	if m == nil || p.entity == nil || p.window.open {
+	if m == nil || m.kind == menuEnderChest || p.entity == nil || p.window.open {
 		return false
 	}
 	r := p.entity.Region()
-	if r == nil || !m.viewer.CompareAndSwap(nil, p) {
+	if r == nil {
 		return false
 	}
+	if !m.viewer.CompareAndSwap(nil, p) {
+		return false
+	}
+	p.restoreEnderStand(r)
 	m.at = p.menuSpot(r)
-	p.showStandIns(m)
+	if !p.showStandIns(m) {
+		m.viewer.CompareAndSwap(p, nil)
+		return false
+	}
+	p.window.menu = m
 	o := windowOpening{kind: m.inv.kind, window: m.kind.window(), pos: m.at[0], entity: -1, inv: m.inv}
 	if m.kind == MenuDoubleChest {
-		// The client pairs the stand-ins on its own ticks: the window opens on the player's
-		// tick once they have had the time (tickMenu).
 		p.openWindowState(r, &o)
-		p.window.menu, p.window.menuOpenIn = m, menuPairTicks
+		p.window.menuOpenIn = menuPairTicks
 		p.flush()
 		return true
 	}
 	p.showWindow(r, &o)
-	p.window.menu = m
 	return true
 }
 
@@ -191,11 +199,11 @@ func (p *Player) menuSpot(r *world.Region) [2]cube.Pos {
 }
 
 // showStandIns shows the player m's stand-in blocks, named and, for a double chest, paired.
-func (p *Player) showStandIns(m *Menu) {
+func (p *Player) showStandIns(m *Menu) bool {
 	name, id := m.kind.stand()
 	block, ok := p.s.reg.Blocks.Block(name)
 	if !ok {
-		return
+		return false
 	}
 	hash := p.s.reg.Blocks.Hash(block)
 	for i := range m.kind.halves() {
@@ -213,12 +221,16 @@ func (p *Player) showStandIns(m *Menu) {
 		p.send(&packet.UpdateBlock{Position: blockPos(pos), NewBlockRuntimeID: hash, Flags: world.UpdateBlockFlags},
 			&packet.BlockActorData{Position: blockPos(pos), NBTData: data})
 	}
+	return true
 }
 
-// tickMenu opens a double chest's window once the client has had the time to pair its
-// stand-ins. Runs: the player's region, once a tick.
+// tickMenu opens a delayed menu once its stand-ins are ready.
 func (p *Player) tickMenu() {
 	w := &p.window
+	if w.menu != nil && w.menu.kind == menuEnderChest {
+		p.tickEnderWindow()
+		return
+	}
 	if w.menu == nil || w.menuOpenIn == 0 {
 		return
 	}
@@ -237,6 +249,11 @@ func (p *Player) leaveMenu(r *world.Region, m *Menu) {
 		for i := range m.kind.halves() {
 			if _, ok := r.Block(m.at[i], 0); ok {
 				p.sendBlock(r, m.at[i])
+				if m.kind == menuEnderChest {
+					if be, ok := r.BlockEntity(m.at[i]); ok {
+						p.send(&packet.BlockActorData{Position: blockPos(m.at[i]), NBTData: be.NetworkData(m.at[i])})
+					}
+				}
 			}
 		}
 	}

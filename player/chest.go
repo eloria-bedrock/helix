@@ -1165,7 +1165,7 @@ func (p *Player) tickChest() {
 // windowLive reports whether the open window's slots are there to work on: a menu's, or its
 // chest's, cart's or boat's in this region, or its horse's.
 func (p *Player) windowLive(r *world.Region) bool {
-	return p.window.menu != nil || p.windowChest(r) != nil || p.horseLive(r)
+	return !p.window.pendingEnderMenu() && (p.window.menu != nil || p.windowChest(r) != nil || p.horseLive(r))
 }
 
 // loadChestWork copies the open container's items for a request to work on; the

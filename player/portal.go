@@ -317,6 +317,7 @@ func (p *Player) changeDimension(mv *dimMove) {
 	if p.moving != nil || p.entity == nil || mv.to == nil || mv.to == p.dim {
 		return
 	}
+	p.CloseVirtualEnderChest()
 	p.moving = mv
 	if p.s.dimensionID(p.dim) == p.s.dimensionID(mv.to) {
 		p.entity.ForEachKnown(func(id int64) { p.send(&packet.RemoveActor{EntityUniqueID: id}) })
@@ -380,6 +381,7 @@ func (p *Player) teleportFeetCause(feet mgl32.Vec3, rot world.Rotation, cause in
 	if !p.entity.Apply(world.Movement{Pos: eyes, Rot: rot, Tick: p.entity.Tick()}) {
 		return
 	}
+	p.CloseVirtualEnderChest()
 	p.move.fall = 0
 	p.moveZones(eyes)
 	p.send(&packet.MovePlayer{
