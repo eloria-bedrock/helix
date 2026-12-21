@@ -26,6 +26,7 @@ import (
 
 // Config configures a Dimension. Start from [DefaultConfig].
 type Config struct {
+	TradeAudit *TradeSaveAudit
 	// Log receives the dimension's log. If nil, slog.Default().
 	Log *slog.Logger
 	// Dim is which dimension this is.
@@ -168,10 +169,11 @@ type Dimension struct {
 	viewerSeq uint64
 	// viewers are every player's zones in the dimension, so a block change
 	// reaches the players in other regions who were sent its chunk.
-	viewers   map[*Viewer]struct{}
-	ticketSeq uint64
-	ticking   int
-	closing   bool
+	viewers    map[*Viewer]struct{}
+	ticketSeq  uint64
+	ticking    int
+	closing    bool
+	pairLeases int
 
 	// parallelMin and parallelHelpers are SetParallel's settings.
 	parallelMin     atomic.Int64
@@ -354,7 +356,7 @@ func (d *Dimension) Close() error {
 	d.closeOnce.Do(func() {
 		d.mu.Lock()
 		d.closing = true
-		for d.ticking > 0 {
+		for d.ticking > 0 || d.pairLeases > 0 {
 			d.idle.Wait()
 		}
 		regions := slices.Clone(d.regions)
@@ -366,10 +368,14 @@ func (d *Dimension) Close() error {
 			r.ticking.Store(false)
 		}
 		d.pool.close()
+		for _, r := range regions {
+			d.checkTradeAuditDrain(r)
+		}
 		if d.ownSched {
 			d.sched.Close()
 		}
 		if err := d.conf.Store.Flush(); err != nil {
+			d.failTradeAudit()
 			d.closeErr = fmt.Errorf("world: %v: flush: %w", d.conf.Dim, err)
 		}
 	})
@@ -554,6 +560,7 @@ func (d *Dimension) encodedUnloaded(c *Chunk, nc *NetChunk, version uint64) {
 func (d *Dimension) poolLoad(pos mcdb.ChunkPos, prio priority, full bool) {
 	d.pool.do(pos, prio, func() {
 		defer d.sched.recovered(d.log)
+		defer d.catchTradeAuditPanic()
 		switch {
 		case full:
 			d.load(pos)
@@ -572,6 +579,7 @@ func (d *Dimension) load(pos mcdb.ChunkPos) {
 		if !errors.Is(err, mcdb.ErrNotFound) {
 			// Never save over data that failed to load: it may be readable
 			// by a later version.
+			d.failTradeAudit()
 			d.log.Error("load chunk", "pos", pos, "err", err)
 		}
 		discard = !errors.Is(err, mcdb.ErrNotFound) || d.conf.DiscardGenerated
@@ -581,6 +589,7 @@ func (d *Dimension) load(pos mcdb.ChunkPos) {
 		if err := d.generate(pos, col); err != nil {
 			// What the generator made before it failed is never saved: the chunk is
 			// generated again on its next load instead of keeping the hole for good.
+			d.failTradeAudit()
 			d.log.Error("generate chunk", "pos", pos, "err", err)
 			discard = true
 		}
@@ -600,6 +609,7 @@ func (d *Dimension) load(pos mcdb.ChunkPos) {
 	if err == nil && len(live) == 0 {
 		if stored, err := d.storedBlockEntities(pos, &entities); err != nil {
 			// As a column that failed to load: never save over it.
+			d.failTradeAudit()
 			d.log.Error("load chunk block entities", "pos", pos, "err", err)
 			discard = true
 		} else {
@@ -625,6 +635,7 @@ func (d *Dimension) load(pos mcdb.ChunkPos) {
 // tickSafely is runTick with a panic recovered and passed to the scheduler's handler.
 func (d *Dimension) tickSafely(r *Region) {
 	defer d.sched.recovered(d.log)
+	defer d.catchTradeAuditPanic()
 	d.runTick(r)
 }
 

@@ -46,8 +46,9 @@ type slotRef struct {
 // requestState is a player's stack request state: the copy a request
 // works on, and the network IDs earlier requests left in each slot.
 type requestState struct {
-	work        playerItems
-	assignments [assignmentsKept]struct {
+	acceptedChestTake *nativeChestTake
+	work              playerItems
+	assignments       [assignmentsKept]struct {
 		id    int32
 		slots map[[2]byte]int32
 	}
@@ -127,7 +128,13 @@ func handleItemStackRequest(p *Player, pk *packet.ItemStackRequest) {
 // stackRequest runs one request: its actions on a copy of the player's items, the checks
 // on the result, then, if all pass, the copy becomes the player's items.
 func (p *Player) stackRequest(req protocol.ItemStackRequest) protocol.ItemStackResponse {
+	p.requests.acceptedChestTake = nil
+	if m := p.window.menu; m != nil && m.readOnly {
+		p.activateReadOnlyMenu(m, req)
+		return protocol.ItemStackResponse{Status: protocol.ItemStackResponseStatusCannotPlaceItem, RequestID: req.RequestID}
+	}
 	p.startRequest(req)
+	take := p.nativeChestTakeBefore(req)
 	touched, status := p.runActions(req.Actions)
 	if status == protocol.ItemStackResponseStatusOK {
 		status = p.checkRequest()
@@ -135,7 +142,11 @@ func (p *Player) stackRequest(req protocol.ItemStackRequest) protocol.ItemStackR
 	if status != protocol.ItemStackResponseStatusOK {
 		return protocol.ItemStackResponse{Status: status, RequestID: req.RequestID}
 	}
+	acceptedTake := p.nativeChestTakeAccepted(req, touched, take)
 	p.commitRequest()
+	if acceptedTake {
+		p.publishNativeChestTake(take)
+	}
 	return p.stackResponse(req.RequestID, touched)
 }
 
@@ -181,7 +192,7 @@ func (p *Player) checkRequest() uint8 {
 	if !p.beaconPaid() {
 		return protocol.ItemStackResponseStatusError
 	}
-	if !p.commitStorage() || p.shulkerInShulker() || p.shulkerTooFull() || !p.fireChestItems() || !p.horseSlotsTake() {
+	if !p.commitStorage() || p.shulkerInShulker() || p.shulkerTooFull() || p.linkedTransferBlocked() || !p.fireChestItems() || !p.horseSlotsTake() {
 		return protocol.ItemStackResponseStatusCannotPlaceItem
 	}
 	return protocol.ItemStackResponseStatusOK

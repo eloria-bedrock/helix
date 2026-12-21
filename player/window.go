@@ -201,6 +201,15 @@ func (p *Player) closeWindow(r *world.Region, serverSide bool) {
 		serverSide = false
 	}
 	if was.menu != nil {
+		if was.menu.readOnly {
+			if r != nil && r.Dimension() != was.dim {
+				r = nil
+			}
+			if !was.menu.readOnlyShown {
+				serverSide = false
+			}
+			was.menu.readOnlyShown = false
+		}
 		was.menu.enderAllowed = nil
 		if was.menu == w.restore {
 			was.menu.viewer.CompareAndSwap(p, nil)

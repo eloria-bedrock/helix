@@ -110,9 +110,12 @@ type Menu struct {
 	// viewer is the player who has it open, nil for none.
 	viewer atomic.Pointer[Player]
 	// at is where its stand-ins are shown, the lead's first.
-	at           [2]cube.Pos
-	enderAllowed func(*Player) bool
-	enderRetries int32
+	at            [2]cube.Pos
+	enderAllowed  func(*Player) bool
+	enderRetries  int32
+	readOnly      bool
+	readOnlyShown bool
+	displayItems  map[int]int16
 }
 
 // NewMenu makes an empty menu of kind with title, shown at the top of its window (the
@@ -166,11 +169,27 @@ func (p *Player) OpenMenu(m *Menu) bool {
 	if r == nil {
 		return false
 	}
+	var at [2]cube.Pos
+	if m.readOnly {
+		if m.s != p.s || p.dead() || p.moving != nil || !p.abilities.Flag(AbilityOpenContainers) {
+			return false
+		}
+		var ok bool
+		at, ok = p.readOnlyMenuSpot(r)
+		if !ok {
+			return false
+		}
+	}
 	if !m.viewer.CompareAndSwap(nil, p) {
 		return false
 	}
 	p.restoreEnderStand(r)
-	m.at = p.menuSpot(r)
+	if m.readOnly {
+		m.readOnlyShown = false
+		m.at = at
+	} else {
+		m.at = p.menuSpot(r)
+	}
 	if !p.showStandIns(m) {
 		m.viewer.CompareAndSwap(p, nil)
 		return false
@@ -231,11 +250,18 @@ func (p *Player) tickMenu() {
 		p.tickEnderWindow()
 		return
 	}
+	if w.menu != nil && w.menu.readOnly && !p.readOnlyMenuReady() {
+		p.CloseWindow()
+		return
+	}
 	if w.menu == nil || w.menuOpenIn == 0 {
 		return
 	}
 	if w.menuOpenIn--; w.menuOpenIn > 0 {
 		return
+	}
+	if w.menu.readOnly {
+		w.menu.readOnlyShown = true
 	}
 	p.send(&packet.ContainerOpen{WindowID: w.id, ContainerType: w.window, ContainerPosition: blockPos(w.pos), ContainerEntityUniqueID: -1})
 	w.inv.sendAll(p, false)
@@ -249,7 +275,7 @@ func (p *Player) leaveMenu(r *world.Region, m *Menu) {
 		for i := range m.kind.halves() {
 			if _, ok := r.Block(m.at[i], 0); ok {
 				p.sendBlock(r, m.at[i])
-				if m.kind == menuEnderChest {
+				if m.kind == menuEnderChest || m.readOnly {
 					if be, ok := r.BlockEntity(m.at[i]); ok {
 						p.send(&packet.BlockActorData{Position: blockPos(m.at[i]), NBTData: be.NetworkData(m.at[i])})
 					}

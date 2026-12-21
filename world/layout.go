@@ -61,6 +61,11 @@ func (d *Dimension) runTick(r *Region) {
 		d.mu.Unlock()
 		return
 	}
+	if r.leased {
+		r.leaseMissed = true
+		d.mu.Unlock()
+		return
+	}
 	r.state = stateTicking
 	d.ticking++
 	d.mu.Unlock()
@@ -117,7 +122,13 @@ func (d *Dimension) runTick(r *Region) {
 // d.mu, with r not ticking.
 func (d *Dimension) maintain(r *Region) {
 	if near := d.neighbours(r, false); len(near) > 0 {
+		if anyLeased(near) {
+			return
+		}
 		if anyTicking(near) {
+			if anyLeased(d.neighbours(r, true)) {
+				return
+			}
 			r.state = stateParked
 			d.parked = append(d.parked, r)
 			return
@@ -310,7 +321,11 @@ func (r *Region) queueLoaded() {
 // Under d.mu.
 func (d *Dimension) wantedByParked(r *Region) bool {
 	for _, p := range d.parked {
-		if p != r && slices.Contains(d.neighbours(p, true), r) {
+		if p == r {
+			continue
+		}
+		near := d.neighbours(p, true)
+		if !anyLeased(near) && slices.Contains(near, r) {
 			return true
 		}
 	}
@@ -327,6 +342,9 @@ func (d *Dimension) settleParked() {
 				continue
 			}
 			near := d.neighbours(p, true)
+			if anyLeased(near) {
+				continue
+			}
 			if anyTicking(near) {
 				continue
 			}

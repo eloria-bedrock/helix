@@ -1,7 +1,11 @@
-github.com/THEBOSS9345/bedrock-skin-go v0.2.7 h1:YHrAcYeyfXwcYga+YcPERn1Vnb3gDRvy/Fezhfx3tvY=
-github.com/THEBOSS9345/bedrock-skin-go v0.2.7/go.mod h1:a+r5d52ukgPDuj4q5LxuD+OUeN3eeRLIq1lyGsrpddo=
 github.com/andreburgaud/crypt2go v1.8.0 h1:J73vGTb1P6XL69SSuumbKs0DWn3ulbl9L92ZXBjw6pc=
 github.com/andreburgaud/crypt2go v1.8.0/go.mod h1:L5nfShQ91W78hOWhUH2tlGRPO+POAPJAF5fKOLB9SXg=
+github.com/eloria-bedrock/helix-protocol v0.0.0-20261209084823-385a34c5b6e7 h1:FZUEytLloYk31jCgZQ3mcxtLJ4Ecc8VZVzwuFgEk74A=
+github.com/eloria-bedrock/helix-protocol v0.0.0-20261209084823-385a34c5b6e7/go.mod h1:HYQWtSizw4Alq6XuFyRd4jHm1OL8JjueHzXFHG+hO3M=
+github.com/eloria-bedrock/helix-world v0.0.0-20261220152443-40a65c399b98 h1:yi3q5dcrw2ojPzSH5lJtfnaMGOO35qFyypE7SVoieMs=
+github.com/eloria-bedrock/helix-world v0.0.0-20261220152443-40a65c399b98/go.mod h1:wMzrj6t7pyu3FxD36EZ3uNZETOS6Xs3vVuTbMSsdZns=
+github.com/eloria-bedrock/helix-worldgen v0.0.0-20261219155915-bfbfe004c541 h1:wnjU5AXVqYRzwX7KXEndOC2YMhGWnzNUCfVcfCIZux8=
+github.com/eloria-bedrock/helix-worldgen v0.0.0-20261219155915-bfbfe004c541/go.mod h1:4SoAOux131E9jc0dfQVNnq4s4G+fRdjDlCkV4taOMtQ=
 github.com/fogleman/fauxgl v0.0.0-20250110135958-abf826acbbbd h1:8bZGm26jDoW+JQ1ZPugRU0ADy5k45DRb42sOxEeufNo=
 github.com/fogleman/fauxgl v0.0.0-20250110135958-abf826acbbbd/go.mod h1:7f7F8EvO8MWvDx9sIoloOfZBCKzlWuZV/h3TjpXOO3k=
 github.com/fogleman/simplify v0.0.0-20170216171241-d32f302d5046 h1:n3RPbpwXSFT0G8FYslzMUBDO09Ix8/dlqzvUkcJm4Jk=
@@ -72,10 +76,8 @@ github.com/pion/webrtc/v4 v4.2.29 h1:uL1F7paed+teOlkBKaO2GO3H70paTa22FeJLy5iOG74
 github.com/pion/webrtc/v4 v4.2.29/go.mod h1:MP1ZQZocg9mRkfbmpQi8hxjehjWgTHgmO1w+mMSQwDM=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
-github.com/unnamed-things/helix-protocol v0.0.0-20261209084823-385a34c5b6e7 h1:b8avBz2ShbVvMoOo/IqB3ThZJnuMVlGro10jSsjwuHo=
-github.com/unnamed-things/helix-protocol v0.0.0-20261209084823-385a34c5b6e7/go.mod h1:HYQWtSizw4Alq6XuFyRd4jHm1OL8JjueHzXFHG+hO3M=
-github.com/unnamed-things/helix-worldgen v0.0.0-20261219155915-bfbfe004c541 h1:5nVj8SXqHeZRlggbdjamuVbmG7lt62au6Cg38lVxmJY=
-github.com/unnamed-things/helix-worldgen v0.0.0-20261219155915-bfbfe004c541/go.mod h1:4SoAOux131E9jc0dfQVNnq4s4G+fRdjDlCkV4taOMtQ=
+github.com/THEBOSS9345/bedrock-skin-go v0.2.7 h1:YHrAcYeyfXwcYga+YcPERn1Vnb3gDRvy/Fezhfx3tvY=
+github.com/THEBOSS9345/bedrock-skin-go v0.2.7/go.mod h1:a+r5d52ukgPDuj4q5LxuD+OUeN3eeRLIq1lyGsrpddo=
 github.com/wlynxg/anet v0.0.5 h1:J3VJGi1gvo0JwZ/P1/Yc/8p63SoW98B5dHkYDmpgvvU=
 github.com/wlynxg/anet v0.0.5/go.mod h1:eay5PRQr7fIVAMbTbchTnO9gG65Hg/uYGdc7mguHxoA=
 go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=

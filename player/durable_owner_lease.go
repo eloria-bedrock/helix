@@ -1,0 +1,187 @@
+package player
+
+import "sync"
+
+type durableOwnerEpoch struct {
+	account [16]byte
+	session uint64
+}
+
+type durableSaveToken struct {
+	owner durableOwnerEpoch
+}
+
+type durablePairState uint8
+
+const (
+	durablePairPending durablePairState = iota
+	durablePairRejected
+	durablePairCommitted
+	durablePairUnknown
+)
+
+type durablePairLease struct {
+	owners  [2]durableOwnerEpoch
+	phase   durablePairState
+	writing bool
+	ack     [2]bool
+}
+
+type durableOwnerState struct {
+	epoch     durableOwnerEpoch
+	saves     map[*durableSaveToken]struct{}
+	lease     *durablePairLease
+	failed    bool
+	closing   bool
+	chestSave *durableSaveToken
+	fenced    bool
+}
+
+type durableOwnerLanes struct {
+	mu     sync.Mutex
+	owners map[[16]byte]*durableOwnerState
+	wake   chan struct{}
+}
+
+func (g *durableOwnerLanes) bind(epoch durableOwnerEpoch) bool {
+	if epoch.account == ([16]byte{}) || epoch.session == 0 {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.owners[epoch.account] != nil {
+		return false
+	}
+	if g.owners == nil {
+		g.owners = make(map[[16]byte]*durableOwnerState)
+	}
+	g.owners[epoch.account] = &durableOwnerState{epoch: epoch}
+	return true
+}
+
+func (g *durableOwnerLanes) unbind(epoch durableOwnerEpoch) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	state := g.current(epoch)
+	if state == nil || state.lease != nil || len(state.saves) != 0 || state.failed {
+		return false
+	}
+	delete(g.owners, epoch.account)
+	return true
+}
+
+func (g *durableOwnerLanes) startSave(epoch durableOwnerEpoch) *durableSaveToken {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	state := g.current(epoch)
+	if state == nil || state.lease != nil || state.failed {
+		return nil
+	}
+	if state.saves == nil {
+		state.saves = make(map[*durableSaveToken]struct{})
+	}
+	token := &durableSaveToken{owner: epoch}
+	state.saves[token] = struct{}{}
+	return token
+}
+
+func (g *durableOwnerLanes) finishSave(token *durableSaveToken, durable bool) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if token == nil {
+		return false
+	}
+	state := g.current(token.owner)
+	if state == nil {
+		return false
+	}
+	if _, ok := state.saves[token]; !ok {
+		return false
+	}
+	delete(state.saves, token)
+	state.failed = state.failed || !durable
+	g.signal()
+	return true
+}
+
+func (g *durableOwnerLanes) reserve(owners [2]durableOwnerEpoch) *durablePairLease {
+	if owners[0].account == owners[1].account {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var states [2]*durableOwnerState
+	for i, epoch := range owners {
+		state := g.current(epoch)
+		if state == nil || state.failed || state.closing || state.lease != nil || len(state.saves) != 0 {
+			return nil
+		}
+		states[i] = state
+	}
+	lease := &durablePairLease{owners: owners}
+	for _, state := range states {
+		state.lease = lease
+	}
+	return lease
+}
+
+func (g *durableOwnerLanes) outcome(lease *durablePairLease, phase durablePairState) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.holds(lease) || lease.phase != durablePairPending ||
+		(phase != durablePairRejected && phase != durablePairCommitted && phase != durablePairUnknown) {
+		return false
+	}
+	lease.phase = phase
+	g.signal()
+	if phase == durablePairRejected {
+		g.release(lease)
+	}
+	return true
+}
+
+func (g *durableOwnerLanes) applied(lease *durablePairLease, epoch durableOwnerEpoch) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.holds(lease) || lease.phase != durablePairCommitted {
+		return false
+	}
+	for i, owner := range lease.owners {
+		if owner != epoch || lease.ack[i] {
+			continue
+		}
+		lease.ack[i] = true
+		if lease.ack[0] && lease.ack[1] {
+			g.release(lease)
+		}
+		return true
+	}
+	return false
+}
+
+func (g *durableOwnerLanes) current(epoch durableOwnerEpoch) *durableOwnerState {
+	state := g.owners[epoch.account]
+	if state == nil || state.epoch != epoch {
+		return nil
+	}
+	return state
+}
+
+func (g *durableOwnerLanes) holds(lease *durablePairLease) bool {
+	if lease == nil {
+		return false
+	}
+	for _, owner := range lease.owners {
+		if state := g.current(owner); state == nil || state.lease != lease {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *durableOwnerLanes) release(lease *durablePairLease) {
+	for _, owner := range lease.owners {
+		g.current(owner).lease = nil
+	}
+	g.signal()
+}

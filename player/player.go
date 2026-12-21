@@ -33,6 +33,7 @@ import (
 // anywhere), the entity in the world (owned by its region) and the profile
 // (server-wide facts, owned by the global owner).
 type Player struct {
+	certifiedOfferInventory *auditedOfferInventory
 	// fogs is the player's /fog stack, oldest first.
 	fogs []fogEntry
 	s    *Host
@@ -75,8 +76,10 @@ type Player struct {
 	ids    mcdb.PlayerIDs
 	// linkChunks are the chunks of containers whose items a request changed this tick, saved
 	// with the player at the end of it (linksave.go).
-	linkChunks []mcdb.ChunkPos
-	uniqueID   int64
+	linkChunks       []mcdb.ChunkPos
+	durableSaveEpoch durableOwnerEpoch
+	deferredAutoSave bool
+	uniqueID         int64
 	// index is the player's index (synched actor data 27), set when it goes on the list.
 	index int32
 	// mapIndex numbers the maps the player makes, BDS's map_name_index. Not saved yet.

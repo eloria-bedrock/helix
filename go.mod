@@ -49,6 +49,8 @@ require (
 	golang.org/x/time v0.14.0 // indirect
 )
 
-replace github.com/helix-bedrock/protocol => github.com/unnamed-things/helix-protocol v0.0.0-20261209084823-385a34c5b6e7
+replace github.com/helix-bedrock/protocol => github.com/eloria-bedrock/helix-protocol v0.0.0-20261209084823-385a34c5b6e7
 
-replace github.com/helix-bedrock/worldgen => github.com/unnamed-things/helix-worldgen v0.0.0-20261219155915-bfbfe004c541
+replace github.com/helix-bedrock/worldgen => github.com/eloria-bedrock/helix-worldgen v0.0.0-20261219155915-bfbfe004c541
+
+replace github.com/helix-bedrock/world => github.com/eloria-bedrock/helix-world v0.0.0-20261220152443-40a65c399b98

@@ -101,9 +101,11 @@ type Level struct {
 
 // HostConfig is what the server gives the players.
 type HostConfig struct {
-	Log       *slog.Logger
-	Registry  *registry.Registry
-	Overworld *world.Dimension
+	TradeAudit         *world.TradeSaveAudit
+	TradeBaselineRound func() uint64
+	Log                *slog.Logger
+	Registry           *registry.Registry
+	Overworld          *world.Dimension
 	// Nether and End are the other two dimensions; nil leaves them closed.
 	Nether, End *world.Dimension
 	// Extra are more overworld-like dimensions by the DimensionId players in them are saved
@@ -185,8 +187,11 @@ type Host struct {
 	farm          *farm.Ticker
 	onEnterEnd    func()
 	// endLand is HostConfig.EndLand.
-	endLand     func(chunkX, chunkZ int32) bool
-	playerStore mcdb.PlayerStore
+	endLand            func(chunkX, chunkZ int32) bool
+	playerStore        mcdb.PlayerStore
+	tradeAudit         *world.TradeSaveAudit
+	tradeBaselineRound func() uint64
+	durableOwners      *durableOwnerLanes
 	// held moves big contents of items to disk; nil without HostConfig.Items.
 	held         *heldWriter
 	level        Level
@@ -312,38 +317,43 @@ func NewHost(conf HostConfig, setup *Setup) (*Host, error) {
 		onPanic:  conf.OnPanic,
 		onTick:   conf.OnTick,
 
-		onPlayerPanic: conf.OnPlayerPanic,
-		reg:           conf.Registry,
-		overworld:     conf.Overworld,
-		nether:        conf.Nether,
-		end:           conf.End,
-		extra:         conf.Extra,
-		firstSpawn:    conf.FirstSpawn,
-		portals:       conf.Portals,
-		onEnterEnd:    conf.OnEnterEnd,
-		endLand:       conf.EndLand,
-		playerStore:   conf.Store,
-		level:         conf.Level,
-		viewDistance:  conf.ViewDistance,
-		maxPlayers:    conf.MaxPlayers,
-		redstone:      conf.Redstone,
-		farm:          conf.Farm,
-		fire:          conf.Fire,
-		liquids:       conf.Liquids,
-		handlers:      setup.freeze(),
-		commands:      setup.h.commands,
-		game:          g,
-		connections:   t.connections,
-		attach:        t.attach,
-		sculk:         newSculkBlocks(conf.Registry.Blocks),
-		chests:        t.chests,
-		coppers:       copper.NewTable(conf.Registry.Blocks),
-		furnaces:      t.furnaces,
-		discs:         t.discs,
-		drops:         t.drops,
-		entityLoot:    t.entityLoot,
-		foods:         foodTable(conf.Registry.Items),
-		operators:     conf.Operators,
+		onPlayerPanic:      conf.OnPlayerPanic,
+		reg:                conf.Registry,
+		overworld:          conf.Overworld,
+		nether:             conf.Nether,
+		end:                conf.End,
+		extra:              conf.Extra,
+		firstSpawn:         conf.FirstSpawn,
+		portals:            conf.Portals,
+		onEnterEnd:         conf.OnEnterEnd,
+		endLand:            conf.EndLand,
+		playerStore:        conf.Store,
+		tradeAudit:         conf.TradeAudit,
+		tradeBaselineRound: conf.TradeBaselineRound,
+		level:              conf.Level,
+		viewDistance:       conf.ViewDistance,
+		maxPlayers:         conf.MaxPlayers,
+		redstone:           conf.Redstone,
+		farm:               conf.Farm,
+		fire:               conf.Fire,
+		liquids:            conf.Liquids,
+		handlers:           setup.freeze(),
+		commands:           setup.h.commands,
+		game:               g,
+		connections:        t.connections,
+		attach:             t.attach,
+		sculk:              newSculkBlocks(conf.Registry.Blocks),
+		chests:             t.chests,
+		coppers:            copper.NewTable(conf.Registry.Blocks),
+		furnaces:           t.furnaces,
+		discs:              t.discs,
+		drops:              t.drops,
+		entityLoot:         t.entityLoot,
+		foods:              foodTable(conf.Registry.Items),
+		operators:          conf.Operators,
+	}
+	if h.TradeBaselineReady() {
+		h.durableOwners = &durableOwnerLanes{}
 	}
 	h.mobFoods = mobFoodTable(h.foods)
 	if h.mapPalette, err = loadMapPalette(conf.Registry); err != nil {
@@ -469,7 +479,12 @@ func (h *Host) run(p *Player, changed func()) {
 	defer h.playerDone()
 	h.playOne(p)
 	p.left.Store(true)
-	h.global.call(func() { h.global.leave(p) })
+	h.global.call(func() {
+		if g := p.saveLanes(); g != nil {
+			g.unbind(p.durableSaveEpoch)
+		}
+		h.global.leave(p)
+	})
 	if err := p.conn.Close(); err != nil && !isClosed(err) {
 		h.log.Debug("close connection", "name", p.name, "err", err)
 	}
@@ -491,6 +506,7 @@ func (p *Player) guard() {
 	if v == nil {
 		return
 	}
+	p.s.recordTradeAuditFailure()
 	stack := debug.Stack()
 	if p.s.onPlayerPanic != nil && p.s.onPlayerPanic(p, v, stack) {
 		p.s.panicked(v, stack)
@@ -522,6 +538,9 @@ func (h *Host) admit(p *Player) (dup, full bool) {
 	_, dup = h.global.players[p.uuid]
 	full = len(h.global.players) >= h.maxPlayers
 	if !dup && !full {
+		if !h.bindDurableOwner(p) {
+			return true, false
+		}
 		h.global.add(p)
 	}
 	return dup, full

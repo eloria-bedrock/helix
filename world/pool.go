@@ -70,8 +70,9 @@ type chain struct {
 }
 
 type poolJob struct {
-	fn   func()
-	prio priority
+	chest *chestColumnBatch
+	fn    func()
+	prio  priority
 }
 
 type fifoEntry struct {
@@ -209,6 +210,10 @@ func (p *pool) run() {
 		job := c.jobs[0]
 		c.jobs[0] = poolJob{}
 		c.jobs = c.jobs[1:]
+		if job.chest != nil {
+			p.arriveChestColumn(c, job.chest)
+			continue
+		}
 		p.mu.Unlock()
 		job.fn()
 		p.mu.Lock()

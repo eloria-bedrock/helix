@@ -65,6 +65,11 @@ func handleInventoryTransaction(p *Player, pk *packet.InventoryTransaction) {
 	defer p.keepLegacySlots(pk)
 	switch d := pk.TransactionData.(type) {
 	case *protocol.NormalTransactionData:
+		if m := p.window.menu; m != nil && m.readOnly {
+			p.refreshItems()
+			p.flush()
+			return
+		}
 		p.handleNormalTransaction(pk.Actions)
 	case *protocol.UseItemOnEntityTransactionData:
 		p.handleUseOnEntity(d)

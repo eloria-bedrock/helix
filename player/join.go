@@ -203,16 +203,20 @@ func (p *Player) enterWorld(spawn mgl32.Vec3, rot world.Rotation) {
 // leaveWorld takes the player's entity and viewer out of the world and saves the player
 // where its region last had it, or at fallback if the region does not answer in time.
 func (p *Player) leaveWorld(fallback lastPlace) {
-	if p.s.handlers.leave != nil {
+	save := true
+	if g := p.saveLanes(); g != nil {
+		save = g.drainForLeave(p.durableSaveEpoch, p.s.shutdown)
+	}
+	if save && p.s.handlers.leave != nil {
 		p.leaving.Store(true)
 		defer func() { p.currentViewer().Close() }()
 		select {
 		case at := <-p.removed:
-			p.save(at.pos, at.rot)
+			p.saveAfterRemoval(at)
 		case <-p.s.shutdown:
 			select {
 			case at := <-p.removed:
-				p.save(at.pos, at.rot)
+				p.saveAfterRemoval(at)
 			case <-time.After(removeWait):
 				p.s.log.Warn("player region did not finish before shutdown; keeping last save", "name", p.name)
 			}
@@ -220,13 +224,17 @@ func (p *Player) leaveWorld(fallback lastPlace) {
 		return
 	}
 	at := fallback
+	removed := false
 	p.entity.Remove()
 	select {
 	case at = <-p.removed:
+		removed = true
 	case <-time.After(removeWait):
-		p.s.log.Warn("player entity not removed in time; saving the last position read", "name", p.name)
+		p.s.log.Warn("player entity not removed in time", "name", p.name)
 	}
-	p.save(at.pos, at.rot)
+	if save && (removed || p.saveLanes() == nil) {
+		p.saveAfterRemoval(at)
+	}
 	p.currentViewer().Close()
 }
 

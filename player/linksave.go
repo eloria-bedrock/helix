@@ -41,6 +41,10 @@ func (p *Player) linkChunk(pos mcdb.ChunkPos) {
 // region does not hold any more is left to its own save, and the player saved at once. Runs:
 // the player's region, at the end of its input.
 func (p *Player) saveLinked() {
+	if g := p.saveLanes(); g != nil {
+		p.saveOwnedLinks(g)
+		return
+	}
 	if len(p.linkChunks) == 0 {
 		return
 	}

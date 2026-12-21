@@ -14,6 +14,7 @@ import (
 func (p *Player) load() (pos mgl32.Vec3, rot world.Rotation, ok bool) {
 	data, found, err := p.s.playerStore.LoadPlayer(p.ids)
 	if err != nil {
+		p.s.recordTradeAuditFailure()
 		p.s.log.Error("load player", "name", p.name, "err", err)
 		return pos, rot, false
 	}
@@ -57,6 +58,7 @@ func (p *Player) load() (pos mgl32.Vec3, rot world.Rotation, ok bool) {
 	if r, isList := floats(data[nbtkey.Rotation]); isList && len(r) == 2 {
 		rot = world.Rotation{Yaw: r[0], Pitch: r[1], HeadYaw: r[0]}
 	}
+	p.observeCertifiedTradeInventory(data)
 	if v, isList := floats(data[nbtkey.Pos]); isList && len(v) == 3 {
 		return mgl32.Vec3{v[0], v[1], v[2]}, rot, true
 	}
@@ -91,24 +93,39 @@ func (p *Player) autoSave() {
 		return
 	}
 	r := p.entity.Region()
-	if r == nil || (uint64(r.CurrentTick())+p.runtimeID)%world.DefaultAutoSaveTicks != 0 { //nolint:gosec // ticks are never negative
+	if r == nil || (!p.deferredAutoSave && (uint64(r.CurrentTick())+p.runtimeID)%world.DefaultAutoSaveTicks != 0) { //nolint:gosec // ticks are never negative
 		return
 	}
-	p.save(p.entity.Position(), p.entity.Rotation())
+	p.deferredAutoSave = !p.save(p.entity.Position(), p.entity.Rotation())
 }
 
 // save writes the player back where BDS keeps players, from the state the
 // entity had when it was removed. The saved Pos is the eye position, as
 // the client reports it and StartGame takes it.
-func (p *Player) save(pos mgl32.Vec3, rot world.Rotation) {
+func (p *Player) save(pos mgl32.Vec3, rot world.Rotation) bool {
+	g := p.saveLanes()
+	var token *durableSaveToken
+	if g != nil {
+		token = g.startOrdinarySave(p.durableSaveEpoch)
+		if token == nil {
+			return false
+		}
+	}
 	data := p.saved
 	if data == nil {
 		data = map[string]any{}
 	}
+	p.certifiedOfferInventory = nil
 	p.fillSaveData(data, pos, rot)
-	if err := p.s.playerStore.StorePlayer(p.ids, data); err != nil {
+	err := p.s.playerStore.StorePlayer(p.ids, data)
+	if g != nil {
+		g.finishSave(token, err == nil)
+	}
+	if err != nil {
+		p.s.recordTradeAuditFailure()
 		p.s.log.Error("save player", "name", p.name, "err", err)
 	}
+	return true
 }
 
 // saveCopy is the player's saved data as save writes it, in a map of its own, for a save

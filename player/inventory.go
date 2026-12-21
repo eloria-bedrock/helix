@@ -171,6 +171,9 @@ func (inv *Inventory) SetItem(slot int, s ItemStack) bool {
 	if cur == nil {
 		return false
 	}
+	if h, ok := inv.holder.(menuHolder); ok && h.m.readOnly {
+		delete(h.m.displayItems, slot)
+	}
 	*cur = inv.s.freshStack(s)
 	inv.changed(slot)
 	return true
@@ -178,6 +181,9 @@ func (inv *Inventory) SetItem(slot int, s ItemStack) bool {
 
 // changed saves a slot that changed and shows it to everyone looking.
 func (inv *Inventory) changed(slot int) {
+	if inv.owner != nil && inv.kind == ContainerInventory {
+		inv.owner.invalidateCertifiedTradeSlot(slot)
+	}
 	inv.holder.inventoryChanged(slot)
 	if inv.owner != nil && inv.kind.own() {
 		// A storage item put in gets its ID before the slot is sent.
@@ -298,6 +304,9 @@ func (inv *Inventory) windowFor(p *Player) (uint32, bool) {
 	if inv.kind.own() {
 		return inv.window, inv.owner == p
 	}
+	if h, ok := inv.holder.(menuHolder); ok && h.m.readOnly && (h.m.Viewer() != p || !h.m.readOnlyShown) {
+		return 0, false
+	}
 	return uint32(p.window.id), p.window.open && p.window.inv == inv && !p.window.pendingEnderMenu()
 }
 
@@ -326,7 +335,11 @@ func (inv *Inventory) sendSlots(p *Player, slots []int, now bool) {
 	}
 	items = inv.viewFor(p, slots, items)
 	for i, slot := range slots {
-		p.send(slotPacket(inv.s.reg, window, slot, items[i], inv.kind.own()))
+		pk := slotPacket(inv.s.reg, window, slot, items[i], inv.kind.own())
+		if display, ok := inv.displayItemFor(p, slot); ok {
+			pk.NewItem = display
+		}
+		p.send(pk)
 	}
 	if storage && !inv.kind.own() {
 		p.syncStorage()
@@ -354,7 +367,15 @@ func (inv *Inventory) sendAll(p *Player, now bool) {
 		}
 		items = inv.viewFor(p, slots, items)
 	}
-	p.send(contentPacket(inv.s.reg, window, items, inv.kind.own()))
+	pk := contentPacket(inv.s.reg, window, items, inv.kind.own())
+	if h, ok := inv.holder.(menuHolder); ok && h.m.readOnly {
+		for slot := range h.m.displayItems {
+			if display, ok := inv.displayItemFor(p, slot); ok {
+				pk.Content[slot] = display
+			}
+		}
+	}
+	p.send(pk)
 	if storage && !inv.kind.own() {
 		p.syncStorage()
 	}
@@ -395,12 +416,12 @@ func (s *Host) callView(view func(e *InventoryViewEvent), e *InventoryViewEvent)
 
 // slotPacket is one slot as the client gets it; own says the slot is the player's own,
 // whose books keep their pages.
-func slotPacket(reg *registry.Registry, window uint32, slot int, s ItemStack, own bool) packet.Packet {
+func slotPacket(reg *registry.Registry, window uint32, slot int, s ItemStack, own bool) *packet.InventorySlot {
 	return &packet.InventorySlot{WindowID: window, Slot: uint32(slot), NewItem: s.networkAs(reg, own)} //nolint:gosec // slots are small
 }
 
 // contentPacket is a whole window's slots as the client gets them.
-func contentPacket(reg *registry.Registry, window uint32, items []ItemStack, own bool) packet.Packet {
+func contentPacket(reg *registry.Registry, window uint32, items []ItemStack, own bool) *packet.InventoryContent {
 	content := make([]protocol.ItemInstance, len(items))
 	for i, s := range items {
 		content[i] = s.networkAs(reg, own)

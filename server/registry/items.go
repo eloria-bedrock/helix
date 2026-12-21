@@ -13,6 +13,7 @@ import (
 // ItemType is an item as the client learns it at join, plus the facts the
 // server keeps about it.
 type ItemType struct {
+	display bool
 	// Name is the namespaced name, such as "minecraft:stick".
 	Name string
 	// ID is the network ID. Vanilla items keep BDS's; 0 asks Freeze to
@@ -77,6 +78,9 @@ func (s *Setup) RegisterItem(t ItemType) error {
 		return fmt.Errorf("registry: item %q: name needs a namespace", t.Name)
 	}
 	if old, ok := s.s.items[t.Name]; ok {
+		if old.display || t.display {
+			return fmt.Errorf("registry: item %s already registered", t.Name)
+		}
 		s.log.Info("item replaced", "item", t.Name, "by", s.owner, "was", s.s.itemOwners[t.Name])
 		if t.ID == 0 {
 			t.ID = old.ID
@@ -90,6 +94,18 @@ func (s *Setup) RegisterItem(t ItemType) error {
 	return nil
 }
 
+func (s *Setup) RegisterDisplayItem(t ItemType) error {
+	if s.s.frozen {
+		return ErrFrozen
+	}
+	namespace, name, ok := strings.Cut(t.Name, ":")
+	if !ok || namespace == "" || namespace == "minecraft" || name == "" || t.ID != 0 || !t.ComponentBased {
+		return fmt.Errorf("registry: invalid display item %q", t.Name)
+	}
+	t = ItemType{Name: t.Name, Version: t.Version, ComponentBased: true, Components: t.Components, display: true}
+	return s.RegisterItem(t)
+}
+
 // DeleteItem removes an item type from the whole server: clients are not
 // told about it. What happens to saved stacks of it is decided with item
 // stacks.
@@ -97,7 +113,7 @@ func (s *Setup) DeleteItem(name string) error {
 	if s.s.frozen {
 		return ErrFrozen
 	}
-	if _, ok := s.s.items[name]; !ok {
+	if t, ok := s.s.items[name]; !ok || t.display {
 		return fmt.Errorf("registry: delete item %s: not registered", name)
 	}
 	delete(s.s.items, name)
@@ -110,17 +126,21 @@ func (s *Setup) DeleteItem(name string) error {
 // in BDS's order). Its methods are safe for use by many goroutines at
 // once.
 type Items struct {
-	types  []ItemType
-	byName map[string]int
-	byID   map[int16]int
-	pk     *packet.ItemRegistry
+	types        []ItemType
+	byName       map[string]int
+	byID         map[int16]int
+	pk           *packet.ItemRegistry
+	displayIDs   map[int16]bool
+	displayNames map[string]int16
 }
 
 // freezeItems builds the item table. Items without an ID get the next
 // free one above every ID in use; BDS's own rule for data-driven items
 // is not known yet.
 func (s *Setup) freezeItems() (*Items, error) {
-	it := &Items{byName: map[string]int{}, byID: map[int16]int{}}
+	it := &Items{byName: map[string]int{}, byID: map[int16]int{}, displayIDs: map[int16]bool{}, displayNames: map[string]int16{}}
+	used := make(map[int16]string, len(s.s.items))
+	entries := make([]protocol.ItemEntry, 0, len(s.s.items))
 	var next int16 = 1
 	for _, name := range s.s.itemOrder {
 		if t, ok := s.s.items[name]; ok && t.ID >= next {
@@ -138,10 +158,17 @@ func (s *Setup) freezeItems() (*Items, error) {
 			}
 			t.ID, next = next, next+1
 		}
-		if other, dup := it.byID[t.ID]; dup {
-			return nil, fmt.Errorf("registry: freeze: items %s and %s share ID %d", it.types[other].Name, name, t.ID)
+		if other, dup := used[t.ID]; dup {
+			return nil, fmt.Errorf("registry: freeze: items %s and %s share ID %d", other, name, t.ID)
 		}
+		used[t.ID] = name
 		t.Components = maps.Clone(t.Components)
+		entries = append(entries, protocol.ItemEntry{Name: t.Name, RuntimeID: t.ID, ComponentBased: t.ComponentBased, Version: t.Version, Data: t.Components})
+		if t.display {
+			it.displayIDs[t.ID] = true
+			it.displayNames[name] = t.ID
+			continue
+		}
 		t.Tags = slices.Clone(t.Tags)
 		it.byID[t.ID] = len(it.types)
 		it.byName[name] = len(it.types)
@@ -149,10 +176,6 @@ func (s *Setup) freezeItems() (*Items, error) {
 	}
 	// The client learns every item from this one packet; it is built once
 	// and the same value goes to every player.
-	entries := make([]protocol.ItemEntry, len(it.types))
-	for i, t := range it.types {
-		entries[i] = protocol.ItemEntry{Name: t.Name, RuntimeID: t.ID, ComponentBased: t.ComponentBased, Version: t.Version, Data: t.Components}
-	}
 	it.pk = &packet.ItemRegistry{Items: entries}
 	return it, nil
 }
@@ -188,3 +211,8 @@ func (it *Items) ByID(id int16) (ItemType, bool) {
 // RegistryPacket returns the ItemRegistry packet every joining player
 // gets. It is shared: do not change it.
 func (it *Items) RegistryPacket() *packet.ItemRegistry { return it.pk }
+
+func (it *Items) DisplayID(name string) (int16, bool) {
+	id, ok := it.displayNames[name]
+	return id, ok
+}

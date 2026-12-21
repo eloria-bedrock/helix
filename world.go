@@ -43,6 +43,7 @@ import (
 // field is optional: by default both live in the world folder, in Helix's
 // own format (world/hx), which converts to and from BDS's without loss.
 type StorageConfig struct {
+	TradeAudit *TradeAuditConfig
 	// World replaces the default world store (chunks and level keys)
 	// completely. level.dat is still kept in the world folder.
 	World mcdb.WorldStore
@@ -81,6 +82,9 @@ func (s *Server) openWorld() error {
 	}
 	ldat.Generator = gt.Level
 	s.useStores(db)
+	if err := s.beginTradeAudit(db); err != nil {
+		return errors.Join(err, db.Close())
+	}
 	// BDS never saves a count of 0: it starts at -1 and goes down. A Helix world made before
 	// Helix kept the count has 0, and its players saved small IDs, which -1 stays clear of.
 	if ldat.WorldStartCount == 0 {
@@ -212,6 +216,9 @@ func (s *Server) worldType(level int32, isNew bool) (string, generator.Type, err
 // openOverworld starts the overworld with the world type's generator.
 func (s *Server) openOverworld(typeName string, gt generator.Type, seed int64, flatLayers string, randomTickSpeed int32, doFireTick, isNew bool) error {
 	conf := world.DefaultConfig()
+	if s.tradeAudit != nil {
+		conf.TradeAudit = &s.tradeAudit.audit
+	}
 	conf.Log, conf.Dim, conf.Store = s.log.With("part", "world"), mcdb.Overworld, s.worldStore
 	conf.Blocks, conf.Biomes, conf.SimulationDistance = s.reg.Blocks, s.reg.Biomes, s.conf.TickDistance
 	conf.EntityViewRadius2 = s.conf.EntityViewRadius2

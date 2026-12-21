@@ -37,9 +37,11 @@ const (
 // MergeDistance sections of each other and split when their sections no
 // longer touch, between ticks only.
 type Region struct {
-	d   *Dimension
-	id  uint64
-	seq uint64
+	d           *Dimension
+	id          uint64
+	seq         uint64
+	leased      bool
+	leaseMissed bool
 	// ticking is set while the region's tick runs, for owner checks.
 	ticking atomic.Bool
 	// gate is the region's place in the world's ticks while they are frozen, stepped or
@@ -842,6 +844,9 @@ func (r *Region) save(c *Chunk, ticks, force bool) {
 			return
 		}
 	}
+	if r.d.conf.TradeAudit != nil && c.discard && (c.dirty || c.ticksDirty || c.savedLive || r.holdsSaved(c.pos)) {
+		r.d.failTradeAudit()
+	}
 	if c.discard || !c.dirty && (!ticks || !c.ticksDirty && !c.savedLive && !r.holdsSaved(c.pos)) {
 		return
 	}
@@ -849,12 +854,17 @@ func (r *Region) save(c *Chunk, ticks, force bool) {
 	if force {
 		prio = prioSave
 	}
-	r.saveSnapshot(c, prio, nil)
+	r.saveSnapshot(c, prio, nil, nil)
+}
+
+type linkedSaveResult struct {
+	store mcdb.LinkedStore
+	done  chan error
 }
 
 // saveSnapshot takes a copy of the chunk as it is now and stores it on the chunk's worker,
 // with players' data in the same commit when there are any and the store can.
-func (r *Region) saveSnapshot(c *Chunk, prio priority, players []mcdb.LinkedPlayer) {
+func (r *Region) saveSnapshot(c *Chunk, prio priority, players []mcdb.LinkedPlayer, result *linkedSaveResult) {
 	// Block entities change only with a change that marks the chunk dirty; a save for
 	// entities or tick queues alone keeps the stored ones instead of encoding them again.
 	keepBlockEntities := !c.dirty
@@ -871,12 +881,27 @@ func (r *Region) saveSnapshot(c *Chunk, prio priority, players []mcdb.LinkedPlay
 	snap.RandomTicks, snap.RandomTick = c.randomTicks.save(), c.randomTicks.clock
 	c.saving.Add(1)
 	d.pool.do(pos, prio, func() {
-		defer c.saving.Add(-1)
+		var err error
+		var completed bool
+		defer func() {
+			c.saving.Add(-1)
+			if result != nil && completed {
+				result.done <- err
+				close(result.done)
+			}
+		}()
 		start := time.Now()
-		if err := d.storeSnapshot(pos, &snap, players); err != nil {
+		if result == nil {
+			err = d.storeSnapshot(pos, &snap, players)
+		} else {
+			err = result.store.StoreLinked(pos, d.conf.Dim, &snap, players)
+		}
+		if err != nil {
+			d.failTradeAudit()
 			d.log.Error("save chunk", "pos", pos, "err", err)
 		}
 		c.saveCost.Store(int64(time.Since(start)))
+		completed = true
 	})
 }
 
@@ -889,6 +914,7 @@ func (d *Dimension) storeSnapshot(pos mcdb.ChunkPos, snap *chunk.Column, players
 	if ls, ok := d.conf.Store.(mcdb.LinkedStore); ok {
 		return ls.StoreLinked(pos, d.conf.Dim, snap, players)
 	}
+	d.failTradeAudit()
 	if err := d.conf.Store.StoreColumn(pos, d.conf.Dim, snap); err != nil {
 		return err
 	}
@@ -913,8 +939,25 @@ func (r *Region) SaveLinked(pos mcdb.ChunkPos, players []mcdb.LinkedPlayer) bool
 	if c == nil || c.discard {
 		return false
 	}
-	r.saveSnapshot(c, prioSave, players)
+	r.saveSnapshot(c, prioSave, players, nil)
 	return true
+}
+
+// SaveLinkedResult queues a linked save only when the region holds the chunk and the
+// backend can store the column and players together. Accepted saves send exactly one
+// result after storage returns; a non-nil error does not prove rollback. Runs: the region.
+func (r *Region) SaveLinkedResult(pos mcdb.ChunkPos, players []mcdb.LinkedPlayer) (<-chan error, bool) {
+	c := r.chunks[pos]
+	if c == nil || c.discard || len(players) == 0 {
+		return nil, false
+	}
+	store, ok := r.d.conf.Store.(mcdb.LinkedStore)
+	if !ok {
+		return nil, false
+	}
+	result := &linkedSaveResult{store: store, done: make(chan error, 1)}
+	r.saveSnapshot(c, prioSave, players, result)
+	return result.done, true
 }
 
 // saveDelay is how many ticks c, just saved, waits before the next save: the set

@@ -334,6 +334,7 @@ func (p *Player) Give(s ItemStack) ItemStack {
 
 // sendSlot sends an inventory slot as the server has it.
 func (p *Player) sendSlot(i int) {
+	p.invalidateCertifiedTradeSlot(i)
 	// A storage item put in gets its ID before the slot is sent.
 	p.syncStorageIDs()
 	p.Inventory().sendSlot(p, i, false)

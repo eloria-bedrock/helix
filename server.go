@@ -280,6 +280,7 @@ type Server struct {
 	redstone *circuit.Settings
 
 	db          *hxdb.DB
+	tradeAudit  *tradeAuditRun
 	worldStore  mcdb.WorldStore
 	playerStore mcdb.PlayerStore
 	level       player.Level
@@ -399,6 +400,7 @@ func (s *Server) SetRedstone(c circuit.Config) { s.redstone.Set(c) }
 // cancelled or a transport fails to open. It closes every connection, then
 // saves and closes the world, before it returns.
 func (s *Server) Run(ctx context.Context) (err error) {
+	defer s.finishTradeAudit(ctx, &err)
 	defer s.runDone(&err)
 	if err := s.openWorld(); err != nil {
 		_ = s.listener.Close()
@@ -437,6 +439,9 @@ func (s *Server) Run(ctx context.Context) (err error) {
 	})
 	defer stop()
 	s.accept(host)
+	if s.tradeAudit != nil && ctx.Err() != nil {
+		s.tradeAudit.draining = true
+	}
 	return nil
 }
 
@@ -489,31 +494,37 @@ func (f structureFolder) Open(name string) (fs.File, error) {
 // newHost makes the player Host over the open world and hooks it to the server's
 // systems.
 func (s *Server) newHost() (*player.Host, error) {
+	var audit *world.TradeSaveAudit
+	if s.tradeAudit != nil {
+		audit = &s.tradeAudit.audit
+	}
 	host, err := player.NewHost(player.HostConfig{
-		Log:          s.log.With("part", "players"),
-		Registry:     s.reg,
-		Overworld:    s.overworld,
-		Nether:       s.nether,
-		End:          s.end,
-		Extra:        s.extra,
-		FirstSpawn:   s.conf.FirstSpawn,
-		Portals:      s.portals,
-		OnEnterEnd:   s.enterEnd,
-		EndLand:      s.endLand(),
-		Store:        s.playerStore,
-		WorldStore:   s.worldStore,
-		Level:        s.level,
-		ViewDistance: s.conf.ViewDistance,
-		MaxPlayers:   s.conf.MaxPlayers,
-		Redstone:     s.redstone,
-		Farm:         s.farm,
-		Fire:         s.fire,
-		Liquids:      s.liquids,
-		OnPanic:      s.panicked,
-		OnTick:       s.plugins.scheduler.Tick,
-		Items:        s.itemContents(),
-		TracePackets: s.conf.TracePackets,
-		Operators:    s.operators,
+		Log:                s.log.With("part", "players"),
+		Registry:           s.reg,
+		Overworld:          s.overworld,
+		Nether:             s.nether,
+		End:                s.end,
+		Extra:              s.extra,
+		FirstSpawn:         s.conf.FirstSpawn,
+		Portals:            s.portals,
+		OnEnterEnd:         s.enterEnd,
+		EndLand:            s.endLand(),
+		Store:              s.playerStore,
+		TradeAudit:         audit,
+		TradeBaselineRound: s.tradeAudit.authorizedRound,
+		WorldStore:         s.worldStore,
+		Level:              s.level,
+		ViewDistance:       s.conf.ViewDistance,
+		MaxPlayers:         s.conf.MaxPlayers,
+		Redstone:           s.redstone,
+		Farm:               s.farm,
+		Fire:               s.fire,
+		Liquids:            s.liquids,
+		OnPanic:            s.panicked,
+		OnTick:             s.plugins.scheduler.Tick,
+		Items:              s.itemContents(),
+		TracePackets:       s.conf.TracePackets,
+		Operators:          s.operators,
 	}, s.setup)
 	if err != nil {
 		return nil, err

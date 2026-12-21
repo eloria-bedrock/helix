@@ -3,6 +3,7 @@ package registry
 import (
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -101,6 +102,11 @@ func (s *Setup) Freeze() (*Registry, error) {
 	creative, crafting := s.s.creative, s.s.crafting
 	if creative == nil {
 		creative = &packet.CreativeContent{}
+	}
+	for _, item := range creative.Items {
+		if item.Item.NetworkID <= math.MaxInt16 && item.Item.NetworkID > 0 && it.displayIDs[int16(item.Item.NetworkID)] {
+			return nil, fmt.Errorf("registry: display item %d cannot be in creative", item.Item.NetworkID)
+		}
 	}
 	if crafting == nil {
 		crafting = &packet.CraftingData{ClearRecipes: true}
