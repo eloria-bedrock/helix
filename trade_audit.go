@@ -16,6 +16,7 @@ import (
 )
 
 type TradeAuditConfig struct {
+	Automatic  bool
 	PriorRound uint64
 }
 
@@ -39,10 +40,15 @@ func (s *Server) beginTradeAudit(db *hxdb.DB) error {
 	if s.worldStore != db || s.playerStore != db {
 		return errors.New("helix: trade audit requires native HxDB for both world and players")
 	}
+	if conf.Automatic && conf.PriorRound != 0 {
+		return errors.New("helix: automatic and explicit trade rounds are mutually exclusive")
+	}
 	if conf.PriorRound != 0 && !s.conf.OnlineMode {
 		return errors.New("helix: exchange requires authenticated online mode")
 	}
-	run, err := openTradeAudit(db, *conf)
+	mode := *conf
+	mode.Automatic = mode.Automatic && s.conf.OnlineMode
+	run, err := openTradeAudit(db, mode)
 	if err == nil {
 		s.tradeAudit = run
 	}
@@ -62,23 +68,21 @@ func openTradeAudit(db *hxdb.DB, conf TradeAuditConfig) (*tradeAuditRun, error) 
 		return nil, err
 	}
 	r := &tradeAuditRun{db: db, epoch: epoch, seal: filepath.Join(dir, tradeAuditSealName)}
-	if conf.PriorRound != 0 {
-		previous, err := db.LoadLevel(tradeAuditEpochKey)
-		if err != nil && !errors.Is(err, mcdb.ErrNotFound) {
-			return nil, err
-		}
-		if id, err := uuid.FromBytes(previous); err == nil && id != uuid.Nil && conf.PriorRound == db.World().Store().Round() {
-			matches, err := matchTradeAuditSeal(r.seal, id, conf.PriorRound)
-			if err != nil {
+	if conf.Automatic && conf.PriorRound != 0 {
+		return nil, errors.New("helix: automatic and explicit trade rounds are mutually exclusive")
+	}
+	if conf.Automatic || conf.PriorRound != 0 {
+		prior, err := latestTradeAuditRound(db, r.seal)
+		if err != nil {
+			if !conf.Automatic {
 				return nil, err
 			}
-			if matches {
-				r.baseline = conf.PriorRound
-			}
+			r.audit.Fail()
 		}
-		if r.baseline == 0 {
+		if conf.PriorRound != 0 && prior != conf.PriorRound {
 			return nil, errors.New("helix: requested trade round is not the latest clean audited cutoff")
 		}
+		r.baseline = prior
 	}
 	// Invalidate the prior seal durably before admitting any new player or mutating the world.
 	if err = db.StoreLevel(tradeAuditEpochKey, epoch[:]); err != nil {
@@ -88,6 +92,26 @@ func openTradeAudit(db *hxdb.DB, conf TradeAuditConfig) (*tradeAuditRun, error) 
 		return nil, err
 	}
 	return r, nil
+}
+
+func latestTradeAuditRound(db *hxdb.DB, seal string) (uint64, error) {
+	previous, err := db.LoadLevel(tradeAuditEpochKey)
+	if errors.Is(err, mcdb.ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	id, err := uuid.FromBytes(previous)
+	round := db.World().Store().Round()
+	if err != nil || id == uuid.Nil || round == 0 {
+		return 0, nil
+	}
+	matches, err := matchTradeAuditSeal(seal, id, round)
+	if err != nil || !matches {
+		return 0, err
+	}
+	return round, nil
 }
 
 func matchTradeAuditSeal(path string, epoch uuid.UUID, round uint64) (bool, error) {
