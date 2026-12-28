@@ -31,7 +31,7 @@ func (p *Policy) checkModel(s *protocol.Skin) error {
 			return fmt.Errorf("animation data: %w", err)
 		}
 	}
-	models, err := p.models(s.SkinGeometry)
+	models, err := p.Models(s.SkinGeometry)
 	if err != nil {
 		return fmt.Errorf("geometry: %w", err)
 	}
@@ -78,10 +78,10 @@ func (p *Policy) builtIn(id string) bool {
 	return false
 }
 
-// models reads and checks every model sent. The skin library reads what it can and leaves out the
+// Models reads and checks every model sent. The skin library reads what it can and leaves out the
 // rest, which is right for drawing one; here each must be read whole, or a client could be sent
 // one that was never checked.
-func (p *Policy) models(raw []byte) ([]model, error) {
+func (p *Policy) Models(raw []byte) ([]model, error) {
 	l := &p.Limits
 	if len(raw) > l.GeometryBytes {
 		return nil, fmt.Errorf("%d bytes", len(raw))
@@ -145,7 +145,7 @@ func readModels(top map[string]json.RawMessage) ([]model, error) {
 		out = append(out, model{id: id, base: base, bones: bones})
 		return nil
 	}
-	if raw, ok := top["minecraft:geometry"]; ok {
+	if raw, ok := top[keyGeometry]; ok {
 		var list []struct {
 			Description description        `json:"description"`
 			Bones       []bedrockskin.Bone `json:"bones"`
@@ -160,10 +160,10 @@ func readModels(top map[string]json.RawMessage) ([]model, error) {
 		}
 	}
 	for key, raw := range top {
-		if key == "format_version" || key == "minecraft:geometry" {
+		if key == keyFormat || key == keyGeometry {
 			continue
 		}
-		if len(out) > 0 && top["minecraft:geometry"] != nil {
+		if len(out) > 0 && top[keyGeometry] != nil {
 			return nil, errors.New("models of both formats")
 		}
 		var m legacyModel
@@ -316,7 +316,7 @@ func checkList(m *bedrockskin.PolyMesh) error {
 	if err := json.Unmarshal(m.Polys, &mode); err != nil {
 		return err
 	}
-	if mode != "tri_list" && mode != "quad_list" {
+	if mode != polysTriangles && mode != polysQuads {
 		return fmt.Errorf("mesh of kind %.32q", mode)
 	}
 	if len(m.Normals) < len(m.Positions) || len(m.UVs) < len(m.Positions) {
@@ -378,10 +378,26 @@ func vectors(n int, vs ...[]float64) bool {
 	return true
 }
 
+// Keys of a model file read one by one.
+const (
+	// keyGeometry holds the list of models of a file of today's format.
+	keyGeometry = "minecraft:geometry"
+	// keyFormat holds the version of the file's format, beside the models.
+	keyFormat = "format_version"
+)
+
+// Words a mesh has for its polygons, when its corners are its vertices in order.
+const (
+	// polysTriangles makes a triangle of every three.
+	polysTriangles = "tri_list"
+	// polysQuads makes a quad of every four.
+	polysQuads = "quad_list"
+)
+
 // schema are the keys read by name here. Reading them ignores their case, and a client does not,
 // so one key in two spellings could show the checks one model and clients another.
 var schema = []string{
-	"minecraft:geometry", "description", "identifier", "texture_width", "texture_height", "texturewidth",
+	keyGeometry, "description", "identifier", "texture_width", "texture_height", "texturewidth",
 	"textureheight", "bones", "name", "parent", "pivot", "rotation", "bind_pose_rotation", "cubes", "origin", "size",
 	"uv", "uv_size", "poly_mesh", "positions", "normals", "uvs", "polys", "texture_meshes", "geometry", "default",
 }

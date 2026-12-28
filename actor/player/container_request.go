@@ -1,0 +1,664 @@
+package player
+
+import (
+	"slices"
+
+	"github.com/helix-bedrock/helix/game/item"
+	"github.com/helix-bedrock/protocol"
+	"github.com/helix-bedrock/protocol/packet"
+	"github.com/helix-bedrock/world/nbtkey"
+)
+
+// The container IDs a stack request names a player's slots by.
+const (
+	containerArmor         = protocol.ContainerArmor
+	containerCombined      = protocol.ContainerCombinedHotBarAndInventory
+	containerHotbar        = protocol.ContainerHotBar
+	containerInventory     = protocol.ContainerInventory
+	containerOffhand       = protocol.ContainerOffhand
+	containerCursor        = protocol.ContainerCursor
+	containerCreatedOutput = protocol.ContainerCreatedOutput
+	containerLevelEntity   = protocol.ContainerLevelEntity
+)
+
+// Item locks, as BDS keeps them in an item's "minecraft:item_lock" tag: locked in its slot,
+// or kept in the player's inventory.
+// assignmentsKept is how many past requests' slots a request may name by
+// request ID (the client does so for requests not yet answered).
+const assignmentsKept = 32
+
+// offhandSlot is the number a request names the offhand's one slot by.
+const offhandSlot = 1
+
+// slotRef is a slot a request names, resolved to the server's slot.
+type slotRef struct {
+	container byte
+	slot      byte
+	stack     *ItemStack
+	// kind tells the slot's rules apart. It comes from what the slot is, not from the
+	// container the client named: every plain slot of an open container is a
+	// containerLevelEntity one, whichever of its names was used.
+	kind byte
+	// dynamic is a storage item's slot's dynamic container ID plus one, 0 for others.
+	dynamic int32
+}
+
+// requestState is a player's stack request state: the copy a request
+// works on, and the network IDs earlier requests left in each slot.
+type requestState struct {
+	acceptedChestTake *nativeChestTake
+	work              playerItems
+	assignments       [assignmentsKept]struct {
+		id    int32
+		slots map[[2]byte]int32
+	}
+	next int
+	// legacy are the slots' names from legacy transactions.
+	legacy legacySlots
+	// current is the running request's ID.
+	current int32
+	// drops are what the running request dropped, spawned only if all of it
+	// passes.
+	drops []pendingDrop
+	// chest is the running request's copy of the open chest's items.
+	chest []ItemStack
+	// craft is what the running request's craft still has to do.
+	craft craftState
+	// filter is the running request's strings, such as an anvil's new name.
+	filter []string
+	// refresh means a listener changed what a request did, so the player must be
+	// sent its items after the response.
+	refresh bool
+	// storage are the running request's copies of storage items' slots.
+	storage []storageWork
+	// viewed are the slots passed requests changed in inventories with a view, sent
+	// again after the response: the client keeps what it moved as it saw it.
+	viewed []viewedSlot
+	// beacon is the running request's beacon payment.
+	beacon beaconPayment
+}
+
+// viewedSlot is a slot of an inventory with a view.
+type viewedSlot struct {
+	inv  *Inventory
+	slot int
+}
+
+// pendingDrop is an item a request took out to drop.
+type pendingDrop struct {
+	stack    ItemStack
+	randomly bool
+	// from is the slot it was in, for a drop that is refused.
+	from slotRef
+}
+
+// maxStackActions is how many actions the requests of one packet may have together. Helix's own
+// rule, beyond BDS: the biggest thing a client does at once, crafting a whole stack or filling a
+// bundle, takes a few hundred at most, and a packet has room for a million, all run in one tick.
+const maxStackActions = 1024
+
+// handleItemStackRequest answers the client's inventory requests as BDS's
+// server-authoritative inventory does: each request is checked action by
+// action against the server's items on a copy, and only a request that
+// passes as a whole changes them. The response tells the client what its
+// slots hold now; a refused request changes nothing and the client puts
+// its items back.
+func handleItemStackRequest(p *Player, pk *packet.ItemStackRequest) {
+	resp := &packet.ItemStackResponse{Responses: make([]protocol.ItemStackResponse, 0, len(pk.Requests))}
+	actions := 0
+	for _, req := range pk.Requests {
+		r := protocol.ItemStackResponse{Status: protocol.ItemStackResponseStatusError, RequestID: req.RequestID}
+		if actions += len(req.Actions); actions <= maxStackActions {
+			r = p.stackRequest(req)
+		}
+		if r.Status != protocol.ItemStackResponseStatusOK {
+			p.logRefusedRequest(req, r.Status)
+			// Helix's own rule, beyond BDS: a refused request resends every slot as the
+			// server has it. A client that missed a change names its stacks by old IDs and
+			// would have every move of them refused until something resent the slot; now
+			// the next try works. Nothing the client sent is kept, so nothing can be duped.
+			p.requests.refresh = true
+		}
+		resp.Responses = append(resp.Responses, r)
+	}
+	p.send(resp)
+	p.syncStorage()
+	st := &p.requests
+	if st.refresh {
+		st.refresh = false
+		p.refreshItems()
+	} else {
+		for _, v := range st.viewed {
+			v.inv.SendSlot(p, v.slot, false)
+		}
+	}
+	st.viewed = st.viewed[:0]
+	p.flush()
+}
+
+// stackRequest runs one request: its actions on a copy of the player's items, the checks
+// on the result, then, if all pass, the copy becomes the player's items.
+func (p *Player) stackRequest(req protocol.ItemStackRequest) protocol.ItemStackResponse {
+	p.requests.acceptedChestTake = nil
+	if m := p.window.menu; m != nil && m.readOnly {
+		p.activateReadOnlyMenu(m, req)
+		return protocol.ItemStackResponse{Status: protocol.ItemStackResponseStatusCannotPlaceItem, RequestID: req.RequestID}
+	}
+	p.startRequest(req)
+	take := p.nativeChestTakeBefore(req)
+	touched, status := p.runActions(req.Actions)
+	if status == protocol.ItemStackResponseStatusOK {
+		status = p.checkRequest()
+	}
+	if status != protocol.ItemStackResponseStatusOK {
+		return protocol.ItemStackResponse{Status: status, RequestID: req.RequestID}
+	}
+	acceptedTake := p.nativeChestTakeAccepted(req, touched, take)
+	p.commitRequest()
+	if acceptedTake {
+		p.publishNativeChestTake(take)
+	}
+	return p.stackResponse(req.RequestID, touched)
+}
+
+// startRequest readies the request state for req: a fresh copy of the player's items and
+// nothing dropped, crafted or stored yet.
+func (p *Player) startRequest(req protocol.ItemStackRequest) {
+	st := &p.requests
+	st.work = p.inventory
+	st.work.open = p.loadChestWork()
+	st.current = req.RequestID
+	st.drops = st.drops[:0]
+	st.craft = craftState{}
+	st.filter = req.FilterStrings
+	st.storage = st.storage[:0]
+	st.beacon = beaconPayment{}
+}
+
+// runActions checks and applies each action on the copy in order and returns the slots
+// they touched, stopping at the first that fails.
+func (p *Player) runActions(actions []protocol.StackRequestAction) ([]slotRef, uint8) {
+	var touched []slotRef
+	for _, a := range actions {
+		if status := p.preCraftAction(a); status != protocol.ItemStackResponseStatusOK {
+			return nil, status
+		}
+		status, refs := p.stackAction(a)
+		if status != protocol.ItemStackResponseStatusOK {
+			return nil, status
+		}
+		touched = append(touched, refs...)
+	}
+	return touched, protocol.ItemStackResponseStatusOK
+}
+
+// checkRequest runs the checks on the whole request once its actions are applied: the
+// craft is finished, storage items and shulker boxes hold only what they may, and the
+// container listeners agree. Listeners work on the copy, so refusing here changes
+// nothing.
+func (p *Player) checkRequest() uint8 {
+	if status := p.finishCraft(); status != protocol.ItemStackResponseStatusOK {
+		return status
+	}
+	if !p.beaconPaid() {
+		return protocol.ItemStackResponseStatusError
+	}
+	if !p.commitStorage() || p.shulkerInShulker() || p.shulkerTooFull() || p.linkedTransferBlocked() || !p.fireChestItems() || !p.horseSlotsTake() {
+		return protocol.ItemStackResponseStatusCannotPlaceItem
+	}
+	return protocol.ItemStackResponseStatusOK
+}
+
+// commitRequest makes the request's copy the player's items and runs what follows: drops,
+// the craft's level and seed changes, enchanting options and equipment.
+func (p *Player) commitRequest() {
+	st := &p.requests
+	// The created output only holds an item for the request that made it.
+	st.work.ui[createdOutputSlot] = ItemStack{}
+	worn := p.inventory.armor
+	p.inventory = st.work
+	for slot, was := range worn {
+		p.playEquipSound(slot, was)
+	}
+	p.commitChestWork()
+	p.spawnDrops()
+	p.afterCraft(st.craft.after)
+	p.refreshEnchantOptions()
+	p.commitBeacon()
+	p.sendEquipment()
+}
+
+// stackResponse is the accepted request's response: the final stack of every slot it
+// touched, by container. It also keeps the network IDs it gave, for later requests
+// naming them.
+func (p *Player) stackResponse(id int32, touched []slotRef) protocol.ItemStackResponse {
+	st := &p.requests
+	resp := protocol.ItemStackResponse{Status: protocol.ItemStackResponseStatusOK, RequestID: id}
+	slots := map[[2]byte]int32{}
+	listed := map[[3]int32]bool{}
+	for _, r := range touched {
+		if r.container == containerCreatedOutput {
+			continue
+		}
+		key := [3]int32{int32(r.container), int32(r.slot), r.dynamic}
+		if listed[key] {
+			continue
+		}
+		listed[key] = true
+		s := p.slotStack(r)
+		slots[[2]byte{r.container, r.slot}] = s.NetID
+		// A book that came from a window the client got without pages is sent again whole
+		// once it is in the player's own slots, so it can be read.
+		if inv, slot := p.inventoryOf(r); inv.Viewed() || inv.Own() && item.HasPages(s.Tag) {
+			st.viewed = append(st.viewed, viewedSlot{inv: inv, slot: slot})
+		}
+		addSlotInfo(&resp, r, s)
+	}
+	a := &st.assignments[st.next%assignmentsKept]
+	a.id, a.slots = id, slots
+	st.next++
+	return resp
+}
+
+// addSlotInfo adds the final stack s of slot r to the response, under its container.
+func addSlotInfo(resp *protocol.ItemStackResponse, r slotRef, s ItemStack) {
+	info := protocol.StackResponseSlotInfo{Slot: r.slot, HotbarSlot: r.slot, Count: s.Count, StackNetworkID: s.NetID, CustomName: s.CustomName()}
+	name := protocol.FullContainerName{ContainerID: r.container}
+	if r.dynamic != 0 {
+		name.DynamicContainerID = protocol.Option(uint32(r.dynamic - 1)) //nolint:gosec // IDs are small
+	}
+	i := containerIndex(resp.ContainerInfo, name)
+	if i < 0 {
+		resp.ContainerInfo = append(resp.ContainerInfo, protocol.StackResponseContainerInfo{Container: name})
+		i = len(resp.ContainerInfo) - 1
+	}
+	resp.ContainerInfo[i].SlotInfo = append(resp.ContainerInfo[i].SlotInfo, info)
+}
+
+func containerIndex(l []protocol.StackResponseContainerInfo, name protocol.FullContainerName) int {
+	want, _ := name.DynamicContainerID.Value()
+	for i, c := range l {
+		got, _ := c.Container.DynamicContainerID.Value()
+		if c.Container.ContainerID == name.ContainerID && got == want {
+			return i
+		}
+	}
+	return -1
+}
+
+// inventoryOf returns the inventory and slot a request's slot is in.
+func (p *Player) inventoryOf(r slotRef) (*Inventory, int) {
+	invs := p.inventories()
+	switch r.kind {
+	case protocol.ContainerDynamic:
+		return nil, int(r.slot)
+	case containerCombined:
+		return invs.main, int(r.slot)
+	case containerArmor:
+		return invs.armour, int(r.slot)
+	case containerOffhand:
+		return invs.offhand, 0
+	case protocol.ContainerHorseEquip:
+		k, _ := p.horseSlot(r.kind, r.slot)
+		return p.window.inv, k
+	case containerLevelEntity, protocol.ContainerCrafterLevelEntity, protocol.ContainerShulkerBox,
+		protocol.ContainerFurnaceIngredient, protocol.ContainerBlastFurnaceIngredient, protocol.ContainerSmokerIngredient,
+		protocol.ContainerFurnaceFuel, protocol.ContainerFurnaceResult, protocol.ContainerBarrel,
+		protocol.ContainerBrewingStandInput, protocol.ContainerBrewingStandResult, protocol.ContainerBrewingStandFuel:
+		if p.window.inv != nil {
+			return p.window.inv, int(r.slot)
+		}
+	}
+	return invs.ui, int(r.slot)
+}
+
+// slotStack returns the final stack of a touched slot.
+func (p *Player) slotStack(r slotRef) ItemStack {
+	if r.dynamic != 0 {
+		return p.storageStack(r)
+	}
+	ref, ok := p.slot(&p.inventory, r.container, r.slot)
+	if !ok {
+		return ItemStack{}
+	}
+	return *ref.stack
+}
+
+// stackAction checks and applies one action on the request's copy.
+func (p *Player) stackAction(a protocol.StackRequestAction) (uint8, []slotRef) {
+	switch a := a.(type) {
+	case *protocol.TakeStackRequestAction:
+		return p.transfer(a.Count, a.Source, a.Destination)
+	case *protocol.PlaceStackRequestAction:
+		return p.transfer(a.Count, a.Source, a.Destination)
+	case *protocol.SwapStackRequestAction:
+		return p.swap(a.Source, a.Destination)
+	case *protocol.DestroyStackRequestAction:
+		return p.destroy(a.Count, a.Source)
+	case *protocol.DropStackRequestAction:
+		return p.dropAction(a)
+	case *protocol.CraftRecipeStackRequestAction:
+		return p.craftRecipe(a)
+	case *protocol.AutoCraftRecipeStackRequestAction:
+		return p.craftAuto(a)
+	case *protocol.ConsumeStackRequestAction:
+		if status, refs, ok := p.consumeBeaconPayment(a); ok {
+			return status, refs
+		}
+		return p.consumeAction(a)
+	case *protocol.BeaconPaymentStackRequestAction:
+		return p.payBeacon(a)
+	case *protocol.CreateStackRequestAction:
+		return p.createAction(a)
+	case *protocol.CraftCreativeStackRequestAction:
+		return p.craftCreative(a)
+	case *protocol.CraftRecipeOptionalStackRequestAction:
+		if p.window.kind == ContainerCartography {
+			return p.craftCartographyName(a)
+		}
+		return p.craftAnvil(a)
+	case *protocol.CraftGrindstoneRecipeStackRequestAction:
+		return p.craftGrindstone(a)
+	case *protocol.CraftLoomRecipeStackRequestAction:
+		return p.craftLoom(a)
+	case *protocol.MineBlockStackRequestAction:
+		return p.mineBlockAction(a)
+	case *protocol.CraftResultsDeprecatedStackRequestAction:
+		// The client follows every craft (creative ones too) with the
+		// items it expects; the server made the result itself, so the
+		// list changes nothing. Without accepting it no creative item
+		// could be taken.
+		return protocol.ItemStackResponseStatusOK, nil
+	}
+	// The other screens come later.
+	return protocol.ItemStackResponseStatusError, nil
+}
+
+// slot resolves a container and slot of the player's to the stack in inv.
+// The hotbar, the inventory and both together are views of one container,
+// as in BDS. The offhand's one slot is number 1, as BDS counts it.
+func (p *Player) slot(inv *playerItems, container, slot byte) (slotRef, bool) {
+	r := slotRef{container: container, slot: slot, kind: container}
+	switch container {
+	case containerHotbar:
+		if slot >= hotbarSize {
+			return r, false
+		}
+		r.stack, r.kind = &inv.main[slot], containerCombined
+	case containerInventory:
+		if slot < hotbarSize || slot >= inventorySize {
+			return r, false
+		}
+		r.stack, r.kind = &inv.main[slot], containerCombined
+	case containerCombined:
+		if slot >= inventorySize {
+			return r, false
+		}
+		r.stack = &inv.main[slot]
+	case containerArmor:
+		if slot >= armorSize {
+			return r, false
+		}
+		r.stack = &inv.armor[slot]
+	case containerOffhand:
+		if slot != offhandSlot {
+			return r, false
+		}
+		r.stack = &inv.offhand[0]
+	case containerCursor:
+		if slot != cursorSlot {
+			return r, false
+		}
+		r.stack = &inv.ui[cursorSlot]
+	case containerCreatedOutput:
+		if slot != createdOutputSlot {
+			return r, false
+		}
+		r.stack = &inv.ui[createdOutputSlot]
+	case protocol.ContainerCraftingInput:
+		start, size, _, ok := gridOf(p.window.uiKind())
+		if !ok || int(slot) < start || int(slot) >= start+size {
+			return r, false
+		}
+		r.stack = &inv.ui[slot]
+	case protocol.ContainerSmithingTableTemplate, protocol.ContainerSmithingTableInput, protocol.ContainerSmithingTableMaterial:
+		_, at := smithSlot(container)
+		if p.window.uiKind() != ContainerSmithingTable || int(slot) != at {
+			return r, false
+		}
+		r.stack = &inv.ui[slot]
+	case protocol.ContainerEnchantingInput, protocol.ContainerEnchantingMaterial, protocol.ContainerAnvilInput, protocol.ContainerAnvilMaterial,
+		protocol.ContainerGrindstoneInput, protocol.ContainerGrindstoneAdditional,
+		protocol.ContainerLoomInput, protocol.ContainerLoomDye, protocol.ContainerLoomMaterial,
+		protocol.ContainerStonecutterInput, protocol.ContainerCartographyInput, protocol.ContainerCartographyAdditional,
+		protocol.ContainerTradeTwoIngredientOne, protocol.ContainerTradeTwoIngredientTwo, protocol.ContainerBeaconPayment:
+		if !p.window.holds(container, slot) {
+			return r, false
+		}
+		r.stack = &inv.ui[slot]
+	case protocol.ContainerHorseEquip:
+		k, ok := p.horseSlot(container, slot)
+		if !ok || k >= len(inv.open) {
+			return r, false
+		}
+		r.stack = &inv.open[k]
+	case containerLevelEntity, protocol.ContainerCrafterLevelEntity, protocol.ContainerShulkerBox:
+		if p.window.typedSlots() {
+			// A furnace's or brewing stand's slots are named only by their own container IDs,
+			// whose item rules (no item into a result, fuel only as fuel) mayPlace applies.
+			return r, false
+		}
+		r.kind = containerLevelEntity
+		if k, ok := p.horseSlot(container, slot); ok {
+			if k >= len(inv.open) {
+				return r, false
+			}
+			r.stack = &inv.open[k]
+			break
+		}
+		if int(slot) >= len(inv.open) {
+			return r, false
+		}
+		r.stack = &inv.open[slot]
+	case protocol.ContainerBarrel:
+		// A barrel's slots, named only while a barrel is the open window.
+		if p.window.kind != ContainerBarrel || int(slot) >= len(inv.open) {
+			return r, false
+		}
+		r.stack, r.kind = &inv.open[slot], containerLevelEntity
+	case protocol.ContainerFurnaceIngredient, protocol.ContainerBlastFurnaceIngredient, protocol.ContainerSmokerIngredient,
+		protocol.ContainerFurnaceFuel, protocol.ContainerFurnaceResult:
+		if !p.furnaceSlot(container, slot) || int(slot) >= len(inv.open) {
+			return r, false
+		}
+		r.stack = &inv.open[slot]
+	case protocol.ContainerBrewingStandInput, protocol.ContainerBrewingStandResult, protocol.ContainerBrewingStandFuel:
+		if !p.brewingSlot(container, slot) || int(slot) >= len(inv.open) {
+			return r, false
+		}
+		r.stack = &inv.open[slot]
+	default:
+		return r, false
+	}
+	return r, true
+}
+
+// validate resolves a slot the client named and checks, as BDS does, that
+// the stack it names by network ID is the one the server has there; a
+// negative ID names the stack an earlier request left in the slot. The
+// created output holds the item this request made, whatever ID the
+// client gives it.
+func (p *Player) validate(info protocol.StackRequestSlotInfo, needItem bool) (slotRef, bool) {
+	var r slotRef
+	var ok bool
+	if info.Container.ContainerID == protocol.ContainerDynamic {
+		r, ok = p.storageSlot(info)
+	} else {
+		r, ok = p.slot(&p.requests.work, info.Container.ContainerID, info.Slot)
+	}
+	if !ok {
+		return r, false
+	}
+	if needItem && r.stack.Empty() {
+		return r, false
+	}
+	if r.container == containerCreatedOutput {
+		return r, true
+	}
+	want := info.StackNetworkID
+	if !needItem && p.emptiedByCraft(r, want) {
+		return r, true
+	}
+	if want < 0 && want == p.requests.current {
+		// The running request names a slot by its own ID: the stack it left there with
+		// an earlier action, as the client does when it fills a storage item and then
+		// orders its slots in one request.
+		return r, true
+	}
+	if want < 0 {
+		var found bool
+		if isLegacyRequest(want) {
+			want, found = p.requests.legacy.resolve(want, r.kind, r.slot)
+		} else {
+			want, found = p.requests.assigned(want, info.Container.ContainerID, info.Slot)
+		}
+		if !found {
+			return r, false
+		}
+	}
+	return r, r.stack.NetID == want
+}
+
+// emptiedByCraft reports whether r is a slot this request's craft emptied, named as the
+// client still sees it: a table's result goes back in the slot the item was consumed
+// from, and the client names that slot by the stack it held or by this request. The slot
+// is empty and the server made what goes in, so the name decides nothing.
+func (p *Player) emptiedByCraft(r slotRef, want int32) bool {
+	if !p.requests.craft.active || !r.stack.Empty() {
+		return false
+	}
+	if want == p.requests.current {
+		return true
+	}
+	if r.dynamic != 0 {
+		return false
+	}
+	before, ok := p.slot(&p.inventory, r.container, r.slot)
+	return ok && !before.stack.Empty() && before.stack.NetID == want
+}
+
+// assigned returns the network ID request id left in a slot.
+func (st *requestState) assigned(id int32, container, slot byte) (int32, bool) {
+	for _, a := range st.assignments {
+		if a.id == id && a.slots != nil {
+			netID, ok := a.slots[[2]byte{container, slot}]
+			return netID, ok
+		}
+	}
+	return 0, false
+}
+
+// creative reports whether the player is in creative, its own or the
+// world's.
+func (p *Player) creative() bool {
+	mode := p.gameMode
+	if mode == GameModeDefault {
+		mode = p.s.level.GameMode
+	}
+	return mode == GameModeCreative
+}
+
+// spectating reports whether the player is in spectator mode.
+func (p *Player) spectating() bool {
+	mode := p.gameMode
+	if mode == GameModeDefault {
+		mode = p.s.level.GameMode
+	}
+	return mode == GameModeSpectator
+}
+
+// mayRemove applies BDS's rules for taking an item out of a slot: an item
+// locked in its slot stays, and armour with the curse of binding stays on
+// a player not in creative.
+func (p *Player) mayRemove(r slotRef, s ItemStack) bool {
+	if !s.Empty() && !p.mayTake(r.kind) {
+		return false
+	}
+	if s.Lock() == item.LockedInSlot {
+		return false
+	}
+	return r.kind != containerArmor || p.creative() || !p.s.game.itemHas(s, func(e *Enchantment) bool { return e.StaysWorn })
+}
+
+// mayPlace applies BDS's rules for putting an item in a slot: armour takes
+// one wearable item in its own slot, the offhand only the items it
+// accepts.
+func (p *Player) mayPlace(r slotRef, s ItemStack) bool {
+	if s.Empty() {
+		return true
+	}
+	if s.Lock() == item.LockedInSlot {
+		return false
+	}
+	// A locked item stays with the player: BDS 1.26.60's validation of every other container
+	// (chests, barrels, boxes, crafting, furnaces...) refuses it.
+	if itemLocked(s) && !playerOwnSlot(r.kind) {
+		return false
+	}
+	t, _ := p.s.reg.Items.ByName(s.Name)
+	switch r.kind {
+	case containerArmor:
+		return s.Count == 1 && t.Wearable && t.ArmorSlot == r.slot
+	case containerOffhand:
+		return t.Offhand
+	case protocol.ContainerSmithingTableTemplate, protocol.ContainerSmithingTableInput, protocol.ContainerSmithingTableMaterial:
+		slot, _ := smithSlot(r.kind)
+		return p.s.Recipes().SmithingAllows(slot, p.craftItem(s))
+	case protocol.ContainerFurnaceResult:
+		return false
+	case containerLevelEntity:
+		// BDS's crafter validation: nothing goes into a slot turned off.
+		return !p.crafterSlotOff(r.slot)
+	case protocol.ContainerDynamic:
+		return p.storageAccepts(r, s)
+	case protocol.ContainerFurnaceFuel:
+		return p.furnaceFuelAllowed(s)
+	case protocol.ContainerFurnaceIngredient, protocol.ContainerBlastFurnaceIngredient, protocol.ContainerSmokerIngredient:
+		return p.furnaceInputAllowed(s)
+	case protocol.ContainerBrewingStandInput, protocol.ContainerBrewingStandResult, protocol.ContainerBrewingStandFuel:
+		return p.brewingAllows(r.kind, s)
+	case protocol.ContainerEnchantingInput:
+		return s.Count == 1
+	case protocol.ContainerBeaconPayment:
+		// BeaconPaymentContainerValidation: one item, and only an iron
+		// ingot, gold ingot, diamond, emerald or netherite ingot (isPaymentItem).
+		return s.Count == 1 && slices.Contains(beaconPayments, s.Name)
+	case protocol.ContainerEnchantingMaterial:
+		material := p.s.game.rules().material
+		return material == "" || s.Name == material
+	case protocol.ContainerGrindstoneInput, protocol.ContainerGrindstoneAdditional:
+		// Only what a grindstone can work on: an enchanted item or one with durability.
+		return s.Tag[nbtkey.Ench] != nil || p.damageable(s)
+	case protocol.ContainerLoomInput:
+		return s.NormalBanner()
+	case protocol.ContainerLoomDye:
+		_, ok := p.s.banners().Dyes[s.Name]
+		return ok
+	case protocol.ContainerLoomMaterial:
+		_, ok := p.s.banners().PatternItems[s.Name]
+		return ok
+	case protocol.ContainerCartographyInput, protocol.ContainerCartographyAdditional:
+		return cartographyTakes(s.Name)
+	}
+	return true
+}
+
+// playerOwnSlot reports whether a slot kind is one of the player's own: the inventory, armour,
+// offhand and cursor.
+func playerOwnSlot(kind byte) bool {
+	switch kind {
+	case containerCombined, containerArmor, containerOffhand, containerCursor:
+		return true
+	}
+	return false
+}

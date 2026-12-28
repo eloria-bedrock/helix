@@ -1,0 +1,145 @@
+package mob
+
+import (
+	"github.com/helix-bedrock/entity/behavior"
+	"github.com/helix-bedrock/helix/actor/mob/spear"
+)
+
+// A kinetic weapon (a spear) as use_kinetic_weapon charges with it. The goal starts the
+// charge; the engine reads the held item's minecraft:kinetic_weapon component through
+// KineticHooks and deals the charge's hits each tick (KineticCharge), as BDS's kinetic
+// damage system does.
+
+// KineticHooks are the Hooks of mobs that charge with kinetic weapons. KineticWeapon runs
+// in the mob's think and must only read.
+type KineticHooks interface {
+	// KineticWeapon is the item's minecraft:kinetic_weapon component, false without one.
+	KineticWeapon(m *Mob, it behavior.Item) (spear.Weapon, bool)
+}
+
+// kineticHitGap is how many ticks a target is left alone after a charge hit it.
+const kineticHitGap = 10
+
+// kineticHit is a target the charge hit and the charge tick it did.
+type kineticHit struct {
+	id   behavior.ID
+	tick int32
+}
+
+// KineticCharge is a running charge: the weapon, with its conditions' speeds scaled as the
+// goal asked, the ticks since it started and whom it hit.
+type KineticCharge struct {
+	Weapon spear.Weapon
+	// Ticks counts from 0 at the start.
+	Ticks int32
+	hits  []kineticHit
+	on    bool
+}
+
+// HitRecently reports that the charge hit id within the last 10 ticks.
+func (k *KineticCharge) HitRecently(id behavior.ID) bool {
+	for _, h := range k.hits {
+		if h.id == id {
+			return k.Ticks-h.tick <= kineticHitGap
+		}
+	}
+	return false
+}
+
+// Hit records that the charge hit id now.
+func (k *KineticCharge) Hit(id behavior.ID) {
+	for i := range k.hits {
+		if k.hits[i].id == id {
+			k.hits[i].tick = k.Ticks
+			return
+		}
+	}
+	k.hits = append(k.hits, kineticHit{id: id, tick: k.Ticks})
+}
+
+// Done reports that every condition the weapon has ran out: the charge ends then. A
+// condition without an end keeps it going.
+func (k *KineticCharge) Done() bool {
+	var last int32
+	for _, c := range [3]*spear.Condition{k.Weapon.Damage, k.Weapon.Knockback, k.Weapon.Dismount} {
+		if c == nil {
+			continue
+		}
+		if c.MaxDuration < 0 {
+			return false
+		}
+		last = max(last, c.MaxDuration)
+	}
+	return k.Ticks >= k.Weapon.Delay+last
+}
+
+// Kinetic is the mob's running charge, nil without one. Runs: outside its think.
+func (m *Mob) Kinetic() *KineticCharge {
+	if !m.kinetic.on {
+		return nil
+	}
+	return &m.kinetic
+}
+
+// heldKinetic is the held item's kinetic weapon.
+func (m *Mob) heldKinetic() (spear.Weapon, bool) {
+	h, ok := m.hooks.(KineticHooks)
+	if !ok {
+		return spear.Weapon{}, false
+	}
+	it := m.Equipment(EquipMainhand)
+	if it.Empty() {
+		return spear.Weapon{}, false
+	}
+	return h.KineticWeapon(m, it)
+}
+
+// --- behavior.KineticWielder ---
+
+// KineticReach implements behavior.KineticWielder: a mob has no game mode, so the weapon's
+// reach.
+func (m *Mob) KineticReach() (behavior.Range[float32], bool) {
+	w, ok := m.heldKinetic()
+	return w.Reach, ok
+}
+
+// StartKineticCharge implements behavior.KineticWielder: the held weapon's charge, its
+// reach times reachScale and its conditions' speeds times speedScale, and the using item flag.
+func (m *Mob) StartKineticCharge(reachScale, speedScale float32) {
+	if m.kinetic.on {
+		return
+	}
+	w, ok := m.heldKinetic()
+	if !ok {
+		return
+	}
+	w.Reach = behavior.Range[float32]{Min: w.Reach.Min * reachScale, Max: w.Reach.Max * reachScale}
+	w.Damage, w.Knockback, w.Dismount = scaledCondition(w.Damage, speedScale), scaledCondition(w.Knockback, speedScale), scaledCondition(w.Dismount, speedScale)
+	m.kinetic = KineticCharge{Weapon: w, hits: m.kinetic.hits[:0], on: true}
+	m.SetFlag(behavior.FlagUsingItem, true)
+}
+
+// scaledCondition is a copy of c with both speeds times s.
+func scaledCondition(c *spear.Condition, s float32) *spear.Condition {
+	if c == nil {
+		return nil
+	}
+	n := *c
+	n.MinSpeed, n.MinRelativeSpeed = n.MinSpeed*s, n.MinRelativeSpeed*s
+	return &n
+}
+
+// KineticCharging implements behavior.KineticWielder.
+func (m *Mob) KineticCharging() bool { return m.kinetic.on }
+
+// StopKineticCharge implements behavior.KineticWielder; the engine calls it too when the
+// charge runs out.
+func (m *Mob) StopKineticCharge() {
+	if !m.kinetic.on {
+		return
+	}
+	m.kinetic.on = false
+	m.SetFlag(behavior.FlagUsingItem, false)
+}
+
+var _ behavior.KineticWielder = (*Mob)(nil)

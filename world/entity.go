@@ -1,7 +1,8 @@
 package world
 
 import (
-	"cmp"
+	"math"
+	"math/rand/v2"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -9,6 +10,7 @@ import (
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/chunk"
+	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/world/mcdb"
 )
 
@@ -25,12 +27,32 @@ type Entity struct {
 	d    *Dimension
 	conf EntityConfig
 
-	// region is the region the entity belongs to. Guarded by d.mu.
+	// region is the region the entity belongs to. Guarded by d.mu; set through setRegion.
 	region *Region
+	// regionNow is region again, for Region to read without taking d.mu: thinking
+	// entities ask for it in parallel, and the dimension-wide lock was their bottleneck.
+	regionNow atomic.Pointer[Region]
+
+	// tags are its tags, nil for none; the slice is never changed, only swapped.
+	tags atomic.Pointer[[]string]
 
 	// removed is set from anywhere by Remove.
 	inMu    sync.Mutex
 	removed bool
+	// unloaded is set once its chunk unloaded: what is queued on it then goes to the entity
+	// made of its save. Guarded by inMu.
+	unloaded bool
+	// seen is what commands of other regions see of it, nil until its region wrote it down
+	// (publishSeen). Guarded by inMu.
+	seen *seenState
+	// orders is what those commands asked of it, nil before the first; shared with what the entity
+	// becomes when its chunk is released (Resting.orders). The pointer is guarded by inMu. ended is how
+	// many of those that end it ran since the entity was last written down, which its region alone uses.
+	orders *orders
+	ended  int32
+	// rollAt is its place on the dimension's roll, from 1; 0 while it is not there. Guarded
+	// by the roll's lock.
+	rollAt int
 
 	// Owned by the entity's region.
 	pos      mgl32.Vec3
@@ -40,23 +62,47 @@ type Entity struct {
 	chunk    mcdb.ChunkPos
 	moved    bool
 	gone     bool
-	// box is the actor's box as its owner last set it (SetActorBox). actors is the chunk
-	// list it is in and slot its place there, where a copy of box is kept with the others'
-	// for AppendActorsTouching; nil while it is in none.
-	box    actorBox
-	actors *actorList
-	slot   int
+	// tied are the chunks and players to be saved with a player (ties.go), nil for none.
+	tied *tieGroup
+	// pass is its passage to another region (ties.go), nil for none.
+	pass *passage
+	// stray is set while the entity is kept in a chunk its position has left (Region.strays),
+	// since the world's count of chunk checks (Scheduler.checks) was strayAt.
+	stray   bool
+	strayAt uint64
+	// crossing is set while the entity waits in Region.crossing for its new chunk.
+	crossing bool
+	// acts is the region's tick count when it was last marked to tick (Region.act).
+	acts uint64
+	// actTurn is when it was last marked to tick, counted over all of its region's marks
+	// (Region.marks): the later it ticked, the sooner its places are given back (sweepRemoved).
+	actTurn uint64
+	// ownerSlot and flightSlot are its places in the world's lists of entities and of
+	// projectiles, counted from 1, 0 for none (Scheduler.takeSlots).
+	ownerSlot, flightSlot int32
+	// fuseSlot is its place in the world's list of fuses, 0 for none (Scheduler.fuses).
+	fuseSlot int32
+	// entered is when the entity came into its chunk, in the world's count of such entries
+	// (Scheduler.entries): its chunk's lists are ordered by it.
+	entered uint64
+	// box is the actor's box as its owner last set it (SetActorBox). actors, targets, hearers and
+	// pushed are its places in the region's chunk indexes of actors, of projectile targets, of
+	// what hears and of what mobs push; the actors' list keeps a copy of box with the others' for
+	// AppendActorsTouching.
+	box                              actorBox
+	actors, targets, hearers, pushed listSlot
 	// past are its earlier positions (AppendPast).
 	past pastMoves
-	// frozen is set for this tick when the entity's chunk is not ticking: it neither thinks
-	// nor takes input (tickEntities).
-	frozen bool
 	// keepTick is the region tick (Region.ticks) the entity ticks in although the world's
 	// ticks are frozen (Region.KeepTicking).
 	keepTick uint64
 	// known are the entities this player was shown, and whether the last
 	// scan saw them. Players only.
 	known map[*Entity]known
+	// forgot are the unique IDs of the entities this player was still shown when it was
+	// taken out of its region, for the move to another dimension to remove them from the
+	// client (Forgotten). Players only.
+	forgot []int64
 	// inverted are the entities, by unique ID, this player sees the other way from their
 	// default (InvertVisibility). Players only.
 	inverted map[int64]struct{}
@@ -73,20 +119,6 @@ type Entity struct {
 	spawnTick uint64
 }
 
-// outItem is a packet the movement phase sends: to the players who see from, or to the
-// player to alone.
-type outItem struct {
-	from, to *Entity
-	pk       packet.Packet
-	// raw is pk encoded once for everyone (encodeOutbox), nil if it could not be.
-	raw []byte
-}
-
-type known struct {
-	id   int64
-	seen bool
-}
-
 // Rotation is an entity's rotation in degrees.
 type Rotation struct {
 	Pitch, Yaw, HeadYaw float32
@@ -99,6 +131,9 @@ type Movement struct {
 	OnGround bool
 	// Tick is the client's tick of a player's movement.
 	Tick uint64
+	// Teleport puts the entity in its new chunk at once even out of a chunk that does not
+	// tick, where any other move leaves it behind (Region.settleStrays), as BDS's /tp does.
+	Teleport bool
 }
 
 // EntityConfig describes an entity added with [Dimension.AddEntity]. The
@@ -119,6 +154,18 @@ type EntityConfig struct {
 	// so those searches skip the items, clouds and projectiles around them. It is read when
 	// the entity is added.
 	Actor bool
+	// Target puts the entity in the lists [Region.AppendTargetsIn] reads: set it for every
+	// kind of thing a projectile may hit, so flights skip the stuck arrows and items around
+	// them. It is read when the entity is added.
+	Target bool
+	// Hear is told every game event of the chunks within 16 blocks of it, after the block
+	// entities of its chunk that listen; it checks the distance itself (GameEventInReach). Nil
+	// hears nothing. It is read when the entity is added.
+	Hear func(r *Region, ev GameEvent)
+	// Pushed puts the entity in the lists [Region.AppendPushedIn] reads: set it for the entities
+	// that are not actors but that mobs push (projectiles with minecraft:pushable_by_entity), so
+	// a mob's push skips the items and stuck arrows around it. It is read when the entity is added.
+	Pushed bool
 	// Spawn returns the packets that show the entity to a player seeing it
 	// for the first time. Built once per tick and shared by every player. In a
 	// crowded region players are shown entities in parallel, so Spawn, SpawnFor,
@@ -145,16 +192,38 @@ type EntityConfig struct {
 	// Think runs every tick just before Input, for every entity at once: a crowded
 	// region spreads the calls over idle cores (Region.Parallel), so Think may only read the
 	// region and other entities and change the entity's own state. What it does to anything
-	// else it queues for Input, which applies it in runtime ID order. Mob AI thinks here.
+	// else it queues for Input, which applies it one entity at a time. Mob AI thinks here.
 	Think func(e *Entity)
-	// Input runs every tick after Think, entities in runtime ID order: a player's before the
-	// chunks tick (it handles the packets it queued here), any other entity's after the
-	// chunks' block ticks and block entities, as BDS ticks actors after its chunks.
+	// Input runs every tick after Think: the players' in runtime ID order before the chunks
+	// tick (a player handles the packets it queued here), any other entity's after the
+	// chunks' block ticks and block entities, as BDS ticks actors after its chunks. Those
+	// run the newest first, as BDS's do (Region.actInOrder).
 	Input func(e *Entity)
-	// TickAnywhere runs Physics, Publish, Serial, Think and Input even while the entity's chunk is not ticking. Without
+	// Flight runs after every entity's Input, one entity at a time on the region's
+	// goroutine, chunk by chunk and in a chunk the first to come into it first. BDS burns
+	// the fuse of TNT after the actors' ticks and moves its projectiles so, in a pass of their own after the actors' ticks, and each
+	// sees the others where they are by then: those before it in this tick's order have
+	// moved, those after it have not.
+	Flight func(e *Entity)
+	// Projectile gives it a place in the world's list of projectiles (Scheduler.flyers): BDS
+	// 1.26.70 keeps there the entities whose definition has minecraft:projectile, measured with
+	// gdb: snowballs, arrows and wind charges are in it, TNT, TNT carts and rockets are not.
+	Projectile bool
+	// Fuse runs after every entity's Input and before any Flight, in a pass of its own, for
+	// the entities with a place in the world's list of fuses (Primed, Entity.Prime): BDS 1.26.70
+	// burns the fuses of TNT in a system that runs before its projectiles' in every tick, and
+	// walks its own list of them back to front, measured with gdb (helix-bedrock/helix#63).
+	Fuse func(e *Entity)
+	// Primed gives it a place in the world's list of fuses when it is added, as a primed TNT has
+	// one from the start.
+	Primed bool
+	// TickAnywhere runs Physics, Publish, Serial, Think, Input and Flight even while the entity's chunk is not ticking. Without
 	// it an entity that is not a player's stands still where no simulation zone or ticking
 	// ticket reaches, as BDS ticks actors only in ticking chunks; a player's always ticks.
 	TickAnywhere bool
+	// Added runs once when Dimension.Add has put the entity in its region, before any player is
+	// shown it and before its first tick, on the region's tick. Nil does nothing.
+	Added func(e *Entity)
 	// Removed runs once the entity was removed, with its last state.
 	Removed func(e *Entity)
 	// Unloaded runs when the chunk of an entity that is not a player's
@@ -166,6 +235,11 @@ type EntityConfig struct {
 	// nothing. Nil means the entity is not saved. It runs on its region's
 	// tick, and the result must not be changed afterwards.
 	Save func(e *Entity) (chunk.Entity, bool)
+	// SavePlayer returns the data a player is saved with, for the chunks and players it moved
+	// items to or from, which are saved in one commit with it (Region.SaveTied); false leaves the
+	// player out. It runs on its region's tick, also while Removed runs, and the data must not be
+	// changed afterwards. Nil saves no player.
+	SavePlayer func(e *Entity) (mcdb.LinkedPlayer, bool)
 	// VisibleTo decides which players see the entity; nil is everyone in
 	// range. It runs each tick for each player in range, so a rule that
 	// changes its answer takes effect by itself: a player who may not see the
@@ -237,9 +311,7 @@ func (e *Entity) Respawn() {
 	if r == nil {
 		return
 	}
-	e.spawnMu.Lock()
-	e.spawn = nil
-	e.spawnMu.Unlock()
+	e.forgetSpawn()
 	gone := &packet.RemoveActor{EntityUniqueID: e.conf.UniqueID}
 	e.EachSeer(func(p *Entity) {
 		p.conf.Viewer.sendEntity(gone)
@@ -247,74 +319,16 @@ func (e *Entity) Respawn() {
 			p.conf.Viewer.sendEntity(pk)
 		}
 	})
+	// The entity may change again this tick: who comes to see it then is not told of that change,
+	// so the packets made here are not for them.
+	e.forgetSpawn()
 }
 
-// EntityLoader takes a saved entity of the chunk at pos that just loaded into
-// r, normally with [Region.AddLoadedEntity]. False leaves it saved in the chunk
-// as it is, as for entity types the engine does not run yet.
-type EntityLoader func(r *Region, pos mcdb.ChunkPos, saved chunk.Entity) bool
-
-// SetEntityLoader sets who turns saved entities into live ones. Set it before
-// any player joins: chunks loaded earlier keep their entities saved. Runs:
-// anywhere.
-func (d *Dimension) SetEntityLoader(fn EntityLoader) { d.entityLoader.Store(&fn) }
-
-// AddLoadedEntity adds an entity from the saved data of the chunk at pos,
-// which it stays in whatever its position says, until it moves. Runs: only in
-// an EntityLoader.
-func (r *Region) AddLoadedEntity(pos mcdb.ChunkPos, conf EntityConfig) *Entity {
-	e := &Entity{d: r.d, conf: conf, pos: conf.Pos, rot: conf.Rot, chunk: pos}
-	r.addEntity(e)
-	return e
-}
-
-// loadEntities offers the saved entities of a chunk that just loaded to the
-// EntityLoader and leaves those it did not take. It reports whether it took
-// any.
-func (r *Region) loadEntities(c *Chunk) bool {
-	load := r.d.entityLoader.Load()
-	if load == nil {
-		return false
-	}
-	took := false
-	kept := c.col.Entities[:0]
-	for _, saved := range c.col.Entities {
-		if (*load)(r, c.pos, saved) {
-			took = true
-			continue
-		}
-		kept = append(kept, saved)
-	}
-	c.col.Entities = kept
-	return took
-}
-
-// holdsSaved reports whether a live entity in the chunk at pos is saved with
-// it.
-func (r *Region) holdsSaved(pos mcdb.ChunkPos) bool {
-	for _, e := range r.byChunk[pos] {
-		if e.conf.Save != nil {
-			return true
-		}
-	}
-	return false
-}
-
-// entitiesToSave returns the chunk's saved entities the engine does not run
-// plus the live ones, and whether there were any live ones.
-func (r *Region) entitiesToSave(c *Chunk) ([]chunk.Entity, bool) {
-	all := slices.Clip(c.col.Entities)
-	live := false
-	for _, e := range r.byChunk[c.pos] {
-		if e.conf.Save == nil {
-			continue
-		}
-		if saved, ok := e.conf.Save(e); ok {
-			all = append(all, saved)
-			live = true
-		}
-	}
-	return all, live
+// forgetSpawn has the entity's spawn packets made anew when they are next asked for.
+func (e *Entity) forgetSpawn() {
+	e.spawnMu.Lock()
+	e.spawn = nil
+	e.spawnMu.Unlock()
 }
 
 // NewEntity makes an entity of conf in no region yet: Add puts it in. The caller that
@@ -329,15 +343,17 @@ func (d *Dimension) NewEntity(conf EntityConfig) *Entity {
 }
 
 // Add puts an entity made by NewEntity in its viewer's region for a player, else in
-// the region that owns its chunk, on that region's next tick. An entity that is not
+// the region that owns its chunk. As on BDS, what is added before the chunks tick (by queued work
+// or a player) or by a block's tick in the entity's own chunk ticks in that same tick; what is
+// added later, by a block entity, an entity or a circuit, in the next. An entity that is not
 // a player's is unloaded at once (see EntityConfig.Unloaded) if nothing else keeps its
 // chunk loaded. Runs: anywhere.
 func (d *Dimension) Add(e *Entity) {
 	if e.conf.Viewer != nil {
-		d.postViewer(e.conf.Viewer, func(r *Region) { r.addEntity(e) })
+		d.postViewer(e.conf.Viewer, func(r *Region) { r.addNew(e, true) })
 		return
 	}
-	d.RunAt(e.chunk, func(r *Region) { r.addEntity(e) })
+	d.runAt(e.chunk, entry{add: e})
 }
 
 // AddEntity makes an entity of conf and adds it, as NewEntity then Add do. Runs: anywhere.
@@ -353,7 +369,7 @@ func (e *Entity) Saved() (chunk.Entity, bool) {
 	if e.conf.Save == nil {
 		return chunk.Entity{}, false
 	}
-	return e.conf.Save(e)
+	return e.save()
 }
 
 // UniqueID returns the entity's unique ID. Runs: anywhere.
@@ -383,8 +399,10 @@ func (e *Entity) ActorBox() (minimum, maximum mgl32.Vec3, ok bool) {
 // (which no search runs in).
 func (e *Entity) SetActorBox(minimum, maximum mgl32.Vec3) {
 	e.box = actorBox{lo: minimum, hi: maximum, set: true}
-	if e.actors != nil {
-		e.actors.boxes[e.slot] = e.box
+	for _, s := range [...]*listSlot{&e.actors, &e.targets, &e.hearers, &e.pushed} {
+		if s.list != nil {
+			s.list.boxes[s.at] = e.box
+		}
 	}
 }
 
@@ -394,9 +412,14 @@ func (e *Entity) Rotation() Rotation { return e.rot }
 // Region returns the region the entity belongs to. Runs: owner (the
 // entity's region tick, where it cannot change).
 func (e *Entity) Region() *Region {
-	e.d.mu.Lock()
-	defer e.d.mu.Unlock()
-	return e.region
+	return e.regionNow.Load()
+}
+
+// setRegion sets the region the entity belongs to. Runs: with d.mu held.
+func (e *Entity) setRegion(r *Region) {
+	e.region = r
+	e.acts, e.actTurn = 0, 0 // they count by its region's ticks and marks
+	e.regionNow.Store(r)
 }
 
 // OnGround reports whether the entity stands on the ground. Runs: owner.
@@ -404,6 +427,10 @@ func (e *Entity) OnGround() bool { return e.onGround }
 
 // Tick returns the client tick of a player's last movement. Runs: owner.
 func (e *Entity) Tick() uint64 { return e.tick }
+
+// MoveAgain asks for the entity's Move once more at the end of the next tick, also when it
+// keeps still until then: its Move held back what it had to send. Runs: owner, from Move.
+func (e *Entity) MoveAgain() { e.moved = true }
 
 // Apply moves the entity; the players who see it get the movement at the
 // end of the tick. An entity that is not a player's stays where it is, and
@@ -415,6 +442,9 @@ func (e *Entity) Apply(m Movement) bool {
 		return false
 	}
 	c := chunkOf(m.Pos)
+	if e.conf.TickAnywhere && e.conf.Viewer == nil && m.Pos != e.pos {
+		r.reachAhead(e.pos, m.Pos)
+	}
 	if c != e.chunk && e.conf.Viewer == nil && !r.canEnter(c) {
 		return false
 	}
@@ -425,40 +455,28 @@ func (e *Entity) Apply(m Movement) bool {
 		e.moved = true
 	}
 	e.pos, e.rot, e.onGround, e.tick = m.Pos, m.Rot, m.OnGround, m.Tick
-	if c != e.chunk {
-		r.unindex(e)
-		e.chunk = c
-		r.indexChunk(e)
-		if e.conf.Viewer == nil && !r.owns(c) {
-			r.leaving = append(r.leaving, e)
+	switch {
+	case c == e.chunk:
+		if e.stray {
+			e.stray = false
+			r.dropStray(e)
 		}
+	case !m.Teleport && r.simulating && !r.entityTicks(e):
+		if !e.stray {
+			e.stray, e.strayAt = true, r.d.sched.checks.Load()
+			r.strays = append(r.strays, e)
+		}
+	case e.conf.Viewer != nil || !r.listsHeld:
+		r.changeChunk(e, c)
+	case !e.crossing:
+		if e.stray {
+			r.dropStray(e)
+			e.stray = false
+		}
+		e.crossing = true
+		r.crossing = append(r.crossing, e)
 	}
 	return true
-}
-
-// canEnter reports whether an entity may move into the chunk at pos: it is
-// loaded here, or its section belongs to another region, which checks the
-// chunk when the entity arrives.
-func (r *Region) canEnter(pos mcdb.ChunkPos) bool {
-	if _, ok := r.chunks[pos]; ok {
-		return true
-	}
-	if r.owns(pos) {
-		return false
-	}
-	r.d.mu.Lock()
-	_, ok := r.d.sections[r.d.sectionOf(pos)]
-	r.d.mu.Unlock()
-	return ok
-}
-
-// ForEachKnown calls fn with the unique ID of every entity the player entity e has shown
-// its client, for a client that is moved to another dimension it sees as its own and must
-// forget them. Runs: e's region.
-func (e *Entity) ForEachKnown(fn func(id int64)) {
-	for _, k := range e.known {
-		fn(k.id)
-	}
 }
 
 // Remove removes the entity on its region's next tick; the players who see
@@ -489,14 +507,106 @@ func floor(f float32) int32 {
 	return i
 }
 
+// Place is where a new entity can go: a [Dimension], from anywhere, or the [Region] that runs, whose own
+// chunks take it at once. What makes entities takes a Place, so that a command's or a block's entity is
+// there for whatever comes next in the same tick, as on BDS, and a plugin's or the console's still
+// finds its way from any goroutine.
+type Place interface {
+	// NewEntity makes an entity of conf in no region yet.
+	NewEntity(conf EntityConfig) *Entity
+	// Add puts an entity made by NewEntity in the world.
+	Add(e *Entity)
+	// RunAt runs fn on the region that owns the chunk at pos.
+	RunAt(pos mcdb.ChunkPos, fn func(*Region))
+	// Rand is the generator for what is rolled about the entity before it is added.
+	Rand() *rand.Rand
+}
+
+// NewEntity is [Dimension.NewEntity]. Runs: anywhere.
+func (r *Region) NewEntity(conf EntityConfig) *Entity { return r.d.NewEntity(conf) }
+
+// RunAt runs fn at once when r holds the chunk at pos, else as [Dimension.RunAt] does. Runs: owner.
+func (r *Region) RunAt(pos mcdb.ChunkPos, fn func(*Region)) {
+	if r.takesNow(pos) {
+		fn(r)
+		return
+	}
+	r.d.RunAt(pos, fn)
+}
+
+// takesNow reports that an entity can join r in the chunk at pos right now: r holds the chunk and is
+// not going through its list to take the removed ones out (sweepRemoved).
+func (r *Region) takesNow(pos mcdb.ChunkPos) bool {
+	_, ok := r.chunks[pos]
+	return ok && !r.sweeping
+}
+
+// addNow takes e into its chunk, which takes it now, and has the two saved together with what acts.
+func (r *Region) addNow(e *Entity, show bool) {
+	r.addNew(e, show)
+	if e.conf.Save != nil {
+		r.touch(r.chunks[e.chunk])
+	}
+}
+
+// AddEntityNow adds an entity of conf to r at once, as [Region.Add] does, and always sends its spawn
+// straight away to the players in r who would be shown it. It is for an entity that another entity points at in the same
+// tick, such as a leash knot a mob is tied to: the client must know it before the
+// reference arrives, as BDS sends an actor's spawn when it is added. False, and nothing
+// added, when r cannot take it now, as when it does not hold the chunk of conf.Pos: use [Dimension.AddEntity] then.
+// Runs: owner.
+func (r *Region) AddEntityNow(conf EntityConfig) (*Entity, bool) {
+	if !r.takesNow(chunkOf(conf.Pos)) {
+		return nil, false
+	}
+	e := r.d.NewEntity(conf)
+	r.addNow(e, true)
+	return e, true
+}
+
+// addNew takes an entity new to the world into the region, which lets every stray one go to
+// its own chunk (settleStrays). show has the players near it see it before it ticks.
+func (r *Region) addNew(e *Entity, show bool) {
+	r.d.CheckEntityChunks()
+	r.addEntity(e)
+	if e.conf.Added != nil && !e.gone {
+		e.conf.Added(e)
+	}
+	if show && e.conf.Viewer == nil && !e.gone {
+		r.showNew(e)
+	}
+}
+
+// showNew shows an entity new to the world to the players in range at once, not at the tick's
+// end, for one added before the chunks tick: it ticks before that, and on BDS 1.26.70 such an
+// entity is first seen where it starts (a summoned mob, a thrown snowball), but one a block's tick
+// adds is first seen where its first tick took it (a dispenser's egg, falling sand).
+func (r *Region) showNew(e *Entity) {
+	r2 := r.d.entityView.Load()
+	for _, p := range r.players {
+		dx, dz := e.chunk[0]-p.chunk[0], e.chunk[1]-p.chunk[1]
+		if dx*dx+dz*dz > r2 || !p.MaySee(e) || e.conf.VisibleTo != nil && !e.conf.VisibleTo(p) {
+			continue
+		}
+		if _, ok := p.known[e]; ok {
+			continue
+		}
+		p.known[e] = known{id: e.conf.UniqueID}
+		for _, pk := range r.spawnPacketsFor(e, p) {
+			p.conf.Viewer.sendEntity(pk)
+		}
+	}
+}
+
 // addEntity takes an entity into the region.
 func (r *Region) addEntity(e *Entity) {
 	if e.gone {
 		return
 	}
 	r.d.mu.Lock()
-	e.region = r
+	e.setRegion(r)
 	r.d.mu.Unlock()
+	r.d.sched.takeSlots(e)
 	r.insertEntity(e)
 }
 
@@ -505,234 +615,74 @@ func (r *Region) addEntity(e *Entity) {
 func (r *Region) insertEntity(e *Entity) {
 	i, _ := slices.BinarySearchFunc(r.entities, e, byRuntimeID)
 	r.entities = slices.Insert(r.entities, i, e)
+	r.d.roll.add(e)
 	r.indexChunk(e)
+	if e.stray {
+		r.strays = append(r.strays, e)
+	}
 	if e.known != nil {
 		j, _ := slices.BinarySearchFunc(r.players, e, byRuntimeID)
 		r.players = slices.Insert(r.players, j, e)
 	}
 }
 
-// syncPlayers rebuilds players from entities, after entities were taken out of it.
-func (r *Region) syncPlayers() {
-	clear(r.players)
-	r.players = r.players[:0]
-	for _, e := range r.entities {
-		if e.known != nil {
-			r.players = append(r.players, e)
-		}
-	}
-}
-
-func byRuntimeID(a, b *Entity) int { return cmp.Compare(a.conf.RuntimeID, b.conf.RuntimeID) }
-
-// unindex takes e out of the chunk index.
-func (r *Region) unindex(e *Entity) {
-	dropFrom(r.byChunk, e.chunk, e)
-	if e.conf.Actor {
-		r.dropActor(e)
-	}
-}
-
-// actorList is a chunk's actors in order, with each one's box (SetActorBox) kept beside it
-// in one flat slice, so a search reads boxes without visiting the entities.
-type actorList struct {
-	ents  []*Entity
-	boxes []actorBox
-}
-
-// actorBox is an actor's box as its owner set it; set is false until it has.
-type actorBox struct {
-	lo, hi mgl32.Vec3
-	set    bool
-}
-
-// misses reports that b is set and does not overlap minimum to maximum, edges touching
-// not counted.
-func (b *actorBox) misses(minimum, maximum mgl32.Vec3) bool {
-	return b.set && (b.lo[0] >= maximum[0] || b.hi[0] <= minimum[0] || b.lo[1] >= maximum[1] || b.hi[1] <= minimum[1] ||
-		b.lo[2] >= maximum[2] || b.hi[2] <= minimum[2])
-}
-
-// addActor puts e at the end of its chunk's actor list.
-func (r *Region) addActor(e *Entity) {
-	l := r.actorsByChunk[e.chunk]
-	if l == nil {
-		l = &actorList{}
-		r.actorsByChunk[e.chunk] = l
-	}
-	e.actors, e.slot = l, len(l.ents)
-	l.ents = append(l.ents, e)
-	l.boxes = append(l.boxes, e.box)
-}
-
-// dropActor takes e out of its chunk's actor list, keeping the others' order, and deletes
-// the list once empty.
-func (r *Region) dropActor(e *Entity) {
-	l := e.actors
-	if l == nil {
+// OnEntityRemoved sets what is told of every entity of the dimension removed for good (Remove,
+// a death), after its own Removed, on its region's tick; not of one whose chunk unloads.
+// Nil tells nothing. Runs: anywhere.
+func (d *Dimension) OnEntityRemoved(fn func(e *Entity)) {
+	if fn == nil {
+		d.entityRemoved.Store(nil)
 		return
 	}
-	i := e.slot
-	l.ents = slices.Delete(l.ents, i, i+1)
-	l.boxes = slices.Delete(l.boxes, i, i+1)
-	for j := i; j < len(l.ents); j++ {
-		l.ents[j].slot = j
-	}
-	e.actors = nil
-	if len(l.ents) == 0 && r.actorsByChunk[e.chunk] == l {
-		delete(r.actorsByChunk, e.chunk)
-	}
-}
-
-// indexChunk puts e in the lists of its chunk.
-func (r *Region) indexChunk(e *Entity) {
-	r.byChunk[e.chunk] = append(r.byChunk[e.chunk], e)
-	if e.conf.Actor {
-		r.addActor(e)
-	}
-}
-
-// dropFrom takes e out of the chunk's list in lists, deleting the chunk's entry when that
-// empties it.
-func dropFrom(lists map[mcdb.ChunkPos][]*Entity, pos mcdb.ChunkPos, e *Entity) {
-	list := slices.DeleteFunc(lists[pos], func(o *Entity) bool { return o == e })
-	if len(list) == 0 {
-		delete(lists, pos)
-		return
-	}
-	lists[pos] = list
-}
-
-// handOff gives the entities that moved into another region's section this
-// tick to that region, for its next tick. The players here who saw them
-// lose them in the next visibility pass. Runs at the end of the tick.
-func (r *Region) handOff() {
-	for i, e := range r.leaving {
-		r.leaving[i] = nil
-		if e.gone || e.region != r || r.owns(e.chunk) {
-			continue
-		}
-		r.unindex(e)
-		r.entities = slices.DeleteFunc(r.entities, func(o *Entity) bool { return o == e })
-		if e.known != nil {
-			r.syncPlayers()
-		}
-		r.d.mu.Lock()
-		e.region = nil
-		r.d.mu.Unlock()
-		if !r.d.postAt(e.chunk, func(o *Region) { o.arriveEntity(e) }) {
-			unload(e)
-		}
-	}
-	r.leaving = r.leaving[:0]
-}
-
-// arriveEntity takes an entity handed over by another region. The region it left cannot see
-// whether the chunk is loaded here, and no chunk holds the entity meanwhile, so one that comes
-// before its chunk waits for it: unloading it would lose it from the saved world.
-func (r *Region) arriveEntity(e *Entity) {
-	if !r.owns(e.chunk) {
-		// The section went to another region on the way.
-		if !r.d.postAt(e.chunk, func(o *Region) { o.arriveEntity(e) }) {
-			unload(e)
-		}
-		return
-	}
-	r.runAt(e.chunk, func(o *Region) { o.addEntity(e) })
-}
-
-// unloadChunkEntities unloads the entities of a chunk that unloads, except
-// players', which go with their viewers.
-func (r *Region) unloadChunkEntities(pos mcdb.ChunkPos) {
-	var out []*Entity
-	for _, e := range r.byChunk[pos] {
-		if e.conf.Viewer == nil {
-			out = append(out, e)
-		}
-	}
-	if len(out) == 0 {
-		return
-	}
-	r.entities = slices.DeleteFunc(r.entities, func(e *Entity) bool { return slices.Contains(out, e) })
-	r.syncPlayers()
-	for _, e := range out {
-		r.removeEntity(e)
-		r.d.mu.Lock()
-		e.region = nil
-		r.d.mu.Unlock()
-		unload(e)
-	}
-}
-
-// unload ends an entity that is in no region's lists any more.
-func unload(e *Entity) {
-	e.gone = true
-	if e.conf.Unloaded != nil {
-		e.conf.Unloaded(e)
-	}
-}
-
-// tickPlayers runs the players' ticks and the packets they queued, before the chunks tick,
-// as BDS handles packets before its level tick.
-func (r *Region) tickPlayers() { r.tickEntities(true) }
-
-// tickActors runs every other entity's tick after the chunks' block ticks and block
-// entities, as BDS ticks actors after its chunks: a piston's push this tick is seen by
-// what it pushed in the same tick.
-func (r *Region) tickActors() { r.tickEntities(false) }
-
-// tickEntities sweeps out removed entities, then runs the players' (players) or the
-// others' Physics, Publish, Serial and Think, then their Input in runtime ID order.
-func (r *Region) tickEntities(players bool) {
-	r.sweepRemoved()
-	r.thinkers = r.thinkers[:0]
-	for _, e := range r.entities {
-		if (e.conf.Viewer != nil) != players {
-			continue
-		}
-		// While the world's ticks are frozen only the entities kept ticking (what a player
-		// rides) run.
-		e.frozen = !r.entityTicks(e) || !players && !r.simulating && e.keepTick != r.ticks
-		if (e.conf.Physics != nil || e.conf.Publish != nil || e.conf.Serial != nil || e.conf.Think != nil) && !e.frozen {
-			r.thinkers = append(r.thinkers, e)
-		}
-	}
-	if len(r.thinkers) > 0 {
-		r.runThinkers()
-	}
-	// Input may move entities between chunks, never add or remove them.
-	for _, e := range r.entities {
-		if (e.conf.Viewer != nil) == players && e.conf.Input != nil && !e.frozen {
-			e.conf.Input(e)
-		}
-	}
+	d.entityRemoved.Store(&fn)
 }
 
 // sweepRemoved drops the entities removed since it last ran.
 func (r *Region) sweepRemoved() {
-	removed := false
-	for _, e := range r.entities {
+	gone := r.goneScratch[:0]
+	for i := len(r.entities) - 1; i >= 0; i-- {
+		e := r.entities[i]
 		e.inMu.Lock()
-		removed = removed || e.removed
+		if e.removed {
+			gone = append(gone, e)
+		}
 		e.inMu.Unlock()
 	}
-	if !removed {
+	if len(gone) == 0 {
 		return
 	}
+	r.d.sched.giveBack(gone)
+	clear(gone)
+	r.goneScratch = gone[:0]
+	r.sweeping = true
+	defer func() { r.sweeping = false }()
 	r.entities = slices.DeleteFunc(r.entities, func(e *Entity) bool {
 		e.inMu.Lock()
 		rem := e.removed
 		e.inMu.Unlock()
 		if rem {
+			// One removed since the places went back gives its own now.
+			r.d.sched.giveSlots(e)
 			r.removeEntity(e)
+			r.d.roll.drop(e)
 			if e.conf.Removed != nil {
+				r.source.e = e
 				e.conf.Removed(e)
+				r.acted()
+			}
+			if fn := r.d.entityRemoved.Load(); fn != nil {
+				(*fn)(e)
+			}
+			if e.pass != nil {
+				// Removed the tick it set off: it comes nowhere.
+				r.d.saves.abandon(e.pass)
+				e.pass = nil
 			}
 			// Whoever still holds the entity sees it in no region from here on: a check that
 			// it is in the region asking cannot let anything reach an entity whose owner has
 			// already let go of it (a player that left saves while this tick goes on).
 			r.d.mu.Lock()
-			e.region = nil
+			e.setRegion(nil)
 			r.d.mu.Unlock()
 		}
 		return rem
@@ -740,86 +690,10 @@ func (r *Region) sweepRemoved() {
 	r.syncPlayers()
 }
 
-// KeepTicking makes e tick in this region tick even though the world's ticks are frozen
-// (Scheduler.Freeze): for what a player rides, so vehicles stay usable. It lasts for this
-// tick only, and must be called before the entities tick: from a player's own tick. Runs:
-// owner.
-func (r *Region) KeepTicking(e *Entity) {
-	if e != nil {
-		e.keepTick = r.ticks
-	}
-}
-
-// stillEntities tells the viewers of every entity that stopped ticking with the world's
-// ticks that it has no motion, so clients do not let it drift on while it stands still.
-// Runs when a region's simulation stops, after its players ticked.
-func (r *Region) stillEntities() {
-	for _, e := range r.entities {
-		if e.conf.Viewer == nil && e.keepTick != r.ticks {
-			e.Send(&packet.SetActorMotion{EntityRuntimeID: e.RuntimeID(), Tick: e.tick})
-		}
-	}
-}
-
-// entityTicks reports whether e ticks this tick: a player's entity always, any other while
-// its chunk ticked last tick (BDS ticks actors only in ticking chunks) or with TickAnywhere.
-func (r *Region) entityTicks(e *Entity) bool {
-	if e.conf.Viewer != nil || e.conf.TickAnywhere {
-		return true
-	}
-	recent, _ := r.ChunkTicked(e.chunk)
-	return recent
-}
-
-// runThinkers runs the thinking entities' Physics, Publish, Serial and Think, each phase
-// over all of them before the next starts.
-func (r *Region) runThinkers() {
-	if r.thinkFn == nil {
-		r.physicsFn, r.publishFn, r.thinkFn = r.physics, r.publish, r.think
-	}
-	n := len(r.thinkers)
-	r.Parallel(n, r.physicsFn)
-	r.Parallel(n, r.publishFn)
-	r.runSerial()
-	r.Parallel(n, r.thinkFn)
-	clear(r.thinkers)
-}
-
-// runSerial runs the thinking entities' Serial one at a time, newest first: the region
-// keeps entities by runtime ID, which grows with each new entity, and BDS's systems visit
-// the newest actor first.
-func (r *Region) runSerial() {
-	for i := len(r.thinkers) - 1; i >= 0; i-- {
-		if e := r.thinkers[i]; e.conf.Serial != nil {
-			e.conf.Serial(e)
-		}
-	}
-}
-
-// physics runs the Physics of the i-th thinking entity.
-func (r *Region) physics(i int) {
-	if e := r.thinkers[i]; e.conf.Physics != nil {
-		e.conf.Physics(e)
-	}
-}
-
-// publish runs the Publish of the i-th thinking entity.
-func (r *Region) publish(i int) {
-	if e := r.thinkers[i]; e.conf.Publish != nil {
-		e.conf.Publish(e)
-	}
-}
-
-// think runs the Think of the i-th thinking entity.
-func (r *Region) think(i int) {
-	if e := r.thinkers[i]; e.conf.Think != nil {
-		e.conf.Think(e)
-	}
-}
-
 // removeEntity takes e out of the world and tells the players who see it.
 func (r *Region) removeEntity(e *Entity) {
 	e.gone = true
+	r.d.sched.giveSlots(e)
 	r.unindex(e)
 	pk := &packet.RemoveActor{EntityUniqueID: e.conf.UniqueID}
 	for _, p := range r.players {
@@ -828,234 +702,53 @@ func (r *Region) removeEntity(e *Entity) {
 			p.conf.Viewer.sendEntity(pk)
 		}
 	}
+	for _, k := range e.known {
+		e.forgot = append(e.forgot, k.id)
+	}
 	clear(e.known)
 }
 
-// updateVisibility shows each player the entities that came into its disc
-// and removes those that left it, as BDS does every tick.
-func (r *Region) updateVisibility() {
-	r2 := r.d.entityView.Load()
-	n := int32(0)
-	for (n+1)*(n+1) <= r2 {
-		n++
-	}
-	r.visR2, r.visN = r2, n
-	r.collectSeers()
-	if r.visFn == nil {
-		r.visFn = r.visibility
-	}
-	// Each player's scan only changes what that player knows and sends to that player, so a
-	// crowded region scans its players on several cores.
-	r.Parallel(len(r.seers), r.visFn)
-	clear(r.seers)
+// Location is a place in a dimension and the way something there faces: a player's
+// Location is its feet, its dimension and its rotation. The zero Location is in no
+// dimension.
+type Location struct {
+	Dimension *Dimension
+	Position  mgl32.Vec3
+	Rotation  Rotation
 }
 
-// collectSeers lists the players in the region (the entities that are shown others).
-func (r *Region) collectSeers() {
-	r.seers = r.seers[:0]
-	for _, p := range r.entities {
-		if p.known != nil {
-			r.seers = append(r.seers, p)
-		}
-	}
+// BlockPos is the block Position is in.
+func (l Location) BlockPos() cube.Pos { return BlockAt(l.Position) }
+
+// Direction is the unit vector the Location's rotation looks along.
+func (l Location) Direction() mgl32.Vec3 { return l.Rotation.Direction() }
+
+// Add is l moved by v, facing the same way.
+func (l Location) Add(v mgl32.Vec3) Location {
+	l.Position = l.Position.Add(v)
+	return l
 }
 
-// visibility is one player's part of updateVisibility. VisibleTo, StaySeen, Spawn and SpawnFor
-// run here, maybe for several players at once.
-func (r *Region) visibility(i int) {
-	p, r2, n := r.seers[i], r.visR2, r.visN
-	for dx := -n; dx <= n; dx++ {
-		for dz := -n; dz <= n; dz++ {
-			if dx*dx+dz*dz > r2 {
-				continue
-			}
-			for _, o := range r.byChunk[mcdb.ChunkPos{p.chunk[0] + dx, p.chunk[1] + dz}] {
-				if o == p || !p.MaySee(o) || o.conf.VisibleTo != nil && !o.conf.VisibleTo(p) {
-					continue
-				}
-				if k, ok := p.known[o]; ok {
-					k.seen = true
-					p.known[o] = k
-					continue
-				}
-				p.known[o] = known{id: o.conf.UniqueID, seen: true}
-				for _, pk := range r.spawnPacketsFor(o, p) {
-					p.conf.Viewer.sendEntity(pk)
-				}
-			}
-		}
+// Distance is how far o's position is from l's. Two Locations in different dimensions are
+// infinitely far apart; one in no dimension is measured from either.
+func (l Location) Distance(o Location) float32 {
+	if l.Dimension != nil && o.Dimension != nil && l.Dimension != o.Dimension {
+		return float32(math.Inf(1))
 	}
-	for o, k := range p.known {
-		if !k.seen {
-			if o.conf.StaySeen != nil && o.region == r && p.MaySee(o) && o.conf.StaySeen(p) {
-				continue
-			}
-			delete(p.known, o)
-			p.conf.Viewer.sendEntity(&packet.RemoveActor{EntityUniqueID: k.id})
-			continue
-		}
-		k.seen = false
-		p.known[o] = k
-	}
+	return l.Position.Sub(o.Position).Len()
 }
 
-// spawnPacketsFor returns the packets that show o to the player p: its own if
-// it has SpawnFor, else the ones shared by every player.
-func (r *Region) spawnPacketsFor(o, p *Entity) []packet.Packet {
-	if o.conf.SpawnFor != nil {
-		return o.conf.SpawnFor(p)
-	}
-	return r.spawnPackets(o)
+// Direction is the unit vector the rotation looks along: yaw 0 faces south (+Z) and 90 west
+// (-X), pitch 90 looks straight down. The head's yaw is not used.
+func (r Rotation) Direction() mgl32.Vec3 { return LookVector(r.Yaw, r.Pitch) }
+
+// LookVector is the unit vector of a yaw and a pitch in degrees, as Rotation.Direction.
+func LookVector(yaw, pitch float32) mgl32.Vec3 {
+	y, p := float64(yaw)*math.Pi/180, float64(pitch)*math.Pi/180
+	return mgl32.Vec3{float32(-math.Sin(y) * math.Cos(p)), float32(-math.Sin(p)), float32(math.Cos(y) * math.Cos(p))}
 }
 
-// spawnPackets returns o's spawn packets, built once per tick of the region.
-func (r *Region) spawnPackets(o *Entity) []packet.Packet {
-	if o.conf.Spawn == nil {
-		return nil
-	}
-	o.spawnMu.Lock()
-	defer o.spawnMu.Unlock()
-	if o.spawn == nil || o.spawnIn != r || o.spawnTick != r.ticks {
-		o.spawn, o.spawnIn, o.spawnTick = o.conf.Spawn(o), r, r.ticks
-	}
-	return o.spawn
-}
-
-// sendMovement sends each entity that moved this tick to the players who
-// see it: one packet per entity, shared by all of them.
-func (r *Region) sendMovement() {
-	// The moves are built in runtime ID order on the region's goroutine; what they send is
-	// kept in one ordered list, then every player takes its share of it, in parallel when
-	// the region is crowded. Each player gets the same packets in the same order as when
-	// sent one by one.
-	r.fanout = true
-	for _, e := range r.entities {
-		if !e.moved {
-			continue
-		}
-		e.moved = false
-		if e.conf.Move == nil {
-			continue
-		}
-		if pk := e.conf.Move(e); pk != nil {
-			r.outbox = append(r.outbox, outItem{from: e, pk: pk})
-		}
-	}
-	r.fanout = false
-	if len(r.outbox) == 0 {
-		return
-	}
-	r.collectSeers()
-	r.encodeOutbox()
-	if r.fanFn == nil {
-		r.fanFn = r.fanOut
-	}
-	r.Parallel(len(r.seers), r.fanFn)
-	clear(r.seers)
-	clear(r.outbox)
-	r.outbox = r.outbox[:0]
-}
-
-// encodeOutbox encodes each packet meant for more than one player once, so the fan-out
-// hands every player the same bytes instead of encoding a packet per player: with 400
-// players in view that is 400 encodes of each move saved, and no allocation.
-func (r *Region) encodeOutbox() {
-	if r.raw == nil {
-		r.raw = packet.NewRawWriter(r.d.conf.ShieldID)
-	}
-	r.rawArena, r.rawEnds = r.rawArena[:0], r.rawEnds[:0]
-	for _, it := range r.outbox {
-		if it.to == nil {
-			if arena, err := r.raw.Append(r.rawArena, it.pk); err == nil {
-				r.rawArena = arena
-			}
-		}
-		r.rawEnds = append(r.rawEnds, len(r.rawArena))
-	}
-	// The views are taken once the arena stops growing.
-	start := 0
-	for i, end := range r.rawEnds {
-		if end > start {
-			r.outbox[i].raw = r.rawArena[start:end:end]
-		}
-		start = end
-	}
-}
-
-// fanOut sends one player the movement phase's packets meant for it.
-func (r *Region) fanOut(i int) {
-	p := r.seers[i]
-	for _, it := range r.outbox {
-		if it.to != nil {
-			if it.to == p {
-				p.conf.Viewer.sendEntity(it.pk)
-			}
-			continue
-		}
-		if _, ok := p.known[it.from]; ok {
-			p.conf.Viewer.sendEntityRaw(it.pk, it.raw)
-		}
-	}
-}
-
-// AppendEntities appends every entity in this region to dst, so a caller reusing dst
-// allocates nothing. Runs: owner.
-func (r *Region) AppendEntities(dst []*Entity) []*Entity { return append(dst, r.entities...) }
-
-// AppendPlayers appends the players' entities in this region (those with a Viewer) to dst,
-// in runtime ID order, without walking the region's other entities. Runs: owner, or a
-// phase that runs entities in parallel (the list changes only between phases).
-func (r *Region) AppendPlayers(dst []*Entity) []*Entity { return append(dst, r.players...) }
-
-// AppendEntitiesIn appends the entities in this region standing in the chunks
-// the area touches to dst, so a caller reusing dst allocates nothing. The
-// caller checks positions. Runs: owner, or a phase that runs entities in parallel
-// (entities are added and change chunks only in serial phases).
-func (r *Region) AppendEntitiesIn(dst []*Entity, minX, minZ, maxX, maxZ float32) []*Entity {
-	lo, hi := chunkOf(mgl32.Vec3{minX, 0, minZ}), chunkOf(mgl32.Vec3{maxX, 0, maxZ})
-	for x := lo[0]; x <= hi[0]; x++ {
-		for z := lo[1]; z <= hi[1]; z++ {
-			dst = append(dst, r.byChunk[mcdb.ChunkPos{x, z}]...)
-		}
-	}
-	return dst
-}
-
-// AppendActorsTouching is AppendActorsIn for the chunks under minimum to maximum widened by
-// grow on x and z, leaving out the actors whose box (SetActorBox) misses minimum to maximum,
-// in the same order. An actor with no box set is always kept. Searches in crowds (mobs
-// pushing each other) then never ask the owners of the many actors far off. Runs: owner,
-// or a phase that runs entities in parallel.
-func (r *Region) AppendActorsTouching(dst []*Entity, minimum, maximum mgl32.Vec3, grow float32) []*Entity {
-	lo := chunkOf(mgl32.Vec3{minimum[0] - grow, 0, minimum[2] - grow})
-	hi := chunkOf(mgl32.Vec3{maximum[0] + grow, 0, maximum[2] + grow})
-	for x := lo[0]; x <= hi[0]; x++ {
-		for z := lo[1]; z <= hi[1]; z++ {
-			l := r.actorsByChunk[mcdb.ChunkPos{x, z}]
-			if l == nil {
-				continue
-			}
-			for i := range l.boxes {
-				if !l.boxes[i].misses(minimum, maximum) {
-					dst = append(dst, l.ents[i])
-				}
-			}
-		}
-	}
-	return dst
-}
-
-// AppendActorsIn is AppendEntitiesIn for the entities added with EntityConfig.Actor alone,
-// in the same order, so a search for living things near thousands of items or clouds
-// walks only the living. Runs: owner, or a phase that runs entities in parallel.
-func (r *Region) AppendActorsIn(dst []*Entity, minX, minZ, maxX, maxZ float32) []*Entity {
-	lo, hi := chunkOf(mgl32.Vec3{minX, 0, minZ}), chunkOf(mgl32.Vec3{maxX, 0, maxZ})
-	for x := lo[0]; x <= hi[0]; x++ {
-		for z := lo[1]; z <= hi[1]; z++ {
-			if l := r.actorsByChunk[mcdb.ChunkPos{x, z}]; l != nil {
-				dst = append(dst, l.ents...)
-			}
-		}
-	}
-	return dst
+// BlockAt is the block a position is in.
+func BlockAt(v mgl32.Vec3) cube.Pos {
+	return cube.Pos{int(math.Floor(float64(v[0]))), int(math.Floor(float64(v[1]))), int(math.Floor(float64(v[2])))}
 }

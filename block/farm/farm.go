@@ -18,20 +18,22 @@
 // sugar cane, cactus) are in plants.go. Bamboo and kelp are in bamboo.go; vines, weeping, twisting and cave vines in vines.go; big and
 // small dripleaf in dripleaf.go; sea pickles in pickle.go. Not ported: saplings, mobs trampling
 // (only players do in Helix), and raids eating crops (minecraft:on_raided).
+//
+// API: advanced (block behaviour follows Minecraft versions).
 package farm
 
 import (
 	"math/rand/v2"
 	"sync/atomic"
 
+	"github.com/helix-bedrock/helix-data/blockname"
+	"github.com/helix-bedrock/helix-data/statename"
 	"github.com/helix-bedrock/helix/game/daytime"
+	"github.com/helix-bedrock/helix/game/direction"
 	"github.com/helix-bedrock/helix/game/weather"
 	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/world/cube"
-
-	"github.com/helix-bedrock/helix-data/blockname"
-	"github.com/helix-bedrock/helix-data/statename"
 )
 
 // Blocks farming reads and places.
@@ -62,10 +64,11 @@ const (
 	// stemBoneMealMin and stemBoneMealSpread: bone meal adds 2 + up to 2 stages.
 	stemBoneMealMin, stemBoneMealSpread = 2, 3
 	// soilDry and soilWet are what one farmland block under a crop adds to its growth
-	// speed, a quarter of it off the middle; nearCrop halves it.
+	// speed, a quarter of it off the middle; NearCrop halves it.
 	soilDry, soilWet = 1, 3
 	offMiddle        = 0.25
-	nearCrop         = 0.5
+	// NearCrop is what the growth speed is multiplied by when the same crop stands beside it.
+	NearCrop = 0.5
 	// surviveDelay is the tick that breaks what lost its footing.
 	surviveDelay = 1
 	// trampleSlack is taken off the fall before the trample odds; trampleVolume is the
@@ -106,12 +109,25 @@ type kind uint8
 const (
 	kindNone kind = iota
 	kindFarmland
+	// kindPath is a dirt path, which turns to dirt under a block as farmland does.
+	kindPath
 	kindCrop
 	kindStem
 	// kindComposter is the composter, not a plant; age is its fill level.
 	kindComposter
 	// kindGrassBlock is the grass block, which dies and spreads.
 	kindGrassBlock
+	// kindPot is a flower pot, which ticks for the eyeblossom in it.
+	kindPot
+	// kindMycelium is mycelium, which dies and spreads; kindNylium nylium, which dies.
+	kindMycelium
+	kindNylium
+	// kindBuddingAmethyst is budding amethyst, which grows buds.
+	kindBuddingAmethyst
+	// kindLeaves is leaves with update_bit that a player did not place: they may decay.
+	kindLeaves
+	// kindCoralBlock is a live block of coral.
+	kindCoralBlock
 	kindWart
 	kindBerry
 	kindCocoa
@@ -212,12 +228,23 @@ type Ticker struct {
 	// vineKit holds the vines, leafKit the dripleaves, pickleKit the sea pickles.
 	vineKit *vineKit
 	// multiFace is the multi-face blocks' states by block and face bits.
-	multiFace [len(multiFaceNames)][multiFaceAll + 1]uint32
+	multiFace [len(multiFaceNames)][direction.MultiFaceBits + 1]uint32
 	leafKit   *leafKit
 	pickleKit *pickleKit
 	seabedKit *seabedKit
+	// deadCoral is the dead state each live coral state turns into out of water.
+	deadCoral map[uint32]uint32
+	// eyeblossomKit holds the eyeblossoms; pots is what a flower pot's random tick runs, nil for nothing.
+	eyeblossomKit *eyeblossomKit
+	pots          atomic.Pointer[PotFunc]
 	// chorusKit holds chorus plants and flowers.
 	chorusKit *chorusKit
+	// myceliumKit holds what mycelium and nylium need.
+	myceliumKit *myceliumKit
+	// amethystKit holds the amethyst buds.
+	amethystKit *amethystKit
+	// leafParts is each state's part in leaves decaying.
+	leafParts []leafPart
 	// support says which block faces hold things; nil for none.
 	support atomic.Pointer[SupportFunc]
 	// power says whether redstone powers a block; nil for never.
@@ -242,6 +269,9 @@ func NewTicker(reg *registry.Registry, fall FallFunc, next world.BlockTicker) *T
 				t.info[id] = stateInfo{kind: kindFarmland, age: int8(m)}
 			}
 		}
+	}
+	if path, ok := b.Block(blockname.GrassPath); ok {
+		t.info[path] = stateInfo{kind: kindPath}
 	}
 	defs := make([]Crop, 0, len(cropNames))
 	for _, name := range cropNames {
@@ -312,7 +342,12 @@ func NewTicker(reg *registry.Registry, fall FallFunc, next world.BlockTicker) *T
 	t.leafKit = t.newLeafKit()
 	t.pickleKit = t.newPickleKit()
 	t.seabedKit = t.newSeabedKit()
+	t.deadCoral = t.newDeadCorals()
+	t.eyeblossomKit = t.newEyeblossomKit()
 	t.chorusKit = t.newChorusKit()
+	t.leafParts = t.newLeafParts()
+	t.amethystKit = t.newAmethystKit()
+	t.myceliumKit = t.newMyceliumKit()
 	return t
 }
 
@@ -342,7 +377,7 @@ func (t *Ticker) state(block uint32) stateInfo {
 // crop returns the definition of a crop kind, its MaxAge held to the stages the block has.
 func (t *Ticker) crop(i uint8) Crop {
 	defs := *t.defs.Load()
-	c := defs[i].safe()
+	c := defs[i].Safe()
 	c.MaxAge = min(max(c.MaxAge, 0), len(t.crops[i].stages)-1)
 	return c
 }
@@ -350,10 +385,10 @@ func (t *Ticker) crop(i uint8) Crop {
 // maxGrowthBase caps a crop's GrowthBase so the growth odds stay a positive int.
 const maxGrowthBase = 1 << 30
 
-// safe is the definition with values a plugin may have set out of range held in range, so
+// Safe is the definition with values a plugin may have set out of range held in range, so
 // the growth and bone meal rolls never get a count of zero or less: GrowthBase from 0 to
 // maxGrowthBase (NaN is 0), BoneMealMin at least 0 and BoneMealMax at least BoneMealMin.
-func (c Crop) safe() Crop {
+func (c Crop) Safe() Crop {
 	if !(c.GrowthBase >= 0) {
 		c.GrowthBase = 0
 	}
@@ -387,9 +422,10 @@ func (t *Ticker) skyDarken() uint8 {
 
 // RandomTicks takes farmland's, crops' and stems' random ticks and the next ticker's.
 func (t *Ticker) RandomTicks(block uint32, layer uint8) bool {
-	k := t.state(block).kind
-	return layer == 0 && k != kindNone && k != kindKelp && k != kindComposter && k != kindFoliage &&
-		k != kindNetherVine && k != kindBigDripleaf && k != kindSmallDripleaf && k != kindChorusPlant || t.BlockTicker.RandomTicks(block, layer)
+	s := t.state(block)
+	k := s.kind
+	return layer == 0 && k != kindNone && k != kindKelp && k != kindComposter && (k != kindFoliage || foliageRule(s.crop).ticks()) &&
+		k != kindNetherVine && k != kindBigDripleaf && k != kindSmallDripleaf && k != kindChorusPlant && k != kindCoralBlock || t.BlockTicker.RandomTicks(block, layer)
 }
 
 // RandomTick runs farmland's, a crop's or a stem's random tick, and the next ticker's for
@@ -405,10 +441,24 @@ func (t *Ticker) RandomTick(r *world.Region, pos cube.Pos, block uint32, layer u
 			t.stemTick(r, pos, block, s)
 		case kindGrassBlock:
 			t.grassTick(r, pos)
+		case kindMycelium:
+			t.myceliumTick(r, pos)
+		case kindNylium:
+			t.nyliumTick(r, pos)
+		case kindBuddingAmethyst:
+			t.amethystTick(r, pos)
+		case kindLeaves:
+			t.leavesTick(r, pos, block)
 		case kindVine:
 			t.vineTick(r, pos, s)
 		case kindCaveVine:
 			t.caveVineTick(r, pos, s)
+		case kindPot:
+			if f := t.pots.Load(); f != nil {
+				(*f)(r, pos)
+			}
+		case kindFoliage:
+			t.foliageTick(r, pos, block, s)
 		default:
 			if s.kind.plant() {
 				t.plantTick(r, pos, s)
@@ -420,12 +470,12 @@ func (t *Ticker) RandomTick(r *world.Region, pos cube.Pos, block uint32, layer u
 	}
 }
 
-// QueuedTick turns farmland under something solid to dirt, and breaks crops and stems that
+// QueuedTick turns farmland and paths under a block they do not stand to dirt, and breaks crops and stems that
 // lost their footing.
 func (t *Ticker) QueuedTick(r *world.Region, pos cube.Pos, block uint32) {
-	switch t.state(block).kind {
-	case kindFarmland:
-		if now, ok := r.Block(pos, 0); ok && t.state(now).kind == kindFarmland && !t.farmlandSurvives(r, pos) {
+	switch k := t.state(block).kind; k {
+	case kindFarmland, kindPath:
+		if now, ok := r.Block(pos, 0); ok && t.state(now).kind == k && !t.staysUnder(r, pos, k) {
 			t.toDirt(r, pos)
 		}
 	case kindCrop, kindStem:
@@ -457,8 +507,19 @@ func (t *Ticker) QueuedTick(r *world.Region, pos cube.Pos, block uint32) {
 			}
 			return
 		}
+		if _, live := t.deadCoral[block]; live {
+			if now, ok := r.Block(pos, 0); ok && now == block && (t.state(now).kind == kindCoralBlock || t.plantSurvives(r, pos, t.state(now))) {
+				t.coralTick(r, pos, now)
+				return
+			}
+		}
 		if s := t.state(block); s.kind.plant() {
-			if now, ok := r.Block(pos, 0); ok && t.state(now).kind == s.kind && !t.plantSurvives(r, pos, t.state(now)) && t.fall != nil {
+			now, ok := r.Block(pos, 0)
+			switch {
+			case !ok || t.state(now).kind != s.kind:
+			case t.plantSurvives(r, pos, t.state(now)):
+				t.turnEyeblossom(r, pos, now)
+			case t.fall != nil:
 				t.fall(r, pos, now)
 			}
 			return
@@ -467,13 +528,13 @@ func (t *Ticker) QueuedTick(r *world.Region, pos cube.Pos, block uint32) {
 	}
 }
 
-// NeighbourChanged is farmland's, a crop's and a stem's neighborChanged: what can no longer
+// NeighbourChanged is farmland's, a path's, a crop's and a stem's neighborChanged: what can no longer
 // stay goes on its next tick, and a stem whose fruit's place changed lets go of it.
 func (t *Ticker) NeighbourChanged(r *world.Region, pos, from cube.Pos, block uint32, layer uint8) {
 	if layer == 0 {
 		switch s := t.state(block); s.kind {
-		case kindFarmland:
-			if !t.farmlandSurvives(r, pos) {
+		case kindFarmland, kindPath:
+			if !t.staysUnder(r, pos, s.kind) {
 				r.ScheduleTick(pos, block, surviveDelay, 0)
 			}
 		case kindCrop:
@@ -489,7 +550,7 @@ func (t *Ticker) NeighbourChanged(r *world.Region, pos, from cube.Pos, block uin
 		case kindVine:
 			t.vineNeighbourChanged(r, pos, block, s)
 		case kindMultiFace:
-			t.multiFaceNeighbourChanged(r, pos, block, s)
+			t.multiFaceNeighbourChanged(r, pos, from, block, s)
 		case kindNetherVine:
 			t.netherVineNeighbourChanged(r, pos, from, block, s)
 		case kindBigDripleaf:
@@ -499,6 +560,9 @@ func (t *Ticker) NeighbourChanged(r *world.Region, pos, from cube.Pos, block uin
 		default:
 			if t.isPickle(block) {
 				r.ScheduleTick(pos, block, surviveDelay, 0)
+				break
+			}
+			if t.coralNeighbourChanged(r, pos, block) {
 				break
 			}
 			if s.kind == kindChorusPlant {
@@ -512,13 +576,26 @@ func (t *Ticker) NeighbourChanged(r *world.Region, pos, from cube.Pos, block uin
 	t.BlockTicker.NeighbourChanged(r, pos, from, block, layer)
 }
 
+// IsCrop reports a crop or stem, which stands on farmland.
+func (t *Ticker) IsCrop(block uint32) bool { return t.state(block).keepsSoil }
+
+// Plant puts a crop at pos, which must be free and on farmland; false when it may not stand
+// there. Runs: owner of the region.
+func (t *Ticker) Plant(r *world.Region, pos cube.Pos, crop uint32) bool {
+	if b, ok := r.Block(pos, 0); !ok || b != t.blocks.Air() || !t.onSoil(r, pos) || !t.MayPlace(r, pos, crop) {
+		return false
+	}
+	t.set(r, pos, crop)
+	return true
+}
+
 // MayPlace reports whether block may be placed at pos as far as farming says: a crop where it
 // survives, a stem on farmland, farmland under nothing solid. Other blocks pass. Runs: owner
 // of the region.
 func (t *Ticker) MayPlace(r *world.Region, pos cube.Pos, block uint32) bool {
 	switch t.state(block).kind {
 	case kindFarmland:
-		return t.farmlandSurvives(r, pos)
+		return t.staysUnder(r, pos, kindFarmland)
 	case kindCrop, kindStem:
 		return t.survives(r, pos, block)
 	}
@@ -554,4 +631,24 @@ func (t *Ticker) set(r *world.Region, pos cube.Pos, block uint32) {
 func (t *Ticker) onSoil(r *world.Region, pos cube.Pos) bool {
 	b, ok := r.Block(pos.Side(cube.FaceDown), 0)
 	return ok && t.state(b).kind == kindFarmland
+}
+
+// Next is the ticker this one hands every call it does not take to.
+func (t *Ticker) Next() world.BlockTicker { return t.BlockTicker }
+
+// PassesNeighbour reports whether block on layer has no farming kind and is not a sea
+// pickle, so NeighbourChanged only hands it on.
+func (t *Ticker) PassesNeighbour(block uint32, layer uint8) bool {
+	return layer != 0 || t.state(block).kind == kindNone && !t.isPickle(block)
+}
+
+// PassesPlaced reports whether block on layer has no farming kind, so Placed only hands it
+// on.
+func (t *Ticker) PassesPlaced(block uint32, layer uint8) bool {
+	return layer != 0 || t.state(block).kind == kindNone
+}
+
+// PassesQueued implements world.ChainLink: only plants, farmland and the other blocks of this package tick.
+func (t *Ticker) PassesQueued(block uint32) bool {
+	return t.state(block).kind == kindNone && !t.isPickle(block)
 }

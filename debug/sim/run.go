@@ -1,8 +1,10 @@
 package sim
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"runtime"
 	"runtime/metrics"
 	"sync"
@@ -86,14 +88,22 @@ func measure(ctx context.Context, conf Config, w *World, sc Scenario, n int) (Re
 	if length <= 0 {
 		length = DefaultMeasure
 	}
+	if len(conf.BotProcess) > 0 && sc.Bot != nil && n > 0 {
+		end, err := startRemoteLoad(ctx, w, conf.BotProcess, &sc, n)
+		if err != nil {
+			return Report{}, err
+		}
+		defer end()
+	}
 	bs, err := startLoad(ctx, w, sc, n)
 	if err != nil {
 		return Report{}, err
 	}
 	if bs != nil {
-		defer bs.close()
+		defer bs.Close()
 	}
 	c := newCollector(length)
+	c.slow = conf.SlowTrace
 	w.Dim.SetTickObserver(c.observe)
 	defer w.Dim.SetTickObserver(nil)
 
@@ -104,12 +114,18 @@ func measure(ctx context.Context, conf Config, w *World, sc Scenario, n int) (Re
 	before, movesBefore := readProcess(), bs.movesSoFar()
 	c.setOn(true)
 	bs.measure(true)
+	w.measureJoins(true)
+	if conf.Ticks != nil {
+		// A collection at time 0 of the tick list, to line it up with GODEBUG=gctrace=1.
+		runtime.GC()
+	}
 	start := time.Now()
 	if err := drive(ctx, w, sc, n, &tick, length); err != nil {
 		return Report{}, err
 	}
 	c.setOn(false)
 	bs.measure(false)
+	w.measureJoins(false)
 	took := time.Since(start)
 	after := readProcess()
 	if conf.HeapProfile != nil {
@@ -118,17 +134,45 @@ func measure(ctx context.Context, conf Config, w *World, sc Scenario, n int) (Re
 		}
 	}
 	rep := c.report(sc, n, conf.Cores, took, after.since(before))
+	if conf.Ticks != nil {
+		if err := c.writeTicks(conf.Ticks, start); err != nil {
+			return Report{}, err
+		}
+	}
 	bs.addTo(&rep, bs.movesSoFar()-movesBefore)
+	w.addJoinsTo(&rep)
 	return rep, nil
+}
+
+// startRemoteLoad joins the scenario's bots from their own process, runs its Start and sets
+// the bots going; what is left of sc after that is its Tick. The func it returns ends them.
+func startRemoteLoad(ctx context.Context, w *World, process []string, sc *Scenario, n int) (func(), error) {
+	rb, err := w.startRemote(ctx, process, *sc, n)
+	if err != nil {
+		return nil, err
+	}
+	err = w.setGameMode(ctx, n, sc.BotMode)
+	if err == nil && sc.Start != nil {
+		err = sc.Start(ctx, w, n)
+	}
+	if err == nil {
+		err = rb.start()
+	}
+	if err != nil {
+		rb.close()
+		return nil, err
+	}
+	sc.Bot, sc.Start = nil, nil
+	return rb.close, nil
 }
 
 // startLoad joins the scenario's bots, if it has any, runs its Start and sets the bots
 // going.
-func startLoad(ctx context.Context, w *World, sc Scenario, n int) (*bots, error) {
-	var bs *bots
+func startLoad(ctx context.Context, w *World, sc Scenario, n int) (*Bots, error) {
+	var bs *Bots
 	if sc.Bot != nil && n > 0 {
 		var err error
-		if bs, err = w.joinBots(ctx, n, sc.BotMode); err != nil {
+		if bs, err = w.JoinBots(ctx, n, sc.BotMode); err != nil {
 			return nil, err
 		}
 	}
@@ -139,7 +183,7 @@ func startLoad(ctx context.Context, w *World, sc Scenario, n int) (*bots, error)
 		}
 	}
 	if bs != nil {
-		bs.drive(w, sc.Bot)
+		bs.Drive(w, sc.Bot)
 	}
 	return bs, nil
 }
@@ -170,6 +214,7 @@ type collector struct {
 	on      bool
 	ticks   []world.TickStats
 	dropped int
+	slow    *SlowTrace
 }
 
 // newCollector makes room for every region tick of a measurement of length d.
@@ -190,6 +235,7 @@ func (c *collector) observe(t world.TickStats) {
 		return
 	}
 	c.ticks = append(c.ticks, t)
+	c.slow.observe(t.Took)
 }
 
 // setOn starts or stops keeping ticks.
@@ -197,6 +243,22 @@ func (c *collector) setOn(on bool) {
 	c.mu.Lock()
 	c.on = on
 	c.mu.Unlock()
+}
+
+// writeTicks writes every region tick kept as a CSV line: the region, when the tick began
+// after start and how long it and each phase took, in microseconds.
+func (c *collector) writeTicks(out io.Writer, start time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	bw := bufio.NewWriter(out)
+	for _, t := range c.ticks {
+		_, _ = fmt.Fprintf(bw, "%d,%d,%d,%d", t.Region, t.Start.Sub(start).Microseconds(), t.Took.Microseconds(), t.Entities)
+		for _, d := range t.Phases {
+			_, _ = fmt.Fprintf(bw, ",%d", d.Microseconds())
+		}
+		_ = bw.WriteByte('\n')
+	}
+	return bw.Flush()
 }
 
 // The runtime metrics a run reads, in the order of process.values.
@@ -207,6 +269,7 @@ const (
 	metricTotalCPU
 	metricHeapLive
 	metricGCCycles
+	metricGCAssist
 	metricCount
 )
 
@@ -219,13 +282,14 @@ func metricNames() [metricCount]string {
 		metricTotalCPU:     "/cpu/classes/total:cpu-seconds",
 		metricHeapLive:     "/gc/heap/live:bytes",
 		metricGCCycles:     "/gc/cycles/total:gc-cycles",
+		metricGCAssist:     "/cpu/classes/gc/mark/assist:cpu-seconds",
 	}
 }
 
 // process is a reading of the whole process's runtime metrics.
 type process struct {
 	allocs, bytes, gcCycles, heap uint64
-	gcCPU, cpu                    float64
+	gcCPU, gcAssist, cpu          float64
 }
 
 // readProcess reads the runtime metrics now.
@@ -242,6 +306,7 @@ func readProcess() process {
 		gcCycles: uintValue(samples[metricGCCycles]),
 		heap:     uintValue(samples[metricHeapLive]),
 		gcCPU:    floatValue(samples[metricGCCPU]),
+		gcAssist: floatValue(samples[metricGCAssist]),
 		cpu:      floatValue(samples[metricTotalCPU]),
 	}
 }
@@ -251,7 +316,7 @@ func (p process) since(before process) process {
 	return process{
 		allocs: p.allocs - before.allocs, bytes: p.bytes - before.bytes,
 		gcCycles: p.gcCycles - before.gcCycles, heap: p.heap,
-		gcCPU: p.gcCPU - before.gcCPU, cpu: p.cpu - before.cpu,
+		gcCPU: p.gcCPU - before.gcCPU, gcAssist: p.gcAssist - before.gcAssist, cpu: p.cpu - before.cpu,
 	}
 }
 

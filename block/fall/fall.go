@@ -9,18 +9,22 @@
 // test, starting to fall, waking the blocks around and landing; the snow layer's tick,
 // neighbour change, free-to-fall test, support check, starting to fall, stopping and
 // landing.
+//
+// API: advanced (block behaviour follows Minecraft versions).
 package fall
 
 import (
 	"strings"
 
+	"github.com/helix-bedrock/helix-data/blockfamily"
+	"github.com/helix-bedrock/helix-data/blockname"
 	"github.com/helix-bedrock/helix-data/data"
+	"github.com/helix-bedrock/helix-data/statename"
+	"github.com/helix-bedrock/helix/block/attach"
+	"github.com/helix-bedrock/helix/block/drip"
 	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/world/cube"
-
-	"github.com/helix-bedrock/helix-data/blockname"
-	"github.com/helix-bedrock/helix-data/statename"
 )
 
 // Kind is how a block state falls.
@@ -47,48 +51,52 @@ const (
 	delayPlaced = 2
 	delayBelow  = 1
 	delayAround = 2
+	// delayStuck is the wait after something stuck in a falling block looks at it.
+	delayStuck = 2
 )
 
-// Materials the rules read (BDS MaterialType, blocks.json (block_materials)).
+// Materials the rules read, beside the ones package registry names.
 const (
 	materialAir           = 0
-	materialWater         = 5
-	materialLava          = 6
 	materialLeaves        = 7
 	materialPlant         = 8
 	materialIce           = 13
-	materialBubble        = 18
 	materialBarrier       = 19
 	materialStructureVoid = 22
 )
 
 // Blocks the rules name.
 const (
-	// snowFull is the height state of a snow layer that fills its block; snowLayers how
-	// many layers that is.
-	snowFull   = 7
-	snowLayers = snowFull + 1
+	// snowLayers is how many snow layers fill a block.
+	snowLayers = attach.SnowFull + 1
 )
 
 // fallingNames are the blocks BDS registers as FallingBlock subclasses that fall the plain
 // way (the 1.26.60 block registration): sand and red sand (SandBlock), gravel,
 // the dragon egg, the anvils and every concrete powder (whose hardening in water is its
-// own). Scaffolding, pointed dripstone and suspicious sand and gravel are FallingBlocks
-// too, but with their own tick: they are not here.
+// own), and suspicious sand and gravel, which break where they land (the engine's player
+// package) and whose brushing decays on their block entity. Scaffolding, pointed dripstone
+// and icicles are FallingBlocks too, but with their own tick: they are not here.
 var fallingNames = map[string]bool{
 	blockname.Sand: true, blockname.RedSand: true, blockname.Gravel: true,
 	blockname.DragonEgg: true, blockname.Anvil: true, blockname.ChippedAnvil: true,
 	blockname.DamagedAnvil: true, blockname.DeprecatedAnvil: true,
+	blockname.SuspiciousSand: true, blockname.SuspiciousGravel: true,
 }
 
-// corals are the coral plants and fans a falling block falls into (BDS's five
-// block lists): live and dead, plants, fans and wall fans.
-var corals = [...]string{"tube", "brain", "bubble", "fire", "horn"}
+// isCoral reports whether name is a coral a falling block falls into (BDS's five block
+// lists): the plants, fans and wall fans, live and dead.
+func isCoral(name string) bool {
+	return blockfamily.Coral.Has(name) || blockfamily.CoralFan.Has(name) || blockfamily.CoralWallFan.Has(name)
+}
 
 // stateInfo is what the rules read of a block state, kept per state so the checks that run
 // on every neighbour change do not look up names.
 type stateInfo struct {
 	kind Kind
+	// falls is set for every FallingBlock, also those that fall by another package's tick
+	// (pointed dripstone and icicles), whose kind is None.
+	falls bool
 	// free is FallingBlock's isFreeToFall for this block below it.
 	free bool
 	// leaves is set for leaves material, which snow also falls through.
@@ -108,6 +116,8 @@ type stateInfo struct {
 	stability int8
 	checked   bool
 	bottom    bool
+	// hardened is the concrete a concrete powder becomes in water, 0 for any other block.
+	hardened uint32
 }
 
 // SupportFunc reports whether block holds something on face, as BDS's
@@ -120,14 +130,16 @@ type Table struct {
 	air     uint32
 	info    []stateInfo
 	support SupportFunc
+	// snowSupport tells which blocks hold a snow layer on top; support when unset.
+	snowSupport SupportFunc
 	// snow is the snow layer by height, and covered the same with covered_bit set.
 	snow, covered [snowLayers]uint32
 	// scaffold is the scaffolding state by stability, stability_check and bottom.
 	scaffold [scaffoldLoose + 1][2][2]uint32
 }
 
-// New reads the rules for every block state. support tells which blocks hold a snow layer
-// on top.
+// New reads the rules for every block state. support tells which blocks hold scaffolding,
+// and a snow layer until SetSnowSupport.
 func New(blocks *registry.Blocks, support SupportFunc) (*Table, error) {
 	bp, err := data.BreakPlaceData()
 	if err != nil {
@@ -138,13 +150,6 @@ func New(blocks *registry.Blocks, support SupportFunc) (*Table, error) {
 		replaceable[n] = true
 	}
 	free := map[string]bool{blockname.Fire: true, blockname.SoulFire: true, blockname.SnowLayer: true}
-	for _, c := range corals {
-		for _, dead := range [...]string{"", "dead_"} {
-			for _, part := range [...]string{"_coral", "_coral_fan", "_coral_wall_fan"} {
-				free["minecraft:"+dead+c+part] = true
-			}
-		}
-	}
 	t := &Table{blocks: blocks, air: blocks.Air(), info: make([]stateInfo, blocks.Count()), support: support}
 	for id := range t.info {
 		b := uint32(id) //nolint:gosec // state counts fit uint32
@@ -154,22 +159,24 @@ func New(blocks *registry.Blocks, support SupportFunc) (*Table, error) {
 			material: m, leaves: m == materialLeaves, noSnow: m == materialIce || m == materialBarrier,
 			replaceable: b == t.air || replaceable[name],
 			snowlogs:    props.Precipitation == data.PrecipitationSnowlogging,
-			free: free[name] || m == materialAir || m == materialPlant || m == materialStructureVoid ||
-				m == materialWater || m == materialLava || m == materialBubble,
+			free: free[name] || isCoral(name) || m == materialAir || m == materialPlant || m == materialStructureVoid ||
+				m == registry.MaterialWater || m == registry.MaterialLava || m == registry.MaterialBubbleColumn,
 		}
 		switch {
-		case fallingNames[name] || strings.HasSuffix(name, "_concrete_powder"):
+		case fallingNames[name] || blockfamily.ConcretePowder.Has(name):
 			in.kind = Block
+			in.hardened = hardenedState(blocks, name)
 		case name == blockname.SnowLayer:
 			in.kind = Snow
 			states := blocks.States(b)
 			h, _ := states[statename.Height].(int32)
 			c, _ := states[statename.CoveredBit].(uint8)
-			in.snowHeight, in.covered = int8(min(max(h, 0), snowFull))+1, c != 0 //nolint:gosec // clamped
+			in.snowHeight, in.covered = int8(min(max(h, 0), attach.SnowFull))+1, c != 0 //nolint:gosec // clamped
 		case name == blockname.Scaffolding:
 			in.kind = Scaffold
 			in.stability, in.checked, in.bottom = scaffoldStates(blocks.States(b))
 		}
+		in.falls = in.kind != None || drip.Is(name)
 		t.info[id] = in
 	}
 	t.findScaffolds()
@@ -214,6 +221,20 @@ func (t *Table) FreeBelow(r *world.Region, pos cube.Pos, k Kind) bool {
 	return s.free || (k == Snow && s.leaves)
 }
 
+// Stuck is what the falling block at pos does each tick something is stuck in it (an arrow, a
+// trident or a fishing hook): with nothing under it, it looks in 2 ticks whether it falls.
+// Measured on BDS 1.26.70: this wakes a block left hanging in the air, which no other hit
+// does. Any other block does nothing. Runs: owner of the region.
+func (t *Table) Stuck(r *world.Region, pos cube.Pos) {
+	b, ok := r.Block(pos, 0)
+	if !ok {
+		return
+	}
+	if s := t.state(b); s.falls && t.FreeBelow(r, pos, s.kind) {
+		r.ScheduleTick(pos, b, delayStuck, 0)
+	}
+}
+
 // SnowSurvives is TopSnowBlock's support check: the block at pos must be air,
 // snow or a plant snow covers, and the one below a full snow layer, leaves, or a block
 // that holds things on top that is not ice or a barrier.
@@ -236,8 +257,15 @@ func (t *Table) SnowSurvives(r *world.Region, pos cube.Pos) bool {
 	case s.noSnow:
 		return false
 	}
+	if t.snowSupport != nil {
+		return t.snowSupport(below, cube.FaceUp)
+	}
 	return t.support != nil && t.support(below, cube.FaceUp)
 }
+
+// SetSnowSupport sets which blocks hold a snow layer on top: BDS asks a full hold (centre and
+// edge), which the top of a fence or wall does not give. Call it before the table is used.
+func (t *Table) SetSnowSupport(f SupportFunc) { t.snowSupport = f }
 
 // StopsFalling reports whether a falling block of block at pos lands this tick, given
 // whether it stands on something: BDS's shouldStopFalling. On ground it stops unless a
@@ -245,7 +273,7 @@ func (t *Table) SnowSurvives(r *world.Region, pos cube.Pos) bool {
 // snow layer also stops over water.
 func (t *Table) StopsFalling(r *world.Region, pos cube.Pos, block uint32, onGround bool) bool {
 	if t.state(block).kind == Snow {
-		if below, ok := r.Block(pos.Side(cube.FaceDown), 0); ok && t.state(below).material == materialWater {
+		if below, ok := r.Block(pos.Side(cube.FaceDown), 0); ok && t.state(below).material == registry.MaterialWater {
 			return true
 		}
 	}
@@ -330,4 +358,55 @@ func (t *Table) addSnow(r *world.Region, pos cube.Pos, n int) {
 func (t *Table) Lift(r *world.Region, pos cube.Pos) {
 	r.SetBlock(pos, 0, t.air)
 	r.UpdateNeighbours(pos)
+}
+
+// concrete is the family of the blocks that concrete powder hardens into, colour for colour.
+const concrete blockfamily.Family = "_concrete"
+
+// hardenedState returns the concrete of the colour of the concrete powder name, 0 if name is no
+// concrete powder.
+func hardenedState(blocks *registry.Blocks, name string) uint32 {
+	colour, ok := strings.CutSuffix(name, string(blockfamily.ConcretePowder))
+	if !ok {
+		return 0
+	}
+	b, _ := blocks.Block(colour + string(concrete))
+	return b
+}
+
+// hardens reports whether block is a concrete powder that hardens at pos: water over it or on one of
+// its four sides, as BDS. Water under it does not count, nor does the water inside another block.
+func (t *Table) hardens(r *world.Region, pos cube.Pos, block uint32) bool {
+	if t.state(block).hardened == 0 {
+		return false
+	}
+	for _, f := range [...]cube.Face{cube.FaceUp, cube.FaceNorth, cube.FaceSouth, cube.FaceWest, cube.FaceEast} {
+		if t.isWater(r, pos.Side(f)) {
+			return true
+		}
+	}
+	return false
+}
+
+// harden turns the concrete powder block at pos into concrete if water touches it, and reports
+// whether it did. Runs: owner of the region.
+func (t *Table) harden(r *world.Region, pos cube.Pos, block uint32) bool {
+	if !t.hardens(r, pos, block) {
+		return false
+	}
+	r.SetBlock(pos, 0, t.state(block).hardened)
+	r.UpdateNeighbours(pos)
+	return true
+}
+
+// HardensFalling turns a falling concrete powder that is in water at pos into concrete there, and
+// reports whether it did: like BDS it does not sink to the ground first. Runs: owner of the region.
+func (t *Table) HardensFalling(r *world.Region, pos cube.Pos, block uint32) bool {
+	return t.state(block).hardened != 0 && t.isWater(r, pos) && t.harden(r, pos, block)
+}
+
+// isWater reports whether the block at pos is water itself.
+func (t *Table) isWater(r *world.Region, pos cube.Pos) bool {
+	b, ok := r.Block(pos, 0)
+	return ok && t.state(b).material == registry.MaterialWater
 }

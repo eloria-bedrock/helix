@@ -4,6 +4,7 @@ import (
 	"math"
 
 	"github.com/helix-bedrock/helix-data/blockname"
+	"github.com/helix-bedrock/helix-data/data"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/world/cube"
 )
@@ -52,10 +53,19 @@ func (t *Ticker) water(r *world.Region, pos cube.Pos) bool {
 	return ok && t.blocks.Properties(b).Material == materialWater
 }
 
-// farmlandSurvives is FarmBlock's canSurvive: nothing solid above it.
-func (t *Ticker) farmlandSurvives(r *world.Region, pos cube.Pos) bool {
+// staysUnder reports whether farmland or a path, by its kind, stays under the block above it: farmland
+// under all but a full solid block, a path under nothing of a solid material but doors and fence
+// gates. Measured on BDS 1.26.70 under every block.
+func (t *Ticker) staysUnder(r *world.Region, pos cube.Pos, soil kind) bool {
 	above, ok := r.Block(pos.Side(cube.FaceUp), 0)
-	return !ok || !t.blocks.Properties(above).SolidMaterial
+	if !ok {
+		return true
+	}
+	p := t.blocks.Properties(above)
+	if soil == kindPath {
+		return !p.SolidMaterial || p.TypeFlags&(data.BlockPropertyDoor|data.BlockPropertyFenceGate) != 0
+	}
+	return !p.BlockSolid
 }
 
 // toDirt is FarmBlock's turn to dirt, a fade the guard may refuse. True if it turned.
@@ -135,7 +145,7 @@ func (t *Ticker) growthSpeed(r *world.Region, pos cube.Pos, block uint32) float3
 	}
 	diagonal := same(-1, -1) || same(1, -1) || same(1, 1) || same(-1, 1)
 	if diagonal || (same(-1, 0) || same(1, 0)) && (same(0, -1) || same(0, 1)) {
-		speed *= nearCrop
+		speed *= NearCrop
 	}
 	return speed
 }
@@ -312,7 +322,8 @@ func (t *Ticker) Fertilizable(block uint32) bool {
 		// BDS's canBeFertilized reads the world (room above the column); Fertilize answers.
 		return true
 	}
-	return t.isPickle(block) || s.kind == kindFoliage && foliageRule(s.crop) == ruleSeagrass
+	rule := foliageRule(s.crop)
+	return t.isPickle(block) || s.kind == kindFoliage && (rule == ruleSeagrass || rule == rulePropagule)
 }
 
 // RaidCrop is a crop's minecraft:on_raided: its growth goes down one

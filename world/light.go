@@ -1,6 +1,7 @@
 package world
 
 import (
+	"encoding/binary"
 	"sync"
 
 	"github.com/helix-bedrock/helix/server/registry"
@@ -164,6 +165,20 @@ func (s *lightSub) get(sky bool, i int) uint8 {
 	return arr[i>>1] >> (uint(i&1) << 2) & 0xf
 }
 
+// column returns the light of the 16 cells of the column at x, z, the lowest cell in the
+// lowest four bits.
+func (s *lightSub) column(sky bool, x, z int) uint64 {
+	arr, fill := s.block, s.blockFill
+	if sky {
+		arr, fill = s.sky, s.skyFill
+	}
+	if arr == nil {
+		return uint64(fill) * 0x1111111111111111
+	}
+	at := lightCell(x, 0, z) >> 1
+	return binary.LittleEndian.Uint64(arr[at : at+8])
+}
+
 func (s *lightSub) set(sky bool, i int, v uint8) {
 	arr, fill := &s.block, s.blockFill
 	if sky {
@@ -246,6 +261,9 @@ func (d *Dimension) lightColumn(c *chunk.Chunk) *chunkLight {
 	s.cells = resize(s.cells, n)
 	s.sky, s.block = resize(s.sky, n), resize(s.block, n)
 	air := t.cell(t.of(d.conf.Blocks.Air()), 0)
+	// rows is how many rows from the bottom hold a sub chunk with blocks: every row above
+	// it is air, which neither stops sky light nor emits any.
+	rows := 0
 	for i, sub := range c.Sub() {
 		base := i << 12
 		if base >= n {
@@ -259,6 +277,7 @@ func (d *Dimension) lightColumn(c *chunk.Chunk) *chunkLight {
 			}
 			continue
 		}
+		rows = min(base+4096, n) >> 8
 		t.layerFacts(&s.first, layers[0], s)
 		if len(layers) > 1 {
 			t.layerFacts(&s.second, layers[1], s)
@@ -277,7 +296,7 @@ func (d *Dimension) lightColumn(c *chunk.Chunk) *chunkLight {
 		heights[col] = -1
 	}
 	left := 256
-	for y := height - 1; y >= 0 && left > 0; y-- {
+	for y := rows - 1; y >= 0 && left > 0; y-- {
 		for col, v := range s.cells[y<<8 : y<<8+256] {
 			if v&lightStopsSky != 0 && heights[col] < 0 {
 				heights[col] = int32(y + 1) //nolint:gosec // fits
@@ -291,8 +310,19 @@ func (d *Dimension) lightColumn(c *chunk.Chunk) *chunkLight {
 	for i := range s.buckets {
 		s.buckets[i] = s.buckets[i][:0]
 	}
-	// Block light from emitters; sky light full from each column's height up.
-	for y := range height {
+	// Block light from emitters; sky light full from each column's height up. Above rows
+	// (below every column's height) only air: full sky light, and air's own block light.
+	if e := emission(air); e <= 1 {
+		var sky uint8
+		if t.sky {
+			sky = MaxLight
+		}
+		fill(s.sky[rows<<8:], sky)
+		fill(s.block[rows<<8:], e)
+	} else {
+		rows = height
+	}
+	for y := range rows {
 		row := y << 8
 		for col, v := range s.cells[row : row+256] {
 			i := row | col
@@ -412,9 +442,35 @@ func pack(sub *lightSub, sky bool, vals []uint8) {
 		}
 		return
 	}
-	for i, v := range vals {
-		y, z, x := i>>8, i>>4&15, i&15
-		sub.set(sky, lightCell(x, y, z), v)
+	if len(vals) < 4096 {
+		for i, v := range vals {
+			y, z, x := i>>8, i>>4&15, i&15
+			sub.set(sky, lightCell(x, y, z), v)
+		}
+		return
+	}
+	// A whole sub chunk: write each byte of the array, two cells one above the other
+	// (lightCell order), instead of setting the 4,096 cells one by one.
+	a := new([2048]byte)
+	for xz := range 256 {
+		x, z := xz>>4, xz&15
+		col := vals[z<<4|x:]
+		out := a[xz<<3 : xz<<3+8]
+		for k := range out {
+			out[k] = col[2*k<<8]&0xf | col[(2*k+1)<<8]<<4
+		}
+	}
+	if sky {
+		sub.sky = a
+	} else {
+		sub.block = a
+	}
+}
+
+// fill sets every value of vals to v.
+func fill(vals []uint8, v uint8) {
+	for i := range vals {
+		vals[i] = v
 	}
 }
 
@@ -423,26 +479,6 @@ func resize[T any](s []T, n int) []T {
 		return make([]T, n)
 	}
 	return s[:n]
-}
-
-// lightNode is a cell and the light it had, for taking light away.
-type lightNode struct {
-	pos   cube.Pos
-	level uint8
-}
-
-// lightWork is a region's working space for relighting, kept between uses.
-type lightWork struct {
-	dirty   []cube.Pos
-	columns []cube.Pos
-	remove  []lightNode
-	removed []cube.Pos
-	buckets [MaxLight + 1][]cube.Pos
-	// last is the chunk found last, so cells next to each other skip the map.
-	lastPos   mcdb.ChunkPos
-	lastChunk *Chunk
-	// edits counts the block changes that changed light, for LightEdits.
-	edits uint64
 }
 
 // lightChunk is the chunk holding pos in this region, for light.
@@ -502,51 +538,6 @@ func (r *Region) baseLight(c *Chunk, sky bool, pos cube.Pos) uint8 {
 	return emission(r.cellLight(c, pos))
 }
 
-// lightChanged notes that the block at pos changed in a way that changes light.
-func (r *Region) lightChanged(c *Chunk, pos cube.Pos, old, block uint32) {
-	if c.light == nil || r.d.light.of(old) == r.d.light.of(block) {
-		return
-	}
-	r.light.dirty = append(r.light.dirty, pos)
-	r.light.edits++
-}
-
-// LightEdits counts the block changes in this region that changed light (a light source or
-// a block that dims or stops light placed, broken or changed), since the region was made. A
-// reader that saw a smaller count knows light may have changed; chunks loading in are not
-// counted. Runs: owner.
-func (r *Region) LightEdits() uint64 { return r.light.edits }
-
-// flushLight relights what the block changes since the last flush touched. Runs: owner.
-func (r *Region) flushLight() {
-	w := r.light
-	if len(w.dirty) == 0 {
-		return
-	}
-	w.lastChunk = nil
-	w.columns = w.columns[:0]
-	for _, pos := range w.dirty {
-		c := r.lightChunk(pos)
-		if c == nil {
-			continue
-		}
-		col := pos[0]&15 | (pos[2]&15)<<4
-		old, now := c.light.height[col], r.columnHeight(c, pos[0]&15, pos[2]&15)
-		if old == now {
-			continue
-		}
-		c.light.height[col] = now
-		for y := min(old, now); y < max(old, now); y++ {
-			w.columns = append(w.columns, cube.Pos{pos[0], int(y), pos[2]})
-		}
-	}
-	if r.d.light.sky {
-		r.relightAll(true, w.dirty, w.columns)
-	}
-	r.relightAll(false, w.dirty, nil)
-	w.dirty = w.dirty[:0]
-}
-
 // columnHeight is BDS's height of the column x, z of c: above the highest cell that
 // stops the sky.
 func (r *Region) columnHeight(c *Chunk, x, z int) int16 {
@@ -574,148 +565,6 @@ func (t *lightTable) columnTop(c *chunk.Chunk, x, z int, stop uint16) int16 {
 		}
 	}
 	return bottom
-}
-
-// relight takes the light of kind away from the changed cells and everything lit
-// through them, then fills it in again from what is left and from each cell's own
-// light, as BDS's subtractive and additive passes do.
-func (r *Region) relight(w *lightWork, sky bool, changed, more []cube.Pos) {
-	w.remove, w.removed = w.remove[:0], w.removed[:0]
-	for _, list := range [2][]cube.Pos{changed, more} {
-		for _, pos := range list {
-			c := r.lightChunk(pos)
-			if c == nil {
-				continue
-			}
-			l, _ := r.lightAt(sky, pos)
-			r.setLight(c, sky, pos, 0)
-			w.remove = append(w.remove, lightNode{pos, l})
-			w.removed = append(w.removed, pos)
-		}
-	}
-	for i := 0; i < len(w.remove); i++ {
-		n := w.remove[i]
-		for f := cube.Face(0); f < 6; f++ {
-			q := n.pos.Side(f)
-			lq, ok := r.lightAt(sky, q)
-			if !ok || lq == 0 {
-				continue
-			}
-			if lq < n.level {
-				r.setLight(r.lightChunk(q), sky, q, 0)
-				w.remove = append(w.remove, lightNode{q, lq})
-				w.removed = append(w.removed, q)
-				continue
-			}
-			w.buckets[lq] = append(w.buckets[lq], q)
-		}
-	}
-	for _, pos := range w.removed {
-		c := r.lightChunk(pos)
-		if b := r.baseLight(c, sky, pos); b > 0 {
-			if cur, _ := r.lightAt(sky, pos); b > cur {
-				r.setLight(c, sky, pos, b)
-				w.buckets[b] = append(w.buckets[b], pos)
-			}
-		}
-	}
-	r.spreadLight(w, sky)
-}
-
-// spreadLight spreads the light of kind queued in the buckets through the region's
-// chunks, brightest first.
-func (r *Region) spreadLight(w *lightWork, sky bool) {
-	for level := MaxLight; level >= 2; level-- {
-		for k := 0; k < len(w.buckets[level]); k++ {
-			pos := w.buckets[level][k]
-			if cur, _ := r.lightAt(sky, pos); int(cur) != level {
-				continue
-			}
-			for f := cube.Face(0); f < 6; f++ {
-				q := pos.Side(f)
-				c := r.lightChunk(q)
-				if c == nil {
-					continue
-				}
-				a := int(absorption(r.cellLight(c, q)))
-				if a >= level {
-					continue
-				}
-				next := uint8(level - a) //nolint:gosec // 1 to 14
-				if cur, _ := r.lightAt(sky, q); next > cur {
-					r.setLight(c, sky, q, next)
-					w.buckets[next] = append(w.buckets[next], q)
-				}
-			}
-		}
-		w.buckets[level] = w.buckets[level][:0]
-	}
-	w.buckets[1], w.buckets[0] = w.buckets[1][:0], w.buckets[0][:0]
-}
-
-// joinLight lets light across the sides between c, just loaded, and the chunks beside
-// it in the region. Sub chunks with one light level on both sides are skipped: nothing
-// can flow between them.
-func (r *Region) joinLight(c *Chunk) {
-	if c.light == nil {
-		return
-	}
-	w := r.light
-	w.lastChunk = nil
-	sides := [4]struct {
-		dx, dz int32
-	}{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}
-	for _, sky := range [2]bool{true, false} {
-		if sky && !r.d.light.sky {
-			continue
-		}
-		queued := false
-		for _, s := range sides {
-			nb := r.chunks[mcdb.ChunkPos{c.pos[0] + s.dx, c.pos[1] + s.dz}]
-			if nb == nil || nb.light == nil {
-				continue
-			}
-			for i := range c.light.subs {
-				if uniformPair(&c.light.subs[i], &nb.light.subs[i], sky) {
-					continue
-				}
-				baseY := i<<4 + r.d.r[0]
-				for y := baseY; y < baseY+16 && y <= r.d.r[1]; y++ {
-					for k := range 16 {
-						var own, other cube.Pos
-						ox, oz := int(c.pos[0])<<4, int(c.pos[1])<<4
-						switch {
-						case s.dx < 0:
-							own, other = cube.Pos{ox, y, oz + k}, cube.Pos{ox - 1, y, oz + k}
-						case s.dx > 0:
-							own, other = cube.Pos{ox + 15, y, oz + k}, cube.Pos{ox + 16, y, oz + k}
-						case s.dz < 0:
-							own, other = cube.Pos{ox + k, y, oz}, cube.Pos{ox + k, y, oz - 1}
-						default:
-							own, other = cube.Pos{ox + k, y, oz + 15}, cube.Pos{ox + k, y, oz + 16}
-						}
-						for _, p := range [2]cube.Pos{own, other} {
-							if l, ok := r.lightAt(sky, p); ok && l > 1 {
-								w.buckets[l] = append(w.buckets[l], p)
-								queued = true
-							}
-						}
-					}
-				}
-			}
-		}
-		if queued {
-			r.spreadLight(w, sky)
-		}
-	}
-}
-
-// uniformPair reports whether both sub chunks hold one and the same light of kind.
-func uniformPair(a, b *lightSub, sky bool) bool {
-	if sky {
-		return a.sky == nil && b.sky == nil && a.skyFill == b.skyFill
-	}
-	return a.block == nil && b.block == nil && a.blockFill == b.blockFill
 }
 
 // Light returns the sky light and block light at pos, 0 to 15 each, with false if
@@ -788,8 +637,13 @@ func (r *Region) BlockLight(pos cube.Pos) uint8 {
 
 // Brightness is BDS's raw brightness at pos: the brighter of the block light and the
 // sky light less skyDarken, the darkening of night and weather (daytime.SkyDarken).
+// A cell whose block takes all light (dampening 15: solid blocks, lava) reads 0 whatever
+// light it holds, as BDS: a lava cell is dark, which makes falling lava a fox's cover.
 // Runs: owner.
 func (r *Region) Brightness(pos cube.Pos, skyDarken uint8) uint8 {
+	if b, ok := r.Block(pos, 0); ok && r.d.light.of(b)&lightDampMask >= MaxLight {
+		return 0
+	}
 	sky, block, _ := r.Light(pos)
 	if sky > skyDarken {
 		sky -= skyDarken

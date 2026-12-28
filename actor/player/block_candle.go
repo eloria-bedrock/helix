@@ -1,0 +1,143 @@
+package player
+
+import (
+	"maps"
+	"strings"
+
+	"github.com/helix-bedrock/helix-data/blockfamily"
+	"github.com/helix-bedrock/helix-data/blockname"
+	"github.com/helix-bedrock/helix-data/itemname"
+	"github.com/helix-bedrock/helix-data/statename"
+	"github.com/helix-bedrock/helix/world"
+	"github.com/helix-bedrock/protocol/packet"
+	"github.com/helix-bedrock/world/cube"
+)
+
+// Candles, candle cakes and cakes, from BDS 1.26.60.
+//
+// Candles (CandleBlockItem): the item's useOn
+// adds one to the same candle when it holds fewer than four, else places a new
+// one, on a block whose top holds it (canProvideSupport up). Lit, a candle gives 3 light per
+// candle (helix-data's light emission). Clicking one: flint and steel
+// or a Fire Aspect item lights it and wears the item by one (a fire charge does it as an item
+// used on it, useFireCharge); an empty hand puts a lit one out; any other item goes to
+// the item. Lighting and going out are the fire package's.
+//
+// Cakes (CakeBlock, use): a candle on a whole cake makes the candle cake of
+// its colour (sound cake.add_candle at the corner, one candle used outside creative); else a
+// player who may eat (creative, peaceful or not full) eats a slice: nutrition 2,
+// saturation modifier 0.1, one more bite, the last bite removes the cake, and a burp at the
+// head. Comparators read 14 - 2 * bites (circuit package).
+//
+// Candle cakes (CandleCakeBlock, use): a fire starter lights it; an empty
+// hand puts a lit one out; a fire charge is left to the item; anything else eats from it as
+// from a whole cake, throwing out its candle first (as a block's drop, when blocks drop). Cakes
+// and candle cakes need a solid block below (attach package).
+//
+// Not done: the air-only check of the candle item (Helix lets a candle replace what any block
+// item replaces), and the cake's gameEvent.
+
+// Candle and cake states and names.
+const (
+	candleCakeTail = "_cake"
+)
+
+// Candle and cake numbers from BDS.
+const (
+	// cakeLastBite is the bite a cake is gone after.
+	cakeLastBite = 6
+	// cakeNutrition and cakeSaturation are a slice's food.
+	cakeNutrition  = 2
+	cakeSaturation = 0.1
+)
+
+// lightCandleWith lights the candle or candle cake at pos with the held fire starter, wearing it
+// by one outside creative when it lit.
+func (p *Player) lightCandleWith(r *world.Region, pos cube.Pos) {
+	if f := p.s.fire; f != nil && f.LightCandle(r, pos) && !p.creative() {
+		p.hurtHeld(1)
+	}
+}
+
+// useCandle is a click on a candle.
+func (p *Player) useCandle(r *world.Region, u *BlockUse) bool {
+	switch {
+	case ignitesCampfire(u.Item):
+		p.lightCandleWith(r, u.Pos)
+		return true
+	case !u.Item.Empty():
+		return false
+	}
+	f := p.s.fire
+	return f != nil && f.ExtinguishCandle(r, u.Pos)
+}
+
+// useCandleCake is a click on a candle cake.
+func (p *Player) useCandleCake(r *world.Region, u *BlockUse) bool {
+	if u.Item.Name == itemname.FireCharge {
+		return false
+	}
+	if ignitesCampfire(u.Item) {
+		p.lightCandleWith(r, u.Pos)
+		return true
+	}
+	if f := p.s.fire; f != nil && u.Item.Empty() && f.ExtinguishCandle(r, u.Pos) {
+		return true
+	}
+	if !p.mayEat(FoodItem{}) {
+		return false
+	}
+	blocks := p.s.reg.Blocks
+	if p.s.rules().DoTileDrops {
+		candle := strings.TrimSuffix(blocks.Name(u.Block), candleCakeTail)
+		d := NewBlockDrop(r, u.Pos, ItemStack{Name: candle, Count: 1})
+		p.s.spawnItemFor(r, d.Stack, d.Pos, d.Velocity, d.PickupDelay, 0)
+	}
+	if cake, ok := blocks.Block(blockname.Cake); ok {
+		p.eatCake(r, u.Pos, cake)
+	}
+	return true
+}
+
+// useCake is a click on a cake: a candle on a whole one, else a slice eaten.
+func (p *Player) useCake(r *world.Region, u *BlockUse) bool {
+	blocks := p.s.reg.Blocks
+	bite, _ := blocks.States(u.Block)[statename.BiteCounter].(int32)
+	if bite == 0 && u.Item.Count > 0 && blockfamily.Candle.Has(u.Item.Name) {
+		cc, ok := blocks.Block(u.Item.Name + candleCakeTail)
+		if !ok {
+			return true
+		}
+		playSound(r, u.Pos, soundEvent{name: packet.SoundEventCakeAddCandle, pos: blockVec(u.Pos), extra: -1}, nil)
+		if r.SetBlock(u.Pos, 0, cc) {
+			r.UpdateNeighbours(u.Pos)
+		}
+		if !p.creative() {
+			p.useHeld()
+		}
+		return true
+	}
+	if p.mayEat(FoodItem{}) {
+		p.eatCake(r, u.Pos, u.Block)
+	}
+	return true
+}
+
+// eatCake is BDS's CakeBlock eat: a slice's food, one more bite on cake (the last removes it),
+// then a burp at the head.
+func (p *Player) eatCake(r *world.Region, pos cube.Pos, cake uint32) {
+	p.feed(cakeNutrition, cakeSaturation)
+	blocks := p.s.reg.Blocks
+	next := blocks.Air()
+	if bite, _ := blocks.States(cake)[statename.BiteCounter].(int32); bite < cakeLastBite {
+		states := maps.Clone(blocks.States(cake))
+		states[statename.BiteCounter] = bite + 1
+		if id, ok := blocks.StateID(blocks.Name(cake), states); ok {
+			next = id
+		}
+	}
+	if r.SetBlock(pos, 0, next) {
+		r.UpdateNeighbours(pos)
+	}
+	playSound(r, pos, soundEvent{name: packet.SoundEventBurp, pos: p.AttachPos(AttachHead), extra: -1}, nil)
+}

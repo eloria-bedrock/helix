@@ -118,7 +118,7 @@ func (t *Ticker) spread(r *world.Region, pos cube.Pos, block uint32, age int, ru
 		if f == cube.FaceDown || f == cube.FaceUp {
 			odds = verticalOdds - less
 		}
-		t.burn(r, pos, pos.Side(f), odds, age, rng)
+		t.Burn(r, pos, pos.Side(f), odds, age, rng)
 	}
 	difficulty := 0
 	if rules.Difficulty >= difficultyEasy && rules.Difficulty <= difficultyHard {
@@ -176,10 +176,10 @@ func (t *Ticker) humid(r *world.Region, pos cube.Pos) bool {
 	return ok && b.Humid
 }
 
-// burn is the fire at from burning the block at pos: BurnFunc is told first, then the block
+// Burn is the fire at from burning the block at pos: BurnFunc is told first, then the block
 // may burn away, often turning to fire itself. Campfires light and TNT is primed instead.
 // The guard is asked before any change: a Spread for a campfire not lit yet, else a Burn.
-func (t *Ticker) burn(r *world.Region, from, pos cube.Pos, odds, age int, rng *rand.Rand) {
+func (t *Ticker) Burn(r *world.Region, from, pos cube.Pos, odds, age int, rng *rand.Rand) {
 	b, ok := r.Block(pos, 0)
 	if !ok {
 		return
@@ -247,9 +247,10 @@ func (t *Ticker) lightCampfire(r *world.Region, pos cube.Pos, block uint32) {
 
 // lavaTick is lava's random tick: with fire ticking on and open air or a lava-flammable
 // block above, ten tries at a block next to it (corners too); the first that lava lights
-// sets fire in the first empty block around it.
+// sets fire in the first empty block around it. The lava of a new chunk lights nothing while
+// the chunk works off what generation queued.
 func (t *Ticker) lavaTick(r *world.Region, pos cube.Pos) {
-	if !t.hasFire || !t.Rules().DoFireTick {
+	if !t.hasFire || !t.Rules().DoFireTick || r.InFirstTicks(pos) {
 		return
 	}
 	air := t.blocks.Air()

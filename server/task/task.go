@@ -2,6 +2,8 @@
 // player's or a place's region tick, or on its own goroutine. Every task belongs to a plugin's
 // Tasks and ends with them when the plugin is turned off. Package helix makes the Tasks
 // (Plugin.Tasks).
+//
+// API: stable
 package task
 
 import (
@@ -14,9 +16,9 @@ import (
 	"github.com/helix-bedrock/helix/server/plugin"
 )
 
-// tickDuration is a server tick; world.TickDuration says the same, but this package knows
+// TickDuration is a server tick; world.TickDuration says the same, but this package knows
 // nothing of the world.
-const tickDuration = time.Second / 20
+const TickDuration = time.Second / 20
 
 // Scheduler runs every plugin's tasks. Safe from any goroutine, except Tick.
 type Scheduler struct {
@@ -283,7 +285,7 @@ func (o On[V]) Every(d time.Duration, fn func(V)) *Task {
 
 // ticks is d in ticks, at least one.
 func ticks(d time.Duration) int64 {
-	return max(1, int64((d+tickDuration-1)/tickDuration))
+	return max(1, int64((d+TickDuration-1)/TickDuration))
 }
 
 // add queues a task. Of a plugin that is off it is over at once.
@@ -313,7 +315,7 @@ func call[V any](t *Task, v V, fn func(V)) {
 		r := recover()
 		t.tasks.owner.Spent(time.Since(start), 1)
 		if r != nil {
-			t.tasks.owner.Panicked("task", r)
+			t.tasks.owner.Panicked(plugin.WhatTask, r)
 		}
 	}()
 	fn(v)

@@ -1,21 +1,22 @@
 // Package blockuse is what vanilla's doors, trapdoors, fence gates, levers and
 // buttons do when used, as BDS 1.26.60 does it: their state, their sounds and
 // the blocks that react later. Power itself is the circuit package's.
+//
+// API: advanced (block behaviour follows Minecraft versions).
 package blockuse
 
 import (
 	"maps"
-	"strings"
 
 	"github.com/go-gl/mathgl/mgl32"
+	"github.com/helix-bedrock/helix-data/blockname"
+	"github.com/helix-bedrock/helix-data/statename"
+	"github.com/helix-bedrock/helix/block/attach"
 	"github.com/helix-bedrock/helix/game/direction"
 	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
-
-	"github.com/helix-bedrock/helix-data/blockname"
-	"github.com/helix-bedrock/helix-data/statename"
 )
 
 // States used here.
@@ -46,22 +47,24 @@ const (
 	kindComparator
 )
 
-// kindOf returns the class of the block called name.
-func kindOf(name string) kind {
+// kindOf returns the class of a block state.
+func kindOf(blocks *registry.Blocks, block uint32) kind {
 	switch {
-	case strings.HasSuffix(name, "_door"):
+	case attach.Door.Of(blocks, block):
 		return kindDoor
-	case strings.HasSuffix(name, "trapdoor"):
+	case attach.Trapdoor.Of(blocks, block):
 		return kindTrapdoor
-	case strings.HasSuffix(name, "fence_gate"):
+	case attach.FenceGate.Of(blocks, block):
 		return kindGate
-	case name == blockname.Lever:
-		return kindLever
-	case strings.HasSuffix(name, "_button"):
+	case attach.Button.Of(blocks, block):
 		return kindButton
-	case strings.HasSuffix(name, "_repeater"):
+	}
+	switch blocks.Name(block) {
+	case blockname.Lever:
+		return kindLever
+	case blockname.PoweredRepeater, blockname.UnpoweredRepeater:
 		return kindRepeater
-	case strings.HasSuffix(name, "_comparator"):
+	case blockname.PoweredComparator, blockname.UnpoweredComparator:
 		return kindComparator
 	}
 	return kindNone
@@ -70,7 +73,7 @@ func kindOf(name string) kind {
 // Usable reports whether block is one this package gives a use to, so a click
 // on it is taken even when it does nothing.
 func Usable(blocks *registry.Blocks, block uint32) bool {
-	return kindOf(blocks.Name(block)) != kindNone
+	return kindOf(blocks, block) != kindNone
 }
 
 // Use does what using block at pos does, for a user looking along yaw. False if
@@ -78,7 +81,7 @@ func Usable(blocks *registry.Blocks, block uint32) bool {
 // and trapdoors only react to redstone. Runs: owner of the region.
 func Use(blocks *registry.Blocks, r *world.Region, pos cube.Pos, block uint32, yaw float32) bool {
 	name := blocks.Name(block)
-	switch kindOf(name) {
+	switch kindOf(blocks, block) {
 	case kindDoor:
 		return name != blockname.IronDoor && useDoor(blocks, r, pos, block)
 	case kindTrapdoor:
@@ -122,7 +125,7 @@ func Use(blocks *registry.Blocks, r *world.Region, pos cube.Pos, block uint32, y
 // Runs: owner of the region.
 func WindToggle(blocks *registry.Blocks, r *world.Region, pos cube.Pos, block uint32, powered func(cube.Pos) bool) bool {
 	name := blocks.Name(block)
-	switch kindOf(name) {
+	switch kindOf(blocks, block) {
 	case kindDoor:
 		if name == blockname.IronDoor || bit(blocks, block, statename.UpperBlockBit) || powered(pos) {
 			return false
@@ -164,8 +167,8 @@ func useGate(blocks *registry.Blocks, r *world.Region, pos cube.Pos, block uint3
 	sound(blocks, r, pos, choose(open, packet.SoundEventFenceGateClose, packet.SoundEventFenceGateOpen), block)
 }
 
-// useDoor flips the door's lower half, whichever half was used, and sends the
-// upper half again so clients draw it with the lower one's new state.
+// useDoor flips both halves of the door, whichever half was used. The lower one says whether the door is
+// open; the upper one follows it.
 func useDoor(blocks *registry.Blocks, r *world.Region, pos cube.Pos, block uint32) bool {
 	lower, lowerPos := block, pos
 	if bit(blocks, block, statename.UpperBlockBit) {
@@ -178,8 +181,8 @@ func useDoor(blocks *registry.Blocks, r *world.Region, pos cube.Pos, block uint3
 	open := bit(blocks, lower, statename.OpenBit)
 	setAndUpdate(r, lowerPos, with(blocks, lower, statename.OpenBit, flag(!open)))
 	upperPos := lowerPos.Side(cube.FaceUp)
-	if upper, ok := r.Block(upperPos, 0); ok {
-		r.SetBlock(upperPos, 0, upper)
+	if upper, ok := r.Block(upperPos, 0); ok && blocks.Name(upper) == blocks.Name(lower) {
+		r.SetBlock(upperPos, 0, with(blocks, upper, statename.OpenBit, flag(!open)))
 		r.UpdateNeighbours(upperPos)
 	}
 	sound(blocks, r, lowerPos, choose(open, packet.SoundEventDoorClose, packet.SoundEventDoorOpen), lower)
@@ -190,7 +193,7 @@ func useDoor(blocks *registry.Blocks, r *world.Region, pos cube.Pos, block uint3
 // if it is not that way already, with its sound. A gate keeps its direction.
 // Runs: owner of the region.
 func SetPowered(blocks *registry.Blocks, r *world.Region, pos cube.Pos, block uint32, on bool) {
-	switch kindOf(blocks.Name(block)) {
+	switch kindOf(blocks, block) {
 	case kindDoor:
 		lower, lowerPos := block, pos
 		if bit(blocks, block, statename.UpperBlockBit) {
@@ -223,7 +226,7 @@ func Sound(blocks *registry.Blocks, r *world.Region, pos cube.Pos, event string,
 
 // IsDoor reports whether block is a door, which is placed in two halves.
 func IsDoor(blocks *registry.Blocks, block uint32) bool {
-	return kindOf(blocks.Name(block)) == kindDoor
+	return kindOf(blocks, block) == kindDoor
 }
 
 // DoorFits reports whether a door may stand at pos: its upper half goes in the
@@ -353,6 +356,8 @@ type Ticker struct {
 	brk BreakFunc
 	// doorHold says which blocks hold a door up; nil means any solid block.
 	doorHold DoorHold
+	// ores are the redstone ores, whose lit ones go out.
+	ores Ores
 }
 
 // SetBreak sets what breaks a door half that lost its support or other half: as BDS, it
@@ -364,7 +369,69 @@ func (t *Ticker) SetDoorHold(fn DoorHold) { t.doorHold = fn }
 
 // NewTicker returns a Ticker that hands everything else to next.
 func NewTicker(blocks *registry.Blocks, next world.BlockTicker) *Ticker {
-	return &Ticker{BlockTicker: next, blocks: blocks}
+	return &Ticker{BlockTicker: next, blocks: blocks, ores: OresOf(blocks)}
+}
+
+// orePair is one redstone ore: its state at rest and its lit one.
+type orePair struct{ dark, lit uint32 }
+
+// Ores are the redstone ores, matching BDS 1.26.70: one that is stood on, clicked or hit lights up,
+// and a lit one goes out in its next random tick, always. The zero value has none.
+type Ores []orePair
+
+// OresOf finds the redstone ores in blocks. Safe from any goroutine.
+func OresOf(blocks *registry.Blocks) Ores {
+	var o Ores
+	for dark, lit := range map[string]string{
+		blockname.RedstoneOre: blockname.LitRedstoneOre, blockname.DeepslateRedstoneOre: blockname.LitDeepslateRedstoneOre,
+	} {
+		d, okDark := blocks.Block(dark)
+		l, okLit := blocks.Block(lit)
+		if okDark && okLit {
+			o = append(o, orePair{dark: d, lit: l})
+		}
+	}
+	return o
+}
+
+// Light lights the redstone ore at pos; any other block, and an ore that is lit, stays as it is. Runs:
+// owner of the region.
+func (o Ores) Light(r *world.Region, pos cube.Pos) {
+	b, ok := r.Block(pos, 0)
+	if !ok {
+		return
+	}
+	for _, p := range o {
+		if b == p.dark {
+			setAndUpdate(r, pos, p.lit)
+			return
+		}
+	}
+}
+
+// goneOut is the ore the lit ore block turns into, false for any other block.
+func (o Ores) goneOut(block uint32) (uint32, bool) {
+	for _, p := range o {
+		if block == p.lit {
+			return p.dark, true
+		}
+	}
+	return 0, false
+}
+
+// RandomTicks takes the lit redstone ores' random ticks and the next ticker's.
+func (t *Ticker) RandomTicks(block uint32, layer uint8) bool {
+	_, lit := t.ores.goneOut(block)
+	return layer == 0 && lit || t.BlockTicker.RandomTicks(block, layer)
+}
+
+// RandomTick puts out a lit redstone ore, and is the next ticker's for every other block.
+func (t *Ticker) RandomTick(r *world.Region, pos cube.Pos, block uint32, layer uint8) {
+	if dark, lit := t.ores.goneOut(block); lit && layer == 0 {
+		setAndUpdate(r, pos, dark)
+		return
+	}
+	t.BlockTicker.RandomTick(r, pos, block, layer)
 }
 
 // QueuedTick pops a pressed button out and breaks a door half that still has no hold.
@@ -375,12 +442,12 @@ func (t *Ticker) QueuedTick(r *world.Region, pos cube.Pos, block uint32) {
 		}
 		return
 	}
-	if kindOf(t.blocks.Name(block)) != kindButton {
+	if kindOf(t.blocks, block) != kindButton {
 		t.BlockTicker.QueuedTick(r, pos, block)
 		return
 	}
 	now, ok := r.Block(pos, 0)
-	if !ok || kindOf(t.blocks.Name(now)) != kindButton || !bit(t.blocks, now, statename.ButtonPressedBit) {
+	if !ok || kindOf(t.blocks, now) != kindButton || !bit(t.blocks, now, statename.ButtonPressedBit) {
 		return
 	}
 	setAndUpdate(r, pos, with(t.blocks, now, statename.ButtonPressedBit, flag(false)))
@@ -391,7 +458,7 @@ func (t *Ticker) QueuedTick(r *world.Region, pos cube.Pos, block uint32) {
 // support, one tick on as BDS does, unless one is queued already.
 func (t *Ticker) NeighbourChanged(r *world.Region, pos, from cube.Pos, block uint32, layer uint8) {
 	if layer == 0 && IsBed(t.blocks, block) {
-		if from == BedOther(t.blocks, pos, block) && !bedWhole(t.blocks, r, pos, block) {
+		if from == BedOther(t.blocks, pos, block) && !BedWhole(t.blocks, r, pos, block) {
 			setAndUpdate(r, pos, t.blocks.Air())
 			return
 		}
@@ -481,4 +548,21 @@ func with(blocks *registry.Blocks, block uint32, key string, v any) uint32 {
 		return block
 	}
 	return id
+}
+
+// Next is the ticker this one hands every call it does not take to.
+func (t *Ticker) Next() world.BlockTicker { return t.BlockTicker }
+
+// PassesNeighbour reports whether block on layer is neither a bed nor a door, so
+// NeighbourChanged only hands it on.
+func (t *Ticker) PassesNeighbour(block uint32, layer uint8) bool {
+	return layer != 0 || !IsBed(t.blocks, block) && !IsDoor(t.blocks, block)
+}
+
+// PassesPlaced reports true: this ticker has no Placed of its own.
+func (*Ticker) PassesPlaced(uint32, uint8) bool { return true }
+
+// PassesQueued implements world.ChainLink: only doors and buttons tick.
+func (t *Ticker) PassesQueued(block uint32) bool {
+	return !IsDoor(t.blocks, block) && kindOf(t.blocks, block) != kindButton
 }

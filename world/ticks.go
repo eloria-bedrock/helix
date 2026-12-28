@@ -1,9 +1,7 @@
 package world
 
 import (
-	"cmp"
 	"math"
-	"slices"
 
 	"github.com/helix-bedrock/world/chunk"
 	"github.com/helix-bedrock/world/cube"
@@ -72,8 +70,8 @@ type WeatherTicker interface {
 }
 
 const (
-	// maxQueuedTicks is how many due ticks one queue runs per tick; the
-	// rest wait for the next.
+	// maxQueuedTicks is how many due ticks one queue takes per tick, also counting those
+	// whose block is gone; the rest wait for the next.
 	maxQueuedTicks = 100
 	// tickNeighbourhood is how far around a queued tick, in blocks, every
 	// chunk must be loaded for it to run. Otherwise it waits a tick.
@@ -88,296 +86,30 @@ const (
 	DefaultRandomTickSpeed = 1
 )
 
-// scheduledTick is a tick waiting in a queue.
-type scheduledTick struct {
-	pos   cube.Pos
-	block uint32
-	// typ is the block type of block, which with pos makes the tick's key.
-	typ      uint32
-	time     int64
-	priority int32
-	// slot is the tick's entry in its queue's slots, kept while it waits.
-	slot int32
-	// later is the latest time another tick was asked for at the same key while this one
-	// waited, or no later than time if none was: the tick is put back for it when it runs.
-	later int64
-	// seq orders ticks with the same time and priority by when they were
-	// added.
-	seq uint64
-}
-
-func (a *scheduledTick) before(b *scheduledTick) bool {
-	if a.time != b.time {
-		return a.time < b.time
-	}
-	if a.priority != b.priority {
-		return a.priority < b.priority
-	}
-	return a.seq < b.seq
-}
-
-// tickKey is what makes two ticks the same tick: the block position and the block type,
-// packed into one word (see keyOf) so the index hashes 8 bytes instead of a 32-byte
-// position and type: loading a chunk of generated terrain places thousands of ticks.
-type tickKey uint64
-
-// keyOf returns the key of a tick at pos for blocks of type typ. A queue belongs to one
-// chunk and only holds ticks inside it, so x and z within the chunk and y (24 bits, far
-// beyond any dimension's height) tell its positions apart.
-func keyOf(pos cube.Pos, typ uint32) tickKey {
-	return tickKey(uint64(typ)<<32 | uint64(pos[1]&0xffffff)<<8 | uint64(pos[2]&15)<<4 | uint64(pos[0]&15)) //nolint:gosec // masked to their bits
-}
-
-// tickQueue is one of a chunk's two tick queues: a heap ordered by time,
-// then priority. clock is the tick it last ran at, which new ticks are
-// scheduled from.
-//
-// Beyond BDS, which keeps every tick asked for (lead 2026-11-14): a queue holds at most one
-// tick per block position and type. A tick asked for while one waits at the same key is
-// merged into it: the waiting tick takes the earlier time and remembers the latest one, and is
-// put back for that when it runs. Every block that asked for a tick still gets its first and
-// its last one; only ticks asked for in between merge, and each of those would re-check the
-// block as it is when it ran anyway. So a queue is never longer than its chunk has blocks,
-// however fast a contraption asks for ticks or however many a world file lists, and no block
-// is cut off.
-type tickQueue struct {
-	clock int64
-	ticks []scheduledTick
-	// index is the slot of each key's tick, and slots the heap position of the tick in each
-	// slot: a tick moving in the heap writes its slot, and only adding and taking out a tick
-	// write the map. free lists the slots not in use.
-	index map[tickKey]int32
-	slots []int32
-	free  []int32
-	seq   uint64
-}
-
-// keptTicks is how many slots an empty queue keeps for its next ticks: a queue that grew past
-// it in a burst gives its memory back once it is empty.
-const keptTicks = 1024
-
-// load fills the queue from a saved one. typeOf gives a block's type and present reports
-// whether a block of that type is at pos: a tick for a block no longer there would do nothing
-// when it ran, so it is left out instead of taking memory until then.
-func (q *tickQueue) load(ticks []chunk.ScheduledBlockUpdate, clock int64, typeOf func(block uint32) uint32, present func(pos cube.Pos, typ uint32) bool) {
-	q.clock = clock
-	if q.index == nil && len(ticks) > 0 {
-		q.index = make(map[tickKey]int32, len(ticks))
-		q.ticks = slices.Grow(q.ticks, len(ticks))
-		q.slots = slices.Grow(q.slots, len(ticks))
-	}
-	for _, t := range ticks {
-		if typ := typeOf(t.Block); present(t.Pos, typ) {
-			q.push(t.Pos, t.Block, typ, t.Tick, 0)
-		}
-	}
-}
-
-// rebase moves the queue back to now if its clock is ahead of it, which happens when the world
-// tick went back because the server was killed before saving it. Each tick keeps how long it had
-// left: otherwise it would wait for however long was lost. Beyond BDS, and only for this.
-func (q *tickQueue) rebase(now int64) {
-	ahead := q.clock - now
-	if ahead <= 0 {
-		return
-	}
-	q.clock = now
-	for i := range q.ticks {
-		q.ticks[i].time -= ahead
-		q.ticks[i].later -= ahead
-	}
-}
-
-// save returns the queue as the world library stores it, in heap order as BDS saves it. A
-// merged tick is saved as its two times, which load merges again.
-func (q *tickQueue) save() []chunk.ScheduledBlockUpdate {
-	if len(q.ticks) == 0 {
-		return nil
-	}
-	out := make([]chunk.ScheduledBlockUpdate, 0, len(q.ticks))
-	for _, t := range q.ticks {
-		out = append(out, chunk.ScheduledBlockUpdate{Pos: t.pos, Block: t.block, Tick: t.time})
-	}
-	for _, t := range q.ticks {
-		if t.later > t.time {
-			out = append(out, chunk.ScheduledBlockUpdate{Pos: t.pos, Block: t.block, Tick: t.later})
-		}
-	}
-	return out
-}
-
-// push asks for a tick of block, of type typ, at pos at time, merged into the tick waiting at
-// the same key if there is one.
-func (q *tickQueue) push(pos cube.Pos, block, typ uint32, time int64, priority int32) {
-	q.pushLater(pos, block, typ, time, priority, time)
-}
-
-// pushLater is push for a tick that also still waits for a later time.
-func (q *tickQueue) pushLater(pos cube.Pos, block, typ uint32, time int64, priority int32, later int64) {
-	k := keyOf(pos, typ)
-	if s, ok := q.index[k]; ok {
-		q.merge(int(q.slots[s]), block, time, priority, later)
-		return
-	}
-	if q.index == nil {
-		q.index = make(map[tickKey]int32)
-	}
-	s := q.newSlot()
-	q.index[k] = s
-	q.seq++
-	q.ticks = append(q.ticks, scheduledTick{pos: pos, block: block, typ: typ, time: time, priority: priority, slot: s, later: later, seq: q.seq})
-	i := len(q.ticks) - 1
-	q.slots[s] = int32(i) //nolint:gosec // at most a chunk of ticks
-	q.up(i)
-}
-
-// newSlot returns a slot not in use.
-func (q *tickQueue) newSlot() int32 {
-	if n := len(q.free); n > 0 {
-		s := q.free[n-1]
-		q.free = q.free[:n-1]
-		return s
-	}
-	q.slots = append(q.slots, 0)
-	return int32(len(q.slots) - 1) //nolint:gosec // at most a chunk of ticks
-}
-
-// merge folds a tick asked for at time, still waiting for later, into the one at heap position i.
-func (q *tickQueue) merge(i int, block uint32, time int64, priority int32, later int64) {
-	t := &q.ticks[i]
-	switch {
-	case time < t.time:
-		t.later = max(t.later, t.time, later)
-		t.time, t.priority, t.block = time, priority, block
-		q.seq++
-		t.seq = q.seq
-		q.up(i)
-	case time > t.time:
-		t.later = max(t.later, later, time)
-	default:
-		t.later = max(t.later, later)
-		if priority < t.priority {
-			t.priority = priority
-			q.up(i)
-		}
-	}
-}
-
-// place puts t at heap position i and records it in its slot.
-func (q *tickQueue) place(i int, t scheduledTick) {
-	q.ticks[i] = t
-	q.slots[t.slot] = int32(i) //nolint:gosec // at most a chunk of ticks
-}
-
-// up moves the tick at heap position i towards the root. Ticks it passes shift down into the hole it
-// leaves, so each moved tick writes the index once instead of twice per swap.
-func (q *tickQueue) up(i int) {
-	t := q.ticks[i]
-	start := i
-	for i > 0 {
-		parent := (i - 1) / 2
-		if !t.before(&q.ticks[parent]) {
-			break
-		}
-		q.place(i, q.ticks[parent])
-		i = parent
-	}
-	if i != start {
-		q.place(i, t)
-	}
-}
-
-// down moves the tick at heap position i towards the leaves, as up does the other way.
-func (q *tickQueue) down(i int) {
-	n := len(q.ticks)
-	t := q.ticks[i]
-	start := i
-	for {
-		l, small := 2*i+1, -1
-		if l < n && q.ticks[l].before(&t) {
-			small = l
-		}
-		if r := l + 1; r < n && q.ticks[r].before(&t) && (small < 0 || q.ticks[r].before(&q.ticks[l])) {
-			small = r
-		}
-		if small < 0 {
-			break
-		}
-		q.place(i, q.ticks[small])
-		i = small
-	}
-	if i != start {
-		q.place(i, t)
-	}
-}
-
-// remove takes the tick at heap position i out of the queue and returns it.
-func (q *tickQueue) remove(i int) scheduledTick {
-	t := q.ticks[i]
-	last := len(q.ticks) - 1
-	delete(q.index, keyOf(t.pos, t.typ))
-	q.free = append(q.free, t.slot)
-	if i != last {
-		q.place(i, q.ticks[last])
-	}
-	q.ticks = q.ticks[:last]
-	if i < last {
-		q.down(i)
-		q.up(i)
-	}
-	if last == 0 {
-		if cap(q.ticks) > keptTicks {
-			q.ticks, q.index, q.slots, q.free = nil, nil, nil, nil
-		} else {
-			q.slots, q.free = q.slots[:0], q.free[:0]
-		}
-	}
-	return t
-}
-
-func (q *tickQueue) pop() scheduledTick { return q.remove(0) }
-
-// at returns the tick waiting at pos for blocks of type typ, and its heap position.
-func (q *tickQueue) at(pos cube.Pos, typ uint32) (*scheduledTick, int, bool) {
-	s, ok := q.index[keyOf(pos, typ)]
-	if !ok {
-		return nil, 0, false
-	}
-	i := q.slots[s]
-	return &q.ticks[i], int(i), true
-}
-
-// has reports whether a tick for block's type is waiting at pos.
-func (q *tickQueue) has(r *Region, pos cube.Pos, block uint32) bool {
-	_, _, ok := q.at(pos, r.blockType(block))
-	return ok
-}
-
 // blockType returns the type of block, the second half of a tick's key.
 func (r *Region) blockType(block uint32) uint32 {
 	typ, _ := r.d.conf.Blocks.Type(block)
 	return typ
 }
 
-// loadTicks fills c's tick queues from its column, leaving out ticks outside the chunk and
-// ticks for blocks no longer there.
-func (r *Region) loadTicks(c *Chunk, col *chunk.Column) {
-	air := r.d.conf.Blocks.Air()
-	present := func(pos cube.Pos, typ uint32) bool {
-		if pos[0]>>4 != int(c.pos[0]) || pos[2]>>4 != int(c.pos[1]) || pos[1] < r.d.r[0] || pos[1] > r.d.r[1] {
-			return false
-		}
-		x, y, z := uint8(pos[0]&15), int16(pos[1]), uint8(pos[2]&15) //nolint:gosec // masked and range-checked
-		for layer := range uint8(2) {
-			if b := col.Chunk.Block(x, y, z, layer); b != air && r.blockType(b) == typ {
-				return true
-			}
-		}
-		return false
+// chunkTicks is a chunk's two tick queues on their way from the worker that builds them to the
+// region that takes the chunk.
+type chunkTicks struct{ pending, random tickQueue }
+
+// buildTicks returns the tick queues of the chunk at pos from its column, leaving out ticks
+// outside the chunk. Runs: a worker, as a backlog takes longer than a tick has.
+func (d *Dimension) buildTicks(pos mcdb.ChunkPos, col *chunk.Column) *chunkTicks {
+	typeOf := func(block uint32) uint32 {
+		typ, _ := d.conf.Blocks.Type(block)
+		return typ
 	}
-	c.ticks.load(col.ScheduledBlocks, col.Tick, r.blockType, present)
-	c.ticks.rebase(r.CurrentTick())
-	c.randomTicks.load(col.RandomTicks, col.RandomTick, r.blockType, present)
+	inside := func(p cube.Pos) bool {
+		return p[0]>>4 == int(pos[0]) && p[2]>>4 == int(pos[1]) && p[1] >= d.r[0] && p[1] <= d.r[1]
+	}
+	t := &chunkTicks{}
+	t.pending.load(col.ScheduledBlocks, col.Tick, typeOf, inside)
+	t.random.load(col.RandomTicks, col.RandomTick, typeOf, inside)
+	return t
 }
 
 // ScheduleTick asks for a queued tick of block at pos in delay ticks, as
@@ -414,16 +146,16 @@ func (r *Region) AppendTickDelays(dst []int32, pos cube.Pos) []int32 {
 		if !ok || (layer == 1 && b == r.d.conf.Blocks.Air()) {
 			continue
 		}
-		if t, _, ok := c.ticks.at(pos, r.blockType(b)); ok {
-			dst = append(dst, int32(max(t.time-c.ticks.clock, 0))) //nolint:gosec // a tick delay fits int32
+		if at, ok := c.ticks.earliest(pos, r.blockType(b)); ok {
+			dst = append(dst, int32(max(at-c.ticks.clock, 0))) //nolint:gosec // a tick delay fits int32
 		}
 	}
 	return dst
 }
 
-// CurrentTick returns the world's tick as this region has it: the world's while it runs
-// normally, and while the ticks are frozen, stepped or sprinted the last tick this region
-// simulated. Runs: anywhere.
+// CurrentTick returns the world's tick as this region has it: the last tick this region
+// simulated, or simulates now. It goes up by one with each region tick, and may be a few off
+// the world's (Dimension.CurrentTick). Runs: anywhere.
 func (r *Region) CurrentTick() int64 { return r.d.sched.TickOf(&r.gate) }
 
 // Simulating reports whether the region's current tick simulates the world: false while the
@@ -437,8 +169,7 @@ func (r *Region) CancelTick(pos cube.Pos, block uint32) {
 	if !ok {
 		return
 	}
-	if _, i, ok := c.ticks.at(pos, r.blockType(block)); ok {
-		c.ticks.remove(i)
+	if c.ticks.cancel(pos, r.blockType(block)) {
 		c.ticksDirty = true
 	}
 }
@@ -450,9 +181,7 @@ func (r *Region) ScheduledTickAt(pos cube.Pos, block uint32, delay int32) bool {
 	if !ok {
 		return false
 	}
-	t, _, ok := c.ticks.at(pos, r.blockType(block))
-	at := c.ticks.clock + int64(delay)
-	return ok && (t.time == at || t.later == at)
+	return c.ticks.waitsAt(pos, r.blockType(block), c.ticks.clock+int64(delay))
 }
 
 func (r *Region) schedule(pos cube.Pos, block uint32, delay, priority int32, random bool) bool {
@@ -470,6 +199,10 @@ func (r *Region) schedule(pos cube.Pos, block uint32, delay, priority int32, ran
 	}
 	q.push(pos, block, r.blockType(block), q.clock+int64(delay), priority)
 	c.ticksDirty = true
+	if q.backlog != nil && !q.warned {
+		q.warned = true
+		r.warnBacklog(c, q)
+	}
 	return true
 }
 
@@ -479,6 +212,36 @@ func (r *Region) neighboursLoaded(pos cube.Pos, n int) bool {
 	for x := (pos[0] - n) >> 4; x <= (pos[0]+n)>>4; x++ {
 		for z := (pos[2] - n) >> 4; z <= (pos[2]+n)>>4; z++ {
 			if _, ok := r.chunks[mcdb.ChunkPos{int32(x), int32(z)}]; !ok { //nolint:gosec // chunk coordinates fit int32
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// loadedAround returns which of the 3 by 3 chunks centred on pos are loaded here, bit
+// (dz+1)*3 + dx+1 for the chunk dx, dz away. A queued tick's neighbourhood never reaches
+// further than its own chunk's neighbours (tickNeighbourhood is below 16).
+func (r *Region) loadedAround(pos mcdb.ChunkPos) uint16 {
+	var m uint16
+	for dz := int32(-1); dz <= 1; dz++ {
+		for dx := int32(-1); dx <= 1; dx++ {
+			if _, ok := r.chunks[mcdb.ChunkPos{pos[0] + dx, pos[1] + dz}]; ok {
+				m |= 1 << ((dz+1)*3 + dx + 1)
+			}
+		}
+	}
+	return m
+}
+
+// tickNeighboursLoaded is neighboursLoaded(pos, tickNeighbourhood) for a tick at pos in
+// chunk c, from loadedAround(c). A tick outside c's neighbours (never queued in c) waits.
+func tickNeighboursLoaded(around uint16, c mcdb.ChunkPos, pos cube.Pos) bool {
+	x0, x1 := (pos[0]-tickNeighbourhood)>>4-int(c[0]), (pos[0]+tickNeighbourhood)>>4-int(c[0])
+	z0, z1 := (pos[2]-tickNeighbourhood)>>4-int(c[1]), (pos[2]+tickNeighbourhood)>>4-int(c[1])
+	for dz := z0; dz <= z1; dz++ {
+		for dx := x0; dx <= x1; dx++ {
+			if dx < -1 || dx > 1 || dz < -1 || dz > 1 || around&(1<<((dz+1)*3+dx+1)) == 0 {
 				return false
 			}
 		}
@@ -506,33 +269,56 @@ func (r *Region) queuedTick(pos cube.Pos, block uint32) {
 	}
 }
 
+// advance starts the region tick's simulation: it takes the region's next world tick. When that
+// is not the one after its last, because the region fell far behind the world or the clock was
+// set, the ticks waiting in its chunks move along with it, as time the region did not simulate:
+// BDS under load runs them later, not many at once.
+func (r *Region) advance() {
+	last := r.simTick
+	r.simTick, r.simulating = r.d.sched.Advance(&r.gate)
+	if r.simulating {
+		last++
+	}
+	r.shiftTicks(r.simTick - last)
+}
+
+// shiftTicks moves the ticks waiting on the ticking queues of r's chunks by n ticks. The random
+// ticking queues have a clock of their own. Runs: owner, or under d.mu with r not ticking.
+func (r *Region) shiftTicks(n int64) {
+	if n == 0 {
+		return
+	}
+	for _, c := range r.chunks {
+		c.ticks.shift(n)
+	}
+}
+
 // runQueue runs the ticks of q due at now, at most maxQueuedTicks, in
 // order. A tick whose neighbourhood is not loaded is put back for the next
-// tick.
-func (r *Region) runQueue(c *Chunk, q *tickQueue, now int64) {
+// tick. It reports whether any tick ran.
+func (r *Region) runQueue(c *Chunk, q *tickQueue, now int64) (ran bool) {
 	if q.clock == now {
-		return
+		return false
 	}
 	q.clock = now
-	r.due = r.due[:0]
-	for n := min(maxQueuedTicks, len(q.ticks)); len(q.ticks) > 0 && len(r.due) < n && q.ticks[0].time <= now; {
-		r.due = append(r.due, q.pop())
-	}
+	r.due = q.due(r.due[:0], now, maxQueuedTicks)
 	if len(r.due) == 0 {
-		return
+		return false
 	}
 	c.ticksDirty = true
+	around := r.loadedAround(c.pos)
 	for _, t := range r.due {
-		if !r.neighboursLoaded(t.pos, tickNeighbourhood) {
-			q.pushLater(t.pos, t.block, t.typ, q.clock, t.priority, t.later)
+		if !tickNeighboursLoaded(around, c.pos, t.pos) {
+			q.putBack(t)
 			continue
 		}
-		if t.later > t.time {
-			// Put back first, so ticks the block asks for now merge into it.
-			q.push(t.pos, t.block, t.typ, t.later, t.priority)
-		}
+		q.drop(t)
+		r.firstTick = c.firstPasses > 0
 		r.queuedTick(t.pos, t.block)
+		ran = true
 	}
+	r.firstTick = false
+	return ran
 }
 
 // tickBlocks ticks every chunk in a player's simulation zone or held by a
@@ -542,6 +328,11 @@ func (r *Region) tickBlocks() {
 	now := r.simTick
 	pass := int64(r.ticks) //nolint:gosec // a tick count
 	speed := r.d.randomTickSpeed.Load()
+	if now%zoneShuffleTicks == 0 {
+		for _, v := range r.viewers {
+			r.shuffleZone(v)
+		}
+	}
 	r.planRandomTicks(pass, speed)
 	defer clear(r.plans)
 	for _, v := range r.viewers {
@@ -562,6 +353,20 @@ func (r *Region) tickBlocks() {
 	}
 }
 
+// zoneShuffleTicks is how often the order the chunks round a player tick in is drawn anew.
+const zoneShuffleTicks = 20
+
+// shuffleZone draws a new order for v's simulation zone to tick in. BDS does so every second:
+// measured on BDS 1.26.70, which of two chunks near a player ticks first is even odds and stays
+// so for a second at most, while the chunks of a ticking area keep their order. It matters to
+// what acts across a chunk border in one tick, as two projectiles that meet there.
+func (r *Region) shuffleZone(v *Viewer) {
+	for i := len(v.scratch) - 1; i > 0; i-- {
+		j := int(r.shuffleDraw() % uint32(i+1)) //nolint:gosec // i+1 is a small count
+		v.scratch[i], v.scratch[j] = v.scratch[j], v.scratch[i]
+	}
+}
+
 // neverTicked is a chunk's tickedAt before its first tick, far enough below any pass that
 // rebasing it between regions cannot make it look recent.
 const neverTicked = math.MinInt64 / 2
@@ -570,15 +375,22 @@ const neverTicked = math.MinInt64 / 2
 // tick the queues run by.
 func (r *Region) tickChunk(pos mcdb.ChunkPos, now, pass int64, speed int32) {
 	c, ok := r.chunks[pos]
-	if !ok || c.tickedAt == pass {
+	if !ok || c.tickedAt == pass || !r.mobsReady(c) {
 		return
 	}
+	if c.tickedAt < neverTicked/2 {
+		r.d.ticked.add(pos)
+	}
 	c.tickedAt = pass
+	r.source.c = c
+	defer r.acted()
+	r.chunkTurn.Add(1)
 	if c.col.Finalisation == chunk.FinalisationNeedsPopulation {
 		// BDS's LevelChunk tick: a chunk that needs population gets the spawner's
 		// post-process spawn before anything else ticks, then counts as done.
 		c.col.Finalisation = chunk.FinalisationDone
 		c.dirty = true
+		c.firstPasses = maxFirstPasses
 		if sp := r.d.conf.Spawner; sp != nil {
 			sp.PopulationSpawn(r, pos)
 			if c, ok = r.chunks[pos]; !ok {
@@ -598,8 +410,10 @@ func (r *Region) tickChunk(pos mcdb.ChunkPos, now, pass int64, speed int32) {
 	if !r.runPlannedTicks(c, pass, speed) {
 		r.randomTicks(c, speed)
 	}
-	r.runQueue(c, &c.ticks, now)
+	c.countFirstPass(r.runQueue(c, &c.ticks, now))
 	r.runQueue(c, &c.randomTicks, c.randomTicks.clock+int64(speed))
+	r.takeAdds(pos, false)
+	r.markActors(pos)
 	r.tickBlockEntities(c)
 	if rt, ok := r.d.conf.Ticker.(RegionTicker); ok {
 		rt.ChunkTicked(r, pos)
@@ -610,6 +424,38 @@ func (r *Region) tickChunk(pos mcdb.ChunkPos, now, pass int64, speed int32) {
 		}
 	}
 }
+
+// maxFirstPasses is how many times BDS runs a new chunk's tick queue in its first tick.
+const maxFirstPasses = 200
+
+// countFirstPass ends the first ticks of c once its tick queue has nothing waiting, or after
+// maxFirstPasses runs of it that did something, as ran says of the last.
+func (c *Chunk) countFirstPass(ran bool) {
+	switch {
+	case c.firstPasses == 0:
+	case c.ticks.size() == 0:
+		c.firstPasses = 0
+	case ran:
+		c.firstPasses--
+	}
+}
+
+// InFirstTicks reports whether what happens at pos right now comes from a tick generation queued,
+// or one that led to, in a chunk that still works those off. BDS does all of that at once as a
+// chunk first ticks, and holds back what it would set off: lava lights no fire and no block
+// starts to fall. Here it takes a while, in which what players do goes on as ever. Runs: owner of
+// the chunk.
+func (r *Region) InFirstTicks(pos cube.Pos) bool {
+	if !r.firstTick {
+		return false
+	}
+	c, ok := r.chunks[chunkAt(pos)]
+	return ok && c.firstPasses > 0
+}
+
+// NotFirstTick says that the queued tick now running does not come from generation, so what it
+// sets off is not held back (InFirstTicks). Runs: owner.
+func (r *Region) NotFirstTick() { r.firstTick = false }
 
 // ChunkTicked reports whether the chunk at pos ticked in this region's current or previous
 // tick (BDS's ticking chunk: anything that runs before the block ticks of this tick sees the
@@ -632,14 +478,7 @@ func (r *Region) randomTicks(c *Chunk, speed int32) {
 		return
 	}
 	subs := c.col.Chunk.Sub()
-	air := r.d.conf.Blocks.Air()
-	top := -1
-	for i := len(subs) - 1; i >= 0; i-- {
-		if !subEmpty(subs[i], air) {
-			top = i
-			break
-		}
-	}
+	top := r.topSub(c)
 	if top < 0 {
 		return
 	}
@@ -669,163 +508,9 @@ func (r *Region) randomTicks(c *Chunk, speed int32) {
 	}
 }
 
-// EachChunk calls fn for each chunk the region holds, in a repeatable order.
-// Runs: owner.
-func (r *Region) EachChunk(fn func(pos mcdb.ChunkPos)) {
-	list := make([]mcdb.ChunkPos, 0, len(r.chunks))
-	for pos := range r.chunks {
-		list = append(list, pos)
-	}
-	slices.SortFunc(list, func(a, b mcdb.ChunkPos) int {
-		if c := cmp.Compare(a[0], b[0]); c != 0 {
-			return c
-		}
-		return cmp.Compare(a[1], b[1])
-	})
-	for _, pos := range list {
-		fn(pos)
-	}
-}
-
-// FindBlocks calls fn for each block of the chunk at pos on layer 0 that want
-// accepts. want is asked once per palette entry, so a chunk without any is cheap.
-// fn may change blocks. Runs: owner.
-func (r *Region) FindBlocks(pos mcdb.ChunkPos, want func(block uint32) bool, fn func(p cube.Pos, block uint32)) {
-	c, ok := r.chunks[pos]
-	if !ok {
-		return
-	}
-	type found struct {
-		p     cube.Pos
-		block uint32
-	}
-	var hits []found
-	baseX, baseZ := int(pos[0])<<4, int(pos[1])<<4
-	for i, sub := range c.col.Chunk.Sub() {
-		if sub == nil || len(sub.Layers()) == 0 {
-			continue
-		}
-		layer := sub.Layers()[0]
-		palette := layer.Palette()
-		any := false
-		for j := range palette.Len() {
-			if want(palette.Value(uint16(j))) { //nolint:gosec // palettes are small
-				any = true
-				break
-			}
-		}
-		if !any {
-			continue
-		}
-		for x := range byte(16) {
-			for z := range byte(16) {
-				for y := range byte(16) {
-					if b := layer.At(x, y, z); want(b) {
-						hits = append(hits, found{cube.Pos{baseX + int(x), r.d.r[0] + i<<4 + int(y), baseZ + int(z)}, b})
-					}
-				}
-			}
-		}
-	}
-	for _, h := range hits {
-		fn(h.p, h.block)
-	}
-}
-
-// subEmpty reports whether every layer of sub is all air.
-func subEmpty(sub *chunk.SubChunk, air uint32) bool {
-	if sub == nil {
-		return true
-	}
-	for _, l := range sub.Layers() {
-		if p := l.Palette(); p.Len() != 1 || p.Value(0) != air {
-			return false
-		}
-	}
-	return true
-}
-
-// ColumnTop walks the column x, z down from the top of its highest sub chunk holding a block
-// and returns the Y above the first cell for which stop, given the cell's two layers, is true;
-// the bottom of the world if none is. BDS's rain height map is found this way. false if the
-// chunk is not loaded in this region. Runs: owner.
-func (r *Region) ColumnTop(x, z int, stop func(layer0, layer1 uint32) bool) (int, bool) {
-	c, ok := r.chunks[mcdb.ChunkPos{int32(x >> 4), int32(z >> 4)}] //nolint:gosec // block X and Z fit int32 chunks
-	if !ok {
-		return 0, false
-	}
-	air := r.d.conf.Blocks.Air()
-	subs := c.col.Chunk.Sub()
-	bx, bz := byte(x&15), byte(z&15) //nolint:gosec // 0 to 15
-	for i := len(subs) - 1; i >= 0; i-- {
-		if subEmpty(subs[i], air) {
-			continue
-		}
-		layers := subs[i].Layers()
-		for y := 15; y >= 0; y-- {
-			b0, b1 := layers[0].At(bx, byte(y), bz), air //nolint:gosec // 0 to 15
-			if len(layers) > 1 {
-				b1 = layers[1].At(bx, byte(y), bz) //nolint:gosec // 0 to 15
-			}
-			if stop(b0, b1) {
-				return i<<4 + y + 1 + r.d.r[0], true
-			}
-		}
-	}
-	return r.d.r[0], true
-}
-
-// FindBlocksIn calls fn for each block on layer 0 with lo <= pos <= hi, in the chunks this
-// region holds, that want accepts. want is asked once per palette entry of each sub-chunk
-// the box touches, so sub-chunks holding none of the blocks are skipped without reading
-// them; nothing outside the box is read. fn must not change blocks. Runs: owner.
-func (r *Region) FindBlocksIn(lo, hi cube.Pos, want func(block uint32) bool, fn func(p cube.Pos, block uint32)) {
-	if !r.ticking.Load() {
-		return
-	}
-	lo[1], hi[1] = max(lo[1], r.d.r[0]), min(hi[1], r.d.r[1])
-	for cx := lo[0] >> 4; cx <= hi[0]>>4; cx++ {
-		for cz := lo[2] >> 4; cz <= hi[2]>>4; cz++ {
-			c, ok := r.chunks[mcdb.ChunkPos{int32(cx), int32(cz)}] //nolint:gosec // block X and Z fit int32 chunks
-			if !ok {
-				continue
-			}
-			subs := c.col.Chunk.Sub()
-			for si := (lo[1] - r.d.r[0]) >> 4; si <= (hi[1]-r.d.r[0])>>4 && si < len(subs); si++ {
-				sub := subs[si]
-				if si < 0 || sub == nil || len(sub.Layers()) == 0 {
-					continue
-				}
-				layer := sub.Layers()[0]
-				palette := layer.Palette()
-				found := false
-				for j := range palette.Len() {
-					if want(palette.Value(uint16(j))) { //nolint:gosec // palettes are small
-						found = true
-						break
-					}
-				}
-				if !found {
-					continue
-				}
-				baseY := r.d.r[0] + si<<4
-				for x := max(lo[0], cx<<4); x <= min(hi[0], cx<<4+15); x++ {
-					for z := max(lo[2], cz<<4); z <= min(hi[2], cz<<4+15); z++ {
-						for y := max(lo[1], baseY); y <= min(hi[1], baseY+15); y++ {
-							if b := layer.At(byte(x&15), byte(y-baseY), byte(z&15)); want(b) { //nolint:gosec // masked to a sub-chunk
-								fn(cube.Pos{x, y, z}, b)
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-}
-
-// EachTickIn calls fn for each block tick waiting in the chunks this region holds with
+// EachTickIn calls fn for each block state with ticks waiting in the chunks this region holds with
 // lo <= pos <= hi, on both queues (ticks and random-delay ticks), with the block it is for
-// and how many ticks from now it runs. fn must not change the world. Runs: owner.
+// and how many ticks from now the first of them runs. fn must not change the world. Runs: owner.
 func (r *Region) EachTickIn(lo, hi cube.Pos, fn func(pos cube.Pos, block uint32, left int64)) {
 	if !r.ticking.Load() {
 		return
@@ -837,12 +522,11 @@ func (r *Region) EachTickIn(lo, hi cube.Pos, fn func(pos cube.Pos, block uint32,
 				continue
 			}
 			for _, q := range [...]*tickQueue{&c.ticks, &c.randomTicks} {
-				for i := range q.ticks {
-					t := &q.ticks[i]
-					if p := t.pos; p[0] >= lo[0] && p[0] <= hi[0] && p[1] >= lo[1] && p[1] <= hi[1] && p[2] >= lo[2] && p[2] <= hi[2] {
-						fn(p, t.block, max(t.time-q.clock, 0))
+				q.each(func(p cube.Pos, block uint32, time int64) {
+					if p[0] >= lo[0] && p[0] <= hi[0] && p[1] >= lo[1] && p[1] <= hi[1] && p[2] >= lo[2] && p[2] <= hi[2] {
+						fn(p, block, max(time-q.clock, 0))
 					}
-				}
+				})
 			}
 		}
 	}

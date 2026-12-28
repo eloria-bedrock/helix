@@ -109,3 +109,17 @@ func (t *SnifferTicker) QueuedTick(r *world.Region, pos cube.Pos, block uint32) 
 		t.schedule(r, pos, now)
 	}
 }
+
+// Next is the ticker this one hands every call it does not take to.
+func (t *SnifferTicker) Next() world.BlockTicker { return t.BlockTicker }
+
+// PassesNeighbour reports true: this ticker has no NeighbourChanged of its own.
+func (*SnifferTicker) PassesNeighbour(uint32, uint8) bool { return true }
+
+// PassesPlaced reports whether block on layer is not a sniffer egg, so Placed only hands it on.
+func (t *SnifferTicker) PassesPlaced(block uint32, layer uint8) bool {
+	return layer != 0 || !t.isEgg(block)
+}
+
+// PassesQueued implements world.ChainLink: only sniffer eggs tick.
+func (t *SnifferTicker) PassesQueued(block uint32) bool { return !t.isEgg(block) }

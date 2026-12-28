@@ -3,10 +3,13 @@ package village
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
 	"github.com/helix-bedrock/entity/behavior"
+	"github.com/helix-bedrock/helix/game/raid"
+	"github.com/helix-bedrock/helix/internal/nbtnum"
 	"github.com/helix-bedrock/protocol/nbt"
 	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/world/mcdb"
@@ -20,7 +23,7 @@ import (
 //
 // Only claimed POIs are saved, as in BDS: free ones are found again by the scans. Not
 // modelled, so saved as BDS's defaults: the village's MTick, PDTick, BDTime and GDTime (0),
-// the raid box (the POI box), player standings (none) and last_worked.
+// the raid box of a village without a raid (the POI box), player standings (none) and last_worked.
 
 // Store is where villages are saved: a world's level keys. mcdb.WorldStore is one.
 type Store interface {
@@ -42,8 +45,19 @@ const (
 // saveVersion is INFO's Version byte.
 const saveVersion = 1
 
-// The dweller roles, in BDS's order (DwellerRole; the role names are registered in that
-// order): DWELLERS holds one list per role.
+// The dweller roles: the values of a dweller component's role.
+const (
+	// RoleInhabitant is a villager, the only role that claims points of interest.
+	RoleInhabitant = "inhabitant"
+	// RoleDefender is an iron golem.
+	RoleDefender = "defender"
+	// RoleHostile is a raider.
+	RoleHostile = "hostile"
+	// RolePassive is any other mob of a village, such as a cat.
+	RolePassive = "passive"
+)
+
+// The roles by number, in the order villages save them: DWELLERS holds one list per role.
 const (
 	roleInhabitant = iota
 	roleDefender
@@ -52,17 +66,12 @@ const (
 	roles
 )
 
-// roleIndex is a dweller_role name's index, inhabitant for an unknown one.
+// roleNames are the roles by their numbers.
+var roleNames = [roles]string{roleInhabitant: RoleInhabitant, roleDefender: RoleDefender, roleHostile: RoleHostile, rolePassive: RolePassive}
+
+// roleIndex is a role's number, an inhabitant's for an unknown one.
 func roleIndex(name string) uint8 {
-	switch name {
-	case "defender":
-		return roleDefender
-	case "hostile":
-		return roleHostile
-	case "passive":
-		return rolePassive
-	}
-	return roleInhabitant
+	return uint8(max(0, slices.Index(roleNames[:], name))) //nolint:gosec // below 4
 }
 
 func villageKey(dim mcdb.Dimension, id uuid.UUID, suffix string) string {
@@ -87,8 +96,12 @@ func (m *Manager) Save(store Store, dim mcdb.Dimension) error {
 			{keyInfo, m.infoTag(v)},
 			{keyDwellers, dwellersTag(v)},
 			{keyPOI, poiTag(v)},
-			{keyPlayers, map[string]any{"Players": []any{}}},
+			{keyPlayers, map[string]any{nbtkey.VillagePlayers: []any{}}},
+			{keyRaid, v.raidTag()},
 		} {
+			if part.tag == nil {
+				continue
+			}
 			raw, err := nbt.MarshalEncoding(part.tag, nbt.LittleEndian)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("village %v %s: %w", v.ID, part.suffix, err))
@@ -101,7 +114,9 @@ func (m *Manager) Save(store Store, dim mcdb.Dimension) error {
 	m.removed = nil
 	ids := make([]uuid.UUID, 0, len(m.villages))
 	for _, v := range m.villages {
-		ids = append(ids, v.ID)
+		if v.raidTag() == nil { // its raid is over, or it never had one
+			ids = append(ids, v.ID)
+		}
 	}
 	m.mu.Unlock()
 	for _, r := range recs {
@@ -114,12 +129,23 @@ func (m *Manager) Save(store Store, dim mcdb.Dimension) error {
 			errs = append(errs, err)
 		}
 	}
+	var left []uuid.UUID // whose keys are still there: the next save tries again
 	for _, id := range gone {
+		failed := false
 		for _, s := range []string{keyInfo, keyDwellers, keyPOI, keyPlayers, keyRaid} {
 			if err := store.DeleteLevel(villageKey(dim, id, s)); err != nil && !errors.Is(err, mcdb.ErrNotFound) {
 				errs = append(errs, err)
+				failed = true
 			}
 		}
+		if failed {
+			left = append(left, id)
+		}
+	}
+	if len(left) > 0 {
+		m.mu.Lock()
+		m.removed = append(m.removed, left...)
+		m.mu.Unlock()
 	}
 	return errors.Join(errs...)
 }
@@ -127,15 +153,28 @@ func (m *Manager) Save(store Store, dim mcdb.Dimension) error {
 // infoTag is INFO: the ticks, the POI box and the raid box as ints, Initialized and
 // Version.
 func (m *Manager) infoTag(v *Village) map[string]any {
-	x0, y0, z0 := int32(v.min[0]), int32(v.min[1]), int32(v.min[2])       //nolint:gosec // world positions fit
-	x1, y1, z1 := int32(v.max[0]+1), int32(v.max[1]+1), int32(v.max[2]+1) //nolint:gosec // world positions fit
-	return map[string]any{
-		"Tick": m.now, "MTick": int64(0), "PDTick": int64(0), "BDTime": int64(0), "GDTime": int64(0),
-		"Initialized": uint8(1),
-		"X0":          x0, "Y0": y0, "Z0": z0, "X1": x1, "Y1": y1, "Z1": z1,
-		"RX0": x0, "RY0": y0, "RZ0": z0, "RX1": x1, "RY1": y1, "RZ1": z1,
-		"Version": uint8(saveVersion),
+	x0, y0, z0 := int32(v.min[0]), int32(v.min[1]), int32(v.min[2]) //nolint:gosec // world positions fit
+	x1, y1, z1 := int32(v.max[0]), int32(v.max[1]), int32(v.max[2]) //nolint:gosec // world positions fit
+	raided := v.raidArea
+	if v.raid == nil {
+		raided = v.Bounds()
 	}
+	return map[string]any{
+		nbtkey.VillageTick: m.now, nbtkey.VillageMTick: int64(0), nbtkey.VillagePDTick: v.nextCat, nbtkey.VillageBDTime: int64(0), nbtkey.VillageGDTime: int64(0),
+		nbtkey.VillageInitialized: uint8(1),
+		nbtkey.VillageMinX:        x0, nbtkey.VillageMinY: y0, nbtkey.VillageMinZ: z0, nbtkey.VillageMaxX: x1, nbtkey.VillageMaxY: y1, nbtkey.VillageMaxZ: z1,
+		nbtkey.VillageRaidMinX: int32(raided.Min.X), nbtkey.VillageRaidMinY: int32(raided.Min.Y), nbtkey.VillageRaidMinZ: int32(raided.Min.Z),
+		nbtkey.VillageRaidMaxX: int32(raided.Max.X), nbtkey.VillageRaidMaxY: int32(raided.Max.Y), nbtkey.VillageRaidMaxZ: int32(raided.Max.Z),
+		nbtkey.VillageVersion: uint8(saveVersion),
+	}
+}
+
+// raidTag is RAID, nil for a village without a raid that goes on.
+func (v *Village) raidTag() map[string]any {
+	if v.raid == nil || v.raid.State() == raid.Finished {
+		return nil
+	}
+	return v.raid.Save()
 }
 
 // dwellersTag is DWELLERS: one {actors} compound per role, each actor its ID, the tick it
@@ -148,14 +187,18 @@ func dwellersTag(v *Village) map[string]any {
 			if int(mem.role) != r {
 				continue
 			}
-			actors = append(actors, map[string]any{
-				"ID": int64(mem.id), "TS": mem.seen,
-				"last_saved_pos": []int32{int32(mem.pos[0]), int32(mem.pos[1]), int32(mem.pos[2])}, //nolint:gosec // world positions fit
-			})
+			actor := map[string]any{
+				nbtkey.VillageActorID: int64(mem.id), nbtkey.VillageActorSeen: mem.seen,
+				nbtkey.VillageActorPos: []int32{int32(mem.pos[0]), int32(mem.pos[1]), int32(mem.pos[2])}, //nolint:gosec // world positions fit
+			}
+			if mem.hasWorked {
+				actor[nbtkey.VillageActorWorked] = mem.worked
+			}
+			actors = append(actors, actor)
 		}
-		lists[r] = map[string]any{"actors": actors}
+		lists[r] = map[string]any{nbtkey.VillageActors: actors}
 	}
-	return map[string]any{"Dwellers": lists}
+	return map[string]any{nbtkey.VillageDwellers: lists}
 }
 
 // poiTag is POI: for each dweller with a claim, its bed, bell and job site, a {Skip: 1}
@@ -169,37 +212,30 @@ func poiTag(v *Village) map[string]any {
 		inst := make([]any, kinds)
 		for k, p := range mem.pois {
 			if p == nil {
-				inst[k] = map[string]any{"Skip": uint8(1)}
+				inst[k] = map[string]any{nbtkey.VillagePOISkip: uint8(1)}
 				continue
 			}
 			inst[k] = poiInstanceTag(p)
 		}
-		list = append(list, map[string]any{"VillagerID": int64(mem.id), "instances": inst})
+		list = append(list, map[string]any{nbtkey.VillagePOIOwner: int64(mem.id), nbtkey.VillagePOIInstances: inst})
 	}
-	return map[string]any{"POI": list}
+	return map[string]any{nbtkey.VillagePOI: list}
 }
 
 // poiInstanceTag matches BDS.
 func poiInstanceTag(p *POI) map[string]any {
 	return map[string]any{
-		"X": int32(p.Pos[0]), "Y": int32(p.Pos[1]), "Z": int32(p.Pos[2]), //nolint:gosec // world positions fit
-		nbtkey.Name: p.Def.Name, "InitEvent": p.Def.InitEvent, "Type": int32(p.Def.Kind),
-		"UseAABB": boolByte(p.Def.UseBox), "Radius": p.Def.Radius,
-		"OwnerCount": int64(len(p.owners)), "Capacity": int64(p.Def.Capacity), "Weight": int64(p.Def.Weight),
-		"SoundEvent": p.Def.Sound, "Skip": uint8(0),
+		nbtkey.VillagePOIX: int32(p.Pos[0]), nbtkey.VillagePOIY: int32(p.Pos[1]), nbtkey.VillagePOIZ: int32(p.Pos[2]), //nolint:gosec // world positions fit
+		nbtkey.Name: p.Def.Name, nbtkey.VillagePOIInitEvent: p.Def.InitEvent, nbtkey.VillagePOIType: int32(p.Def.Kind),
+		nbtkey.VillagePOIUseBox: nbtnum.Bool(p.Def.UseBox), nbtkey.VillagePOIRadius: p.Def.Radius,
+		nbtkey.VillagePOIOwners: int64(len(p.owners)), nbtkey.VillagePOICapacity: int64(p.Def.Capacity), nbtkey.VillagePOIWeight: int64(p.Def.Weight),
+		nbtkey.VillagePOISound: p.Def.Sound, nbtkey.VillagePOISkip: uint8(0),
 	}
-}
-
-func boolByte(b bool) uint8 {
-	if b {
-		return 1
-	}
-	return 0
 }
 
 // saved is one village's keys as read.
 type saved struct {
-	info, dwellers, poi map[string]any
+	info, dwellers, poi, raid map[string]any
 }
 
 // Load reads the dimension's villages from the store (BDS scans the VILLAGE_ prefix when a
@@ -233,6 +269,8 @@ func (m *Manager) Load(store Store, dim mcdb.Dimension) error {
 			s.dwellers = tag
 		case keyPOI:
 			s.poi = tag
+		case keyRaid:
+			s.raid = tag
 		}
 		return true
 	})
@@ -249,6 +287,7 @@ func (m *Manager) Load(store Store, dim mcdb.Dimension) error {
 		m.villages = append(m.villages, m.restore(id, s))
 	}
 	m.reindex()
+	m.publishRaids()
 	return errors.Join(errs...)
 }
 
@@ -277,21 +316,24 @@ func (m *Manager) village(id uuid.UUID) *Village {
 
 // restore builds a village from its saved keys. Call with the lock held.
 func (m *Manager) restore(id uuid.UUID, s *saved) *Village {
-	v := &Village{ID: id}
-	v.min = cube.Pos{int(tagInt(s.info["X0"])), int(tagInt(s.info["Y0"])), int(tagInt(s.info["Z0"]))}
-	v.max = cube.Pos{int(tagInt(s.info["X1"])) - 1, int(tagInt(s.info["Y1"])) - 1, int(tagInt(s.info["Z1"])) - 1}
-	lists, _ := s.dwellers["Dwellers"].([]any)
+	v := &Village{ID: id, nextCat: nbtnum.Long(s.info[nbtkey.VillagePDTick])}
+	v.min = cube.Pos{int(nbtnum.Long(s.info[nbtkey.VillageMinX])), int(nbtnum.Long(s.info[nbtkey.VillageMinY])), int(nbtnum.Long(s.info[nbtkey.VillageMinZ]))}
+	v.max = cube.Pos{int(nbtnum.Long(s.info[nbtkey.VillageMaxX])), int(nbtnum.Long(s.info[nbtkey.VillageMaxY])), int(nbtnum.Long(s.info[nbtkey.VillageMaxZ]))}
+	lists, _ := s.dwellers[nbtkey.VillageDwellers].([]any)
 	for r, l := range lists {
 		c, _ := l.(map[string]any)
-		actors, _ := c["actors"].([]any)
+		actors, _ := c[nbtkey.VillageActors].([]any)
 		for _, a := range actors {
 			t, ok := a.(map[string]any)
 			if !ok {
 				continue
 			}
-			mem := &member{id: behavior.ID(tagInt(t["ID"])), seen: tagInt(t["TS"]), role: uint8(min(r, roles-1))} //nolint:gosec // 0 to 3
-			if p := tagInts(t["last_saved_pos"]); len(p) == 3 {
+			mem := &member{id: behavior.ID(nbtnum.Long(t[nbtkey.VillageActorID])), seen: nbtnum.Long(t[nbtkey.VillageActorSeen]), role: uint8(min(r, roles-1))} //nolint:gosec // 0 to 3
+			if p := nbtnum.Ints(t[nbtkey.VillageActorPos]); len(p) == 3 {
 				mem.pos = cube.Pos{int(p[0]), int(p[1]), int(p[2])}
+			}
+			if worked, ok := t[nbtkey.VillageActorWorked].(int64); ok {
+				mem.worked, mem.hasWorked = worked, true
 			}
 			if v.member(mem.id) == nil {
 				v.members = append(v.members, mem)
@@ -299,20 +341,27 @@ func (m *Manager) restore(id uuid.UUID, s *saved) *Village {
 			}
 		}
 	}
-	claims, _ := s.poi["POI"].([]any)
+	claims, _ := s.poi[nbtkey.VillagePOI].([]any)
 	for _, c := range claims {
 		t, ok := c.(map[string]any)
 		if !ok {
 			continue
 		}
-		m.restoreClaims(v, behavior.ID(tagInt(t["VillagerID"])), t["instances"])
+		m.restoreClaims(v, behavior.ID(nbtnum.Long(t[nbtkey.VillagePOIOwner])), t[nbtkey.VillagePOIInstances])
 	}
-	v.grow()
+	v.measure()
 	v.publish()
+	if v.raid = raid.Load(s.raid); v.raid != nil {
+		v.raidArea = behavior.Box{
+			Min: behavior.Vec3{X: float32(nbtnum.Long(s.info[nbtkey.VillageRaidMinX])), Y: float32(nbtnum.Long(s.info[nbtkey.VillageRaidMinY])), Z: float32(nbtnum.Long(s.info[nbtkey.VillageRaidMinZ]))},
+			Max: behavior.Vec3{X: float32(nbtnum.Long(s.info[nbtkey.VillageRaidMaxX])), Y: float32(nbtnum.Long(s.info[nbtkey.VillageRaidMaxY])), Z: float32(nbtnum.Long(s.info[nbtkey.VillageRaidMaxZ]))},
+		}
+	}
 	return v
 }
 
-// restoreClaims gives a saved dweller back its POIs, making each POI once.
+// restoreClaims gives a saved inhabitant back its POIs, making each POI once. One saved for a dweller
+// of another role, as older Helix worlds have them, is free again.
 func (m *Manager) restoreClaims(v *Village, id behavior.ID, raw any) {
 	mem := v.member(id)
 	if mem == nil {
@@ -323,10 +372,10 @@ func (m *Manager) restoreClaims(v *Village, id behavior.ID, raw any) {
 	inst, _ := raw.([]any)
 	for k, i := range inst {
 		t, ok := i.(map[string]any)
-		if !ok || k >= kinds || tagInt(t["Skip"]) != 0 {
+		if !ok || k >= kinds || nbtnum.Long(t[nbtkey.VillagePOISkip]) != 0 {
 			continue
 		}
-		pos := cube.Pos{int(tagInt(t["X"])), int(tagInt(t["Y"])), int(tagInt(t["Z"]))}
+		pos := cube.Pos{int(nbtnum.Long(t[nbtkey.VillagePOIX])), int(nbtnum.Long(t[nbtkey.VillagePOIY])), int(nbtnum.Long(t[nbtkey.VillagePOIZ]))}
 		p := m.known[pos]
 		if p == nil {
 			d := m.savedDef(t)
@@ -337,7 +386,7 @@ func (m *Manager) restoreClaims(v *Village, id behavior.ID, raw any) {
 			m.known[pos] = p
 			v.pois[d.Kind] = append(v.pois[d.Kind], p)
 		}
-		if mem.pois[p.Def.Kind] == nil && !p.full() {
+		if mem.role == roleInhabitant && mem.pois[p.Def.Kind] == nil && !p.full() {
 			mem.pois[p.Def.Kind] = p
 			p.owners = append(p.owners, id)
 		}
@@ -348,53 +397,19 @@ func (m *Manager) restoreClaims(v *Village, id behavior.ID, raw any) {
 // was saved.
 func (m *Manager) savedDef(t map[string]any) *Def {
 	name, _ := t[nbtkey.Name].(string)
-	kind := Kind(tagInt(t["Type"]))
+	kind := Kind(nbtnum.Long(t[nbtkey.VillagePOIType]))
 	if kind < 0 || int(kind) >= kinds {
 		return nil
 	}
 	if d := m.table.find(name, kind); d != nil {
 		return d
 	}
-	d := &Def{Name: name, Kind: kind, Capacity: int32(tagInt(t["Capacity"])), Weight: int32(tagInt(t["Weight"])), UseBox: tagInt(t["UseAABB"]) != 0} //nolint:gosec // small saved numbers
-	d.Radius, _ = t["Radius"].(float32)
-	d.Sound, _ = t["SoundEvent"].(string)
-	d.InitEvent, _ = t["InitEvent"].(string)
+	d := &Def{Name: name, Kind: kind, Capacity: int32(nbtnum.Long(t[nbtkey.VillagePOICapacity])), Weight: int32(nbtnum.Long(t[nbtkey.VillagePOIWeight])), UseBox: nbtnum.Long(t[nbtkey.VillagePOIUseBox]) != 0} //nolint:gosec // small saved numbers
+	d.Radius, _ = t[nbtkey.VillagePOIRadius].(float32)
+	d.Sound, _ = t[nbtkey.VillagePOISound].(string)
+	d.InitEvent, _ = t[nbtkey.VillagePOIInitEvent].(string)
 	if kind == Job {
-		d.EndEvent = unskilled
+		d.EndEvent = m.table.jobLost
 	}
 	return d
-}
-
-// tagInt reads any NBT integer.
-func tagInt(v any) int64 {
-	switch n := v.(type) {
-	case uint8:
-		return int64(n)
-	case int16:
-		return int64(n)
-	case int32:
-		return int64(n)
-	case int64:
-		return n
-	}
-	return 0
-}
-
-// tagInts reads a list or array of ints.
-func tagInts(v any) []int64 {
-	switch l := v.(type) {
-	case []int32:
-		out := make([]int64, len(l))
-		for i, n := range l {
-			out[i] = int64(n)
-		}
-		return out
-	case []any:
-		out := make([]int64, len(l))
-		for i, n := range l {
-			out[i] = tagInt(n)
-		}
-		return out
-	}
-	return nil
 }

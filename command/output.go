@@ -13,6 +13,9 @@ type Message struct {
 	Text      string
 	Translate bool
 	Params    []string
+	// Always shows a success even with the sendcommandfeedback game rule off, as an answer the
+	// command is for (/list).
+	Always bool
 }
 
 // Output is what a command tells its source. The engine sends it as BDS does.
@@ -45,10 +48,28 @@ func (o *Output) Success(key string, params ...string) {
 	o.successes++
 }
 
+// Answer is Success for a line that is shown even with the sendcommandfeedback game rule off.
+func (o *Output) Answer(key string, params ...string) {
+	o.Success(key, params...)
+	o.messages[len(o.messages)-1].Always = true
+}
+
+// Also adds a further line to an answer, such as the line above a list or the list below one, which
+// counts as no success of its own. Text that is no key is shown as it is. It is shown even with the
+// sendcommandfeedback game rule off when the line before it is.
+func (o *Output) Also(key string, params ...string) {
+	always := len(o.messages) > 0 && o.messages[len(o.messages)-1].Always
+	o.messages = append(o.messages, Message{Success: true, Text: key, Translate: true, Params: params, Always: always})
+}
+
 // Fail adds a line of failure in the game's words.
 func (o *Output) Fail(key string, params ...string) {
 	o.messages = append(o.messages, Message{Text: key, Translate: true, Params: params})
 }
+
+// Succeed counts one success without a line, as BDS's commands that work silently do
+// (/tellraw).
+func (o *Output) Succeed() { o.successes++ }
 
 // Messages are the lines so far.
 func (o *Output) Messages() []Message { return slices.Clone(o.messages) }

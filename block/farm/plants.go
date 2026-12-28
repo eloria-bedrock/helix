@@ -297,7 +297,7 @@ func (t *Ticker) plantSurvives(r *world.Region, pos cube.Pos, s stateInfo) bool 
 	case kindVine:
 		return t.vineSurvives(r, pos, s)
 	case kindMultiFace:
-		return s.age == 0 || t.multiFaceAttached(r, pos, int(s.age)) != 0
+		return t.multiFaceAttached(r, pos, int(s.age)) != 0
 	case kindNetherVine:
 		return t.netherVineSurvives(r, pos, s)
 	case kindCaveVine:
@@ -432,8 +432,11 @@ func (t *Ticker) fertilizePlant(r *world.Region, pos cube.Pos, s stateInfo, crea
 		if t.isPickle(b) {
 			return t.fertilizePickle(r, pos)
 		}
-		if foliageRule(s.crop) == ruleSeagrass {
+		switch foliageRule(s.crop) {
+		case ruleSeagrass:
 			return t.fertilizeSeagrass(r, pos, s)
+		case rulePropagule:
+			return t.fertilizePropagule(r, pos, s, creative, rapid)
 		}
 	}
 	return false

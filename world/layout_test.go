@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/helix-bedrock/world/mcdb"
+
+	"github.com/helix-bedrock/helix/internal/testwait"
 )
 
 // A region waiting for a chunk whose section another region claimed first, as one RunAt
@@ -29,7 +31,7 @@ func TestMergeRunsWorkForLoadedChunk(t *testing.T) {
 	d.mu.Unlock()
 	select {
 	case <-ran:
-	case <-time.After(time.Minute):
+	case <-time.After(testwait.Limit):
 		t.Fatal("the work waiting for a chunk the merge brought in loaded never ran")
 	}
 	// A region's count is published at the end of its tick, so the merged region shows the
@@ -68,4 +70,39 @@ func TestClaimedSectionLoadsHeldChunk(t *testing.T) {
 		d.mu.Unlock()
 	})
 	waitFor(t, "the held chunk to load", func() bool { return loadedChunks(d) == 2 })
+}
+
+// A region waiting to merge with a ticking neighbour is taken in by a third region that ends
+// its tick meanwhile. The merge it waited for still happens once the neighbour's tick ends:
+// left apart, neither would ever find the other's chunks.
+func TestMergeWaitsForAbsorbedNeighbour(t *testing.T) {
+	reg := vanillaRegistry(t)
+	d, db := openDim(t, reg, t.TempDir())
+	defer func() { _ = db.Close() }()
+	defer func() { _ = d.Close() }()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	// Three sections in a row, each a region's, with work left so that none of them ends.
+	row := [3]sectionPos{{50, 0}, {51, 0}, {52, 0}}
+	var regions [3]*Region
+	for i := range regions {
+		regions[i] = d.newRegion(time.Now())
+		regions[i].post(entry{fn: func(*Region) {}})
+	}
+	ticking, waiting, third := regions[0], regions[1], regions[2]
+	d.claim(ticking, row[0])
+	d.maintain(ticking)
+	ticking.state = stateTicking
+	d.claim(waiting, row[1])
+	d.maintain(waiting)
+	d.claim(third, row[2])
+	d.maintain(third)
+	ticking.state = stateReady
+	d.maintain(ticking)
+	d.settleParked()
+	for _, s := range row[1:] {
+		if d.sections[s] != d.sections[row[0]] {
+			t.Errorf("section %v is not in the region of the section beside it", s)
+		}
+	}
 }

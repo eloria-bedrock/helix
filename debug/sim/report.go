@@ -1,10 +1,13 @@
 package sim
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"runtime/trace"
 	"slices"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -26,8 +29,8 @@ type Report struct {
 	RegionTicks int
 	Regions     int
 	TPS         float64
-	// Median, P99 and Worst are region tick times; Mean their average.
-	Median, P99, Worst, Mean time.Duration
+	// Median, P99, P999 (99.9%) and Worst are region tick times; Mean their average.
+	Median, P99, P999, Worst, Mean time.Duration
 	// Late is how many region ticks took longer than a tick (50 ms).
 	Late int
 	// Phases is the average time of each part of a region tick, by world.Phase constant.
@@ -44,7 +47,10 @@ type Report struct {
 	AllocsPerTick, BytesPerTick float64
 	// GCShare is the share of the process's CPU time the garbage collector took; GCCycles
 	// how many collections ran; HeapBytes the heap live at the last collection.
-	GCShare   float64
+	GCShare float64
+	// GCAssist is the CPU time goroutines spent marking because they allocated while a
+	// collection ran, which may be inside a tick.
+	GCAssist  time.Duration
 	GCCycles  uint64
 	HeapBytes uint64
 	// Bots is how many bots played, JoinTime how long they took to log in, all together.
@@ -55,11 +61,23 @@ type Report struct {
 	// a player feels between breaking a block and seeing it go.
 	ActionMedian, ActionP99, ActionWorst time.Duration
 	Actions                              int
+	// Spawn and View are how long the bots of the joins scenario waited, from asking for their
+	// chunks, to be let in and to have their whole view. Joins is how many joined.
+	Spawn, View Spread
+	Joins       int
 	// MovesPerBot is the movement packets about others each bot got per second.
 	MovesPerBot float64
 	// Dropped is how many region ticks did not fit the collector's buffer (more than
 	// maxRegions regions); their times are missing from the numbers above.
 	Dropped int
+}
+
+// Spread is the median, 99th percentile and worst of many delays.
+type Spread struct{ Median, P99, Worst time.Duration }
+
+// String is the three delays in milliseconds.
+func (s Spread) String() string {
+	return fmt.Sprintf("median=%s p99=%s worst=%s", ms(s.Median), ms(s.P99), ms(s.Worst))
 }
 
 // report builds the Report from the ticks kept and the process change p over took.
@@ -74,6 +92,7 @@ func (c *collector) report(sc Scenario, n, coreCount int, took time.Duration, p 
 	}
 	if p.cpu > 0 {
 		r.GCShare = p.gcCPU / p.cpu
+		r.GCAssist = time.Duration(p.gcAssist * float64(time.Second))
 	}
 	if len(c.ticks) == 0 {
 		return r
@@ -98,7 +117,7 @@ func (r *Report) addTickTimes(ticks []world.TickStats, worldTicks float64) {
 		}
 	}
 	slices.Sort(took)
-	r.Median, r.P99, r.Worst = took[len(took)/2], took[len(took)*99/100], took[len(took)-1]
+	r.Median, r.P99, r.P999, r.Worst = took[len(took)/2], took[len(took)*99/100], took[len(took)*999/1000], took[len(took)-1]
 	r.Mean = sum / time.Duration(len(took))
 	r.Regions = len(regions)
 	r.TickCPU = time.Duration(float64(sum) / worldTicks)
@@ -134,12 +153,12 @@ func setPerUnit(reps []Report) {
 // WriteTable writes reports as a table: one row per run, then each run's slowest phases.
 func WriteTable(out io.Writer, reps []Report) error {
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', tabwriter.AlignRight)
-	_, _ = fmt.Fprintln(tw, "scenario\tn\tcores\tregions\ttps\tmedian\tp99\tworst\tlate\tmean\tper unit\tcpu/tick\tentities\tallocs/tick\tKB/tick\tgc%\theap MB\t")
+	_, _ = fmt.Fprintln(tw, "scenario\tn\tcores\tregions\ttps\tmedian\tp99\tp99.9\tworst\tlate\tmean\tper unit\tcpu/tick\tentities\tallocs/tick\tKB/tick\tgc%\tassist\theap MB\t")
 	for _, r := range reps {
-		_, _ = fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%.1f\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%d\t%.0f\t%.1f\t%.1f\t%.1f\t\n",
-			r.Scenario, r.N, r.Cores, r.Regions, r.TPS, ms(r.Median), ms(r.P99), ms(r.Worst), r.Late,
+		_, _ = fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%.1f\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%d\t%.0f\t%.1f\t%.1f\t%s\t%.1f\t\n",
+			r.Scenario, r.N, r.Cores, r.Regions, r.TPS, ms(r.Median), ms(r.P99), ms(r.P999), ms(r.Worst), r.Late,
 			ms(r.Mean), us(r.PerUnit), ms(r.TickCPU), r.Entities, r.AllocsPerTick, r.BytesPerTick/1024,
-			r.GCShare*100, float64(r.HeapBytes)/(1<<20))
+			r.GCShare*100, ms(r.GCAssist), float64(r.HeapBytes)/(1<<20))
 	}
 	if err := tw.Flush(); err != nil {
 		return err
@@ -151,6 +170,11 @@ func WriteTable(out io.Writer, reps []Report) error {
 		if r.Bots > 0 {
 			if _, err := fmt.Fprintf(out, "  bots=%d joined in %s, actions answered=%d delay median=%s p99=%s worst=%s, moves seen per bot=%.0f/s\n",
 				r.Bots, r.JoinTime.Round(time.Millisecond), r.Actions, ms(r.ActionMedian), ms(r.ActionP99), ms(r.ActionWorst), r.MovesPerBot); err != nil {
+				return err
+			}
+		}
+		if r.Joins > 0 {
+			if _, err := fmt.Fprintf(out, "  joins=%d, asked for chunks to spawned: %s, to the whole view: %s\n", r.Joins, r.Spawn, r.View); err != nil {
 				return err
 			}
 		}
@@ -192,4 +216,122 @@ func us(d time.Duration) string {
 		return "-"
 	}
 	return fmt.Sprintf("%.2fµs", float64(d)/float64(time.Microsecond))
+}
+
+// maxLatencies bounds the delays kept per run; more are counted, not kept.
+const maxLatencies = 1 << 20
+
+// Latencies are the delays from a bot sending an action to the server's answer reaching
+// it, kept while measuring.
+type Latencies struct {
+	mu      sync.Mutex
+	on      bool
+	took    []time.Duration
+	dropped int
+}
+
+// add keeps one delay, if measuring.
+func (l *Latencies) add(d time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.on {
+		return
+	}
+	if len(l.took) == maxLatencies {
+		l.dropped++
+		return
+	}
+	l.took = append(l.took, d)
+}
+
+// setOn starts or stops keeping delays.
+func (l *Latencies) setOn(on bool) {
+	l.mu.Lock()
+	l.on = on
+	l.mu.Unlock()
+}
+
+// measureJoins starts or stops keeping the delays of joining bots.
+func (w *World) measureJoins(on bool) {
+	w.spawns.setOn(on)
+	w.views.setOn(on)
+}
+
+// addJoinsTo fills in the joins scenario's delays of a report.
+func (w *World) addJoinsTo(r *Report) {
+	r.Spawn.Median, r.Spawn.P99, r.Spawn.Worst, r.Joins = w.spawns.spread()
+	r.View.Median, r.View.P99, r.View.Worst, _ = w.views.spread()
+}
+
+// spread is the median, 99th percentile and worst delay, and how many there were.
+func (l *Latencies) spread() (median, p99, worst time.Duration, n int) {
+	l.mu.Lock()
+	took := slices.Clone(l.took)
+	l.mu.Unlock()
+	if len(took) == 0 {
+		return 0, 0, 0, 0
+	}
+	slices.Sort(took)
+	return took[len(took)/2], took[len(took)*99/100], took[len(took)-1], len(took)
+}
+
+// SlowTrace keeps an execution trace of the last seconds and writes it out when a region
+// tick was slow, to see what the tick waited for.
+type SlowTrace struct {
+	over time.Duration
+	out  io.Writer
+	rec  *trace.FlightRecorder
+	slow chan struct{}
+	done chan error
+}
+
+const (
+	// slowTraceAge is how much of the run the trace of a slow tick covers at least.
+	slowTraceAge = time.Second
+	// slowTraceBytes is about how much of the trace is kept in memory.
+	slowTraceBytes = 256 << 20
+)
+
+// NewSlowTrace starts recording. The first measured tick that takes longer than over ends it
+// and writes the trace to out; the tick has a "slowtick" log event with its length in
+// microseconds.
+func NewSlowTrace(out io.Writer, over time.Duration) (*SlowTrace, error) {
+	s := &SlowTrace{
+		over: over, out: out, slow: make(chan struct{}, 1), done: make(chan error, 1),
+		rec: trace.NewFlightRecorder(trace.FlightRecorderConfig{MinAge: slowTraceAge, MaxBytes: slowTraceBytes}),
+	}
+	if err := s.rec.Start(); err != nil {
+		return nil, fmt.Errorf("sim: slow tick trace: %w", err)
+	}
+	go func() {
+		_, ok := <-s.slow
+		if !ok {
+			s.rec.Stop()
+			s.done <- nil
+			return
+		}
+		_, err := s.rec.WriteTo(s.out)
+		s.rec.Stop()
+		s.done <- err
+	}()
+	return s, nil
+}
+
+// observe marks a slow tick and has the trace written. It runs on the goroutine that ran the
+// tick.
+func (s *SlowTrace) observe(took time.Duration) {
+	if s == nil || took < s.over {
+		return
+	}
+	trace.Log(context.Background(), "slowtick", fmt.Sprint(took.Microseconds()))
+	select {
+	case s.slow <- struct{}{}:
+	default:
+	}
+}
+
+// Close ends the recording. It must run after the last tick.
+func (s *SlowTrace) Close() error {
+	close(s.slow)
+	return <-s.done
 }

@@ -3,12 +3,14 @@
 // arms and corners are in the block's own state, so the server works them out when the
 // block is placed and when a neighbour changes. Walls have a rule of their own (wall.go):
 // short or tall arms and a post, set one tick after a neighbour changes.
+//
+// API: advanced (block behaviour follows Minecraft versions).
 package connect
 
 import (
 	"fmt"
-	"strings"
 
+	"github.com/helix-bedrock/helix-data/blockfamily"
 	"github.com/helix-bedrock/helix-data/data"
 	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
@@ -136,9 +138,9 @@ func groupOf(name string, states map[string]any) int8 {
 		return groupTripWire
 	case name == blockname.NetherBrickFence:
 		return groupNetherFence
-	case strings.HasSuffix(name, "_fence"):
+	case blockfamily.Fence.Has(name):
 		return groupWoodFence
-	case strings.HasSuffix(name, "glass_pane"), strings.HasSuffix(name, "_bars"):
+	case blockfamily.GlassPane.Has(name), blockfamily.Bars.Has(name):
 		return groupThin
 	}
 	return noGroup
@@ -234,3 +236,22 @@ func (t *Ticker) QueuedTick(r *world.Region, pos cube.Pos, block uint32) {
 	}
 	t.BlockTicker.QueuedTick(r, pos, block)
 }
+
+// Next is the ticker this one hands every call it does not take to.
+func (t *Ticker) Next() world.BlockTicker { return t.BlockTicker }
+
+// PassesNeighbour reports whether block on layer never connects (no group, not a stair),
+// so NeighbourChanged leaves it as it is and only hands it on.
+func (t *Ticker) PassesNeighbour(block uint32, layer uint8) bool {
+	if layer != 0 || int(block) >= len(t.table.group) {
+		return true
+	}
+	_, stair := t.table.stair(block)
+	return t.table.group[block] == noGroup && !stair
+}
+
+// PassesPlaced reports true: this ticker has no Placed of its own.
+func (*Ticker) PassesPlaced(uint32, uint8) bool { return true }
+
+// PassesQueued implements world.ChainLink: only walls tick.
+func (t *Ticker) PassesQueued(block uint32) bool { return !t.table.isWall(block) }

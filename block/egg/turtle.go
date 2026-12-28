@@ -101,3 +101,17 @@ func (t *TurtleTicker) QueuedTick(r *world.Region, pos cube.Pos, block uint32) {
 		r.ScheduleRandomTick(pos, now, turtleNextDelay+rand.Int32N(turtleNextDelay), 0) //nolint:gosec // game randomness
 	}
 }
+
+// Next is the ticker this one hands every call it does not take to.
+func (t *TurtleTicker) Next() world.BlockTicker { return t.BlockTicker }
+
+// PassesNeighbour reports true: this ticker has no NeighbourChanged of its own.
+func (*TurtleTicker) PassesNeighbour(uint32, uint8) bool { return true }
+
+// PassesPlaced reports whether block on layer is not a turtle egg, so Placed only hands it on.
+func (t *TurtleTicker) PassesPlaced(block uint32, layer uint8) bool {
+	return layer != 0 || !t.isEgg(block)
+}
+
+// PassesQueued implements world.ChainLink: only turtle eggs tick.
+func (t *TurtleTicker) PassesQueued(block uint32) bool { return !t.isEgg(block) }

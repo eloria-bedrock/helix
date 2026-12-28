@@ -11,6 +11,8 @@ import (
 	"github.com/helix-bedrock/world/mcdb"
 
 	"github.com/helix-bedrock/helix-data/blockname"
+
+	"github.com/helix-bedrock/helix/internal/testwait"
 )
 
 // testTicker records the ticks it is given; every block but air takes
@@ -66,7 +68,8 @@ func TestTickQueueOrder(t *testing.T) {
 	for len(q.ticks) > 0 {
 		got = append(got, q.pop().pos[0])
 	}
-	want := []int{3, 2, 5, 1, 4}
+	// Ticks alike in time and priority come out as the heap has them, not in the order asked.
+	want := []int{3, 5, 2, 4, 1}
 	for i := range want {
 		if got[i] != want[i] {
 			t.Fatalf("order %v, want %v", got, want)
@@ -85,7 +88,7 @@ func TestBlockTicks(t *testing.T) {
 	v.Move(mcdb.ChunkPos{}, 2)
 	select {
 	case <-v.Ready():
-	case <-time.After(time.Minute):
+	case <-time.After(testwait.Limit):
 		t.Fatal("zone never loaded")
 	}
 	stone, _ := reg.Blocks.Block(blockname.Stone)
@@ -113,6 +116,24 @@ func TestBlockTicks(t *testing.T) {
 		if len(c.ticks.ticks) != 50 {
 			t.Errorf("%d ticks left after one run, want 50", len(c.ticks.ticks))
 		}
+		c.ticks = tickQueue{clock: c.ticks.clock}
+
+		// A block asking every tick for a tick 30 ticks away, as lava told of a change every
+		// tick does, ticks every tick once the first 30 have passed, as in BDS (helix#31).
+		tt.mu.Lock()
+		tt.queued = nil
+		tt.mu.Unlock()
+		lava := cube.Pos{3, r.d.r[0], 3}
+		floor, _ := r.Block(lava, 0)
+		for range 60 {
+			r.ScheduleTick(lava, floor, 30, 0)
+			r.runQueue(c, &c.ticks, c.ticks.clock+1)
+		}
+		tt.mu.Lock()
+		if n := len(tt.queued); n != 31 {
+			t.Errorf("%d ticks ran from the first delay on, want 31", n)
+		}
+		tt.mu.Unlock()
 		c.ticks = tickQueue{clock: c.ticks.clock}
 
 		// The flat world has blocks in its bottom sub chunk only: BDS
@@ -154,34 +175,41 @@ func TestBlockTicks(t *testing.T) {
 
 func TestTickQueueRebase(t *testing.T) {
 	var q tickQueue
-	q.load([]chunk.ScheduledBlockUpdate{{Pos: cube.Pos{1, 2, 3}, Block: 7, Tick: 10020}}, 10000, func(b uint32) uint32 { return b }, func(cube.Pos, uint32) bool { return true })
+	q.load([]chunk.ScheduledBlockUpdate{{Pos: cube.Pos{1, 2, 3}, Block: 7, Tick: 10020}}, 10000, func(b uint32) uint32 { return b }, func(cube.Pos) bool { return true })
 	q.rebase(20000)
-	if q.clock != 10000 || q.ticks[0].time != 10020 {
-		t.Errorf("a clock behind the world moved: %d, %d", q.clock, q.ticks[0].time)
+	if q.clock != 10000 || q.timeOf(q.ticks[0]) != 10020 {
+		t.Errorf("a clock behind the world moved: %d, %d", q.clock, q.timeOf(q.ticks[0]))
 	}
 	q.rebase(500)
-	if q.clock != 500 || q.ticks[0].time != 520 {
-		t.Errorf("after the world tick went back: clock %d, tick at %d, want 500 and 520", q.clock, q.ticks[0].time)
+	if q.clock != 500 || q.timeOf(q.ticks[0]) != 520 {
+		t.Errorf("after the world tick went back: clock %d, tick at %d, want 500 and 520", q.clock, q.timeOf(q.ticks[0]))
 	}
 }
 
-// TestTickQueueMerge checks a queue keeps one tick per position and type, with the first and
-// the last time asked for, so asking again and again never grows it.
-func TestTickQueueMerge(t *testing.T) {
+// TestTickQueueKeepsAll checks that every tick asked for runs, also many for one block at one
+// time and more than a tick's share, as a machine built on a backlog needs (helix#59).
+func TestTickQueueKeepsAll(t *testing.T) {
 	var q tickQueue
-	for i := range 1000 {
+	const asks = 5000
+	for i := range asks {
 		q.push(cube.Pos{1, 2, 3}, 7, 7, int64(10+i%5), 0)
 	}
-	q.push(cube.Pos{1, 2, 3}, 8, 9, 12, 0)
-	if len(q.ticks) != 2 || len(q.index) != 2 {
-		t.Fatalf("%d ticks, %d keys, want 2", len(q.ticks), len(q.index))
+	if len(q.ticks) != asks || len(q.data) != 1 {
+		t.Fatalf("%d ticks in %d slots, want %d in 1", len(q.ticks), len(q.data), asks)
 	}
-	first := q.pop()
-	if first.typ != 7 || first.time != 10 || first.later != 14 {
-		t.Errorf("merged tick %+v, want type 7 at 10, later 14", first)
+	ran := 0
+	for now := int64(10); now < 10+asks/maxQueuedTicks; now++ {
+		due := q.due(nil, now, maxQueuedTicks)
+		if len(due) != maxQueuedTicks {
+			t.Fatalf("%d ticks ran at %d, want %d", len(due), now, maxQueuedTicks)
+		}
+		for _, d := range due {
+			q.drop(d)
+		}
+		ran += len(due)
 	}
-	if got := q.save(); len(got) != 1 || got[0].Tick != 12 {
-		t.Errorf("saved %v, want the type 9 tick at 12", got)
+	if ran != asks || len(q.ticks) != 0 {
+		t.Errorf("%d ticks ran and %d wait, want %d and 0", ran, len(q.ticks), asks)
 	}
 }
 
@@ -212,6 +240,59 @@ func TestUpdateNeighboursDeepChain(t *testing.T) {
 		r.UpdateNeighbours(cube.Pos{8, -62, 8})
 		if c.told != c.max || c.deepest > maxUpdateDepth || r.updateDepth != 0 || len(r.deferred) != 0 {
 			t.Errorf("told %d of %d, deepest %d, depth %d, %d waiting", c.told, c.max, c.deepest, r.updateDepth, len(r.deferred))
+		}
+	})
+}
+
+// TestTickNeighboursLoaded checks the 3 by 3 mask runQueue reads once against
+// neighboursLoaded, for every block column of a chunk and every set of loaded neighbours.
+func TestTickNeighboursLoaded(t *testing.T) {
+	c := mcdb.ChunkPos{-2, 3}
+	for mask := range uint16(1 << 9) {
+		r := &Region{chunks: map[mcdb.ChunkPos]*Chunk{}}
+		for i := range int32(9) {
+			if mask&(1<<i) != 0 {
+				r.chunks[mcdb.ChunkPos{c[0] + i%3 - 1, c[1] + i/3 - 1}] = &Chunk{}
+			}
+		}
+		around := r.loadedAround(c)
+		if around != mask {
+			t.Fatalf("loadedAround = %09b, want %09b", around, mask)
+		}
+		for x := range 16 {
+			for z := range 16 {
+				pos := cube.Pos{int(c[0])<<4 | x, 5, int(c[1])<<4 | z}
+				if got, want := tickNeighboursLoaded(around, c, pos), r.neighboursLoaded(pos, tickNeighbourhood); got != want {
+					t.Fatalf("mask %09b at %v: %v, want %v", mask, pos, got, want)
+				}
+			}
+		}
+	}
+}
+
+// BenchmarkTickNeighboursLoaded checks a chunk's worth of due ticks against the loaded
+// chunks around them, as runQueue does for its 100 ticks a tick.
+func BenchmarkTickNeighboursLoaded(b *testing.B) {
+	r := &Region{chunks: map[mcdb.ChunkPos]*Chunk{}}
+	for x := int32(-5); x <= 5; x++ {
+		for z := int32(-5); z <= 5; z++ {
+			r.chunks[mcdb.ChunkPos{x, z}] = &Chunk{}
+		}
+	}
+	c := mcdb.ChunkPos{1, 1}
+	b.Run("each", func(b *testing.B) {
+		for b.Loop() {
+			for i := range 100 {
+				r.neighboursLoaded(cube.Pos{16 + i%16, 5, 16 + i/7%16}, tickNeighbourhood)
+			}
+		}
+	})
+	b.Run("mask", func(b *testing.B) {
+		for b.Loop() {
+			around := r.loadedAround(c)
+			for i := range 100 {
+				tickNeighboursLoaded(around, c, cube.Pos{16 + i%16, 5, 16 + i/7%16})
+			}
 		}
 	})
 }

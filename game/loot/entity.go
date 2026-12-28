@@ -7,8 +7,12 @@ import (
 	"math"
 	"strings"
 
+	"github.com/helix-bedrock/helix-data/identifier"
+	"github.com/helix-bedrock/helix-data/itemname"
+
 	"github.com/helix-bedrock/helix-data/data"
 	"github.com/helix-bedrock/helix-data/data/files"
+	"github.com/helix-bedrock/helix/game/daytime"
 )
 
 // Entity loot tables: what mobs drop when they die and what they spawn wearing, as BDS
@@ -52,9 +56,17 @@ type EntityContext struct {
 	OnFire  bool
 	Baby    bool
 	Variant int32
-	Color   int32
+	// MarkVariant is its mark variant, for a mooshroom the flower it was fed (-1 for none).
+	MarkVariant int32
+	Color       int32
 	// BoolProperty answers the entity's bool property by name; nil answers none.
 	BoolProperty func(name string) (bool, bool)
+	// BiomeHasTag answers whether the biome where the entity that caused the roll (the
+	// player opening a chest) stands has a tag; nil when nobody caused it, and then
+	// biome_has_tag lets everything through, as in BDS.
+	BiomeHasTag func(tag string) bool
+	// Tool is the item match_tool asks about, nil for none.
+	Tool *Tool
 }
 
 // Drop is one stack a roll gave, for the engine to turn into an item.
@@ -65,13 +77,12 @@ type Drop struct {
 	Data int32
 	// Damage is the share of durability used (set_damage), -1 for none.
 	Damage float32
-	// EnchantLevel enchants the item at that level (enchant_random_gear,
-	// enchant_with_levels), Treasure letting treasure enchantments in; 0 for none.
+	// EnchantDraw enchants the item at EnchantLevel, which can be 0, Treasure letting
+	// treasure enchantments in. EnchantBonus is added to the item's enchantability for the
+	// draw.
+	EnchantDraw  bool
 	EnchantLevel int32
 	Treasure     bool
-	// EnchantDraw enchants the item even at EnchantLevel 0 (enchant_randomly, whose level
-	// can be 0), and EnchantBonus is added to the item's enchantability for the draw.
-	EnchantDraw  bool
 	EnchantBonus int32
 	// Enchants are specific enchantments by name and level.
 	Enchants []Enchant
@@ -82,6 +93,9 @@ type Drop struct {
 	Potion  string
 	Banner  int32
 	Ominous int32
+	// Map is where exploration_map's explorer map leads ("abandoned_camp_swampland"), as
+	// the table names it; empty for none.
+	Map string
 }
 
 // Enchant is one enchantment of specific_enchants.
@@ -93,6 +107,10 @@ type Enchant struct {
 // EntityTables holds the entity loot tables by path. Read-only once made.
 type EntityTables struct {
 	tables map[string]*table
+	// old are the item names tables still use from before they changed.
+	old *data.OldItemNames
+	// durability is what BDS lets each item take before it breaks, by name.
+	durability map[string]data.Durability
 }
 
 // NewEntityTables reads BDS 1.26.60's entity loot tables from helix-data, and its
@@ -103,7 +121,15 @@ func NewEntityTables() (*EntityTables, error) {
 	if err != nil {
 		return nil, fmt.Errorf("loot: %w", err)
 	}
-	t := &EntityTables{tables: make(map[string]*table, len(raw))}
+	old, err := data.ReadOldItemNames()
+	if err != nil {
+		return nil, fmt.Errorf("loot: %w", err)
+	}
+	items, err := data.BreakPlaceData()
+	if err != nil {
+		return nil, fmt.Errorf("loot: %w", err)
+	}
+	t := &EntityTables{tables: make(map[string]*table, len(raw)), old: old, durability: items.Items}
 	for name, b := range raw {
 		var tb table
 		if err := json.Unmarshal(b, &tb); err != nil {
@@ -125,12 +151,12 @@ func NewEntityTables() (*EntityTables, error) {
 // ominous mobs wear (equipment) are read the same way.
 func (t *EntityTables) readContainerTables() error {
 	for _, dir := range [...]string{
-		"vanilla/loot_tables/chests",
-		"vanilla/loot_tables/barrels",
-		"vanilla/loot_tables/pots",
-		"vanilla/loot_tables/dispensers",
-		"vanilla/loot_tables/spawners",
-		"vanilla/loot_tables/equipment",
+		chestTables,
+		barrelTables,
+		potTables,
+		dispenserTables,
+		spawnerTables,
+		equipmentTables,
 	} {
 		if err := t.readContainerDir(dir); err != nil {
 			return err
@@ -142,7 +168,7 @@ func (t *EntityTables) readContainerTables() error {
 // readContainerDir adds the container tables under one folder.
 func (t *EntityTables) readContainerDir(dir string) error {
 	return fs.WalkDir(files.Files(), dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".json") {
+		if err != nil || d.IsDir() || !strings.HasSuffix(path, tableExt) {
 			return err
 		}
 		raw, err := fs.ReadFile(files.Files(), path)
@@ -153,7 +179,7 @@ func (t *EntityTables) readContainerDir(dir string) error {
 		if err := json.Unmarshal(raw, &tb); err != nil {
 			return fmt.Errorf("table %s: %w", path, err)
 		}
-		t.tables[strings.TrimPrefix(path, "vanilla/")] = &tb
+		t.tables[strings.TrimPrefix(path, vanillaRoot)] = &tb
 		return nil
 	})
 }
@@ -169,6 +195,9 @@ func (t *EntityTables) Has(name string) bool {
 func (t *EntityTables) Roll(name string, c *EntityContext, dst []Drop) []Drop {
 	return t.roll(name, c, dst, 0)
 }
+
+// durable reports whether the item called name can take damage.
+func (t *EntityTables) durable(name string) bool { return t.durability[name].MaxDamage > 0 }
 
 // maxDepth stops tables that name each other.
 const maxDepth = 16
@@ -204,13 +233,13 @@ func (t *EntityTables) pool(p *pool, c *EntityContext, dst []Drop, depth int) []
 		}
 		return dst
 	}
-	// The bonus draw comes before the roll count's and is taken even with no luck, as BDS
-	// takes it (read in 1.21.3; the 1.26.70 code could not be found to check).
-	f := c.Random.Float()
+	// The roll count is drawn first, then the bonus float, which is taken even with no luck.
+	// Matches BDS 1.26.70: checked against real vault rewards from a seeded roll.
 	n := p.Rolls.Min
 	if p.Rolls.Max >= p.Rolls.Min {
 		n += c.Random.Intn(p.Rolls.Max - p.Rolls.Min + 1)
 	}
+	f := c.Random.Float()
 	n += int32(math.Floor(float64(((p.Bonus.Max-p.Bonus.Min)*f + p.Bonus.Min) * c.Luck)))
 	for range max(n, 0) {
 		total := int32(0)
@@ -241,17 +270,17 @@ func (t *EntityTables) pool(p *pool, c *EntityContext, dst []Drop, depth int) []
 func (t *EntityTables) entry(e *entry, c *EntityContext, dst []Drop, depth int) []Drop {
 	gave := false
 	switch e.Type {
-	case "item":
+	case entryItem:
 		d := Drop{Name: ns(e.Name), Count: 1, Data: -1, Damage: -1, Ominous: -1}
 		for i := range e.Functions {
-			e.Functions[i].apply(&d, c)
+			e.Functions[i].apply(t, &d, c)
 		}
-		d.rename()
+		d.rename(t.old)
 		if d.Count > 0 {
 			dst = append(dst, d)
 			gave = true
 		}
-	case "loot_table":
+	case entryTable:
 		dst = t.roll(e.Name, c, dst, depth+1)
 		gave = true
 	}
@@ -264,10 +293,10 @@ func (t *EntityTables) entry(e *entry, c *EntityContext, dst []Drop, depth int) 
 }
 
 func ns(name string) string {
-	if name == "" || strings.Contains(name, ":") {
+	if name == "" || strings.Contains(name, identifier.Separator) {
 		return name
 	}
-	return "minecraft:" + name
+	return identifier.Prefix + name
 }
 
 // table is a loot table file.
@@ -276,7 +305,7 @@ type table struct {
 }
 
 type pool struct {
-	Conditions []condition `json:"conditions"`
+	Conditions []Condition `json:"conditions"`
 	Rolls      intRange    `json:"rolls"`
 	Bonus      floatRange  `json:"bonus_rolls"`
 	Tiers      *tiers      `json:"tiers"`
@@ -294,7 +323,7 @@ type entry struct {
 	Name       string      `json:"name"`
 	Weight     *int32      `json:"weight"`
 	Quality    int32       `json:"quality"`
-	Conditions []condition `json:"conditions"`
+	Conditions []Condition `json:"conditions"`
 	Functions  []function  `json:"functions"`
 	Pools      []pool      `json:"pools"`
 }
@@ -316,12 +345,17 @@ func (r *intRange) UnmarshalJSON(b []byte) error {
 	if err := f.UnmarshalJSON(b); err != nil {
 		return err
 	}
-	r.Min, r.Max = int32(math.Floor(float64(f.Min))), int32(math.Floor(float64(f.Max)))
+	*r = f.whole()
 	return nil
 }
 
 // floatRange is a number, [min, max] or {min, max}.
 type floatRange struct{ Min, Max float32 }
+
+// whole is the range with its ends rounded down.
+func (r floatRange) whole() intRange {
+	return intRange{Min: int32(math.Floor(float64(r.Min))), Max: int32(math.Floor(float64(r.Max)))}
+}
 
 func (r *floatRange) UnmarshalJSON(b []byte) error {
 	var n float32
@@ -351,7 +385,8 @@ func (r *floatRange) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// randomInt is min plus a random part of the range, as set_count draws it.
+// randomInt is min plus a random part of the range. It draws even when the range is one number: a
+// container's slots depend on every draw, as on BDS.
 func (r intRange) randomInt(rnd Random) int32 {
 	n := r.Min
 	if r.Max >= r.Min {
@@ -360,8 +395,8 @@ func (r intRange) randomInt(rnd Random) int32 {
 	return n
 }
 
-// condition is one LootItem*Condition.
-type condition struct {
+// Condition is one LootItem*Condition.
+type Condition struct {
 	Condition         string          `json:"condition"`
 	Chance            float32         `json:"chance"`
 	LootingMultiplier float32         `json:"looting_multiplier"`
@@ -375,71 +410,113 @@ type condition struct {
 	Value             json.RawMessage `json:"value"`
 	Domain            string          `json:"domain"`
 	Properties        map[string]bool `json:"properties"`
+	Tag               string          `json:"tag"`
+	Operator          string          `json:"operator"`
+	// tool is match_tool's own part.
+	tool toolCondition
 }
 
-func passes(cs []condition, c *EntityContext) bool {
+// UnmarshalJSON reads the condition; what match_tool asks is read only for it, as its keys
+// mean other things elsewhere.
+func (k *Condition) UnmarshalJSON(b []byte) error {
+	type plain Condition
+	if err := json.Unmarshal(b, (*plain)(k)); err != nil {
+		return err
+	}
+	if k.Condition != conditionMatchTool {
+		return nil
+	}
+	return json.Unmarshal(b, &k.tool)
+}
+
+func passes(cs []Condition, c *EntityContext) bool {
 	for i := range cs {
-		if !cs[i].applies(c) {
+		if !cs[i].Applies(c) {
 			return false
 		}
 	}
 	return true
 }
 
-// applies runs the condition. Draws come in BDS's order: a chance condition draws once.
-func (k *condition) applies(c *EntityContext) bool {
-	switch strings.TrimPrefix(k.Condition, "minecraft:") {
-	case "random_chance":
-		return k.Chance > c.Random.Float()
-	case "random_chance_with_looting":
+// Applies runs the condition, turned round by a "!=" operator. BDS drops a condition whose
+// name or operator it does not know, so that one stops nothing.
+func (k *Condition) Applies(c *EntityContext) bool {
+	switch k.Operator {
+	case "", "==", operatorEquals:
+		holds, known := k.holds(c)
+		return holds || !known
+	case "!=", operatorNot:
+		holds, known := k.holds(c)
+		return !holds || !known
+	}
+	return true
+}
+
+// holds is the condition itself; known is false for a name BDS does not know, or a question
+// nobody can answer. Draws come in BDS's order: a chance condition draws once.
+func (k *Condition) holds(c *EntityContext) (holds, known bool) {
+	switch k.Condition {
+	case conditionRandomChance:
+		return k.Chance > c.Random.Float(), true
+	case conditionRandomChanceWithLooting:
 		// BDS: chance + looting * multiplier.
-		return k.Chance+float32(c.Looting)*k.LootingMultiplier > c.Random.Float()
-	case "random_difficulty_chance":
+		return k.Chance+float32(c.Looting)*k.LootingMultiplier > c.Random.Float(), true
+	case conditionRandomDifficultyChance:
 		// reads default_chance, then each difficulty with it as the default;
 		// draws once.
-		return k.difficultyChance(c.Difficulty) > c.Random.Float()
-	case "random_regional_difficulty_chance":
+		return k.difficultyChance(c.Difficulty) > c.Random.Float(), true
+	case conditionRandomRegionalDifficultyChance:
 		// BDS: max_chance times the level's special multiplier.
-		return c.Special*k.MaxChance > c.Random.Float()
-	case "killed_by_player":
-		return c.KillerPlayer
-	case "killed_by_player_or_pets":
-		return c.KillerPlayer || c.KillerPet
-	case "killed_by_entity":
-		return c.Killer != "" && c.Killer == ns(k.EntityType)
-	case "damaged_by_entity":
-		return c.Damager != "" && c.Damager == ns(k.EntityType)
-	case "entity_killed":
-		return c.Killed != "" && c.Killed == ns(k.EntityType)
-	case "passenger_of_entity":
-		return c.Vehicle != "" && c.Vehicle == ns(k.EntityType)
-	case "is_baby":
-		return c.Baby
-	case "has_variant":
+		return c.Special*k.MaxChance > c.Random.Float(), true
+	case conditionKilledByPlayer:
+		return c.KillerPlayer, true
+	case conditionKilledByPlayerOrPets:
+		return c.KillerPlayer || c.KillerPet, true
+	case conditionKilledByEntity:
+		return c.Killer != "" && c.Killer == ns(k.EntityType), true
+	case conditionDamagedByEntity:
+		return c.Damager != "" && c.Damager == ns(k.EntityType), true
+	case conditionEntityKilled:
+		return c.Killed != "" && c.Killed == ns(k.EntityType), true
+	case conditionPassengerOfEntity:
+		return c.Vehicle != "" && c.Vehicle == ns(k.EntityType), true
+	case conditionIsBaby:
+		return c.Baby, true
+	case conditionHasVariant:
 		var v int32
 		_ = json.Unmarshal(k.Value, &v)
-		return c.Variant == v
-	case "entity_properties":
+		return c.Variant == v, true
+	case conditionHasMarkVariant:
+		var v int32
+		_ = json.Unmarshal(k.Value, &v)
+		return c.MarkVariant == v, true
+	case conditionEntityProperties:
 		for name, want := range k.Properties {
-			if name == "on_fire" && c.OnFire != want {
-				return false
+			if name == propertyOnFire && c.OnFire != want {
+				return false, true
 			}
 		}
-		return true
-	case "bool_property":
+		return true, true
+	case conditionBoolProperty:
 		if c.BoolProperty == nil {
-			return false
+			return false, true
 		}
 		got, ok := c.BoolProperty(k.Domain)
 		var want bool
 		_ = json.Unmarshal(k.Value, &want)
-		return ok && got == want
+		return ok && got == want, true
+	case conditionMatchTool:
+		return k.tool.matches(c.Tool), true
+	case conditionBiomeHasTag:
+		if c.BiomeHasTag == nil {
+			return false, false
+		}
+		return c.BiomeHasTag(k.Tag), true
 	}
-	// A condition BDS does not know fails, as its parser drops the entry's pool.
-	return false
+	return false, false
 }
 
-func (k *condition) difficultyChance(d int32) float32 {
+func (k *Condition) difficultyChance(d int32) float32 {
 	def := float32(0)
 	if k.DefaultChance != nil {
 		def = *k.DefaultChance
@@ -467,7 +544,7 @@ const enchantRandomlyLevels = 30
 // function is one loot function.
 type function struct {
 	Function   string          `json:"function"`
-	Conditions []condition     `json:"conditions"`
+	Conditions []Condition     `json:"conditions"`
 	Count      json.RawMessage `json:"count"`
 	Limit      int32           `json:"limit"`
 	Chance     float32         `json:"chance"`
@@ -478,28 +555,49 @@ type function struct {
 	Treasure   bool            `json:"treasure"`
 	ID         string          `json:"id"`
 	Type       int32           `json:"type"`
-	Amplifier  floatRange      `json:"amplifier"`
-	Enchants   []struct {
+	// Destination is exploration_map's structure.
+	Destination string     `json:"destination"`
+	Amplifier   floatRange `json:"amplifier"`
+	Enchants    []struct {
 		ID    string     `json:"id"`
 		Level floatRange `json:"level"`
 	} `json:"enchants"`
+	// Effects are set_stew_effect's choices, each the stew's data value.
+	Effects []struct {
+		ID int32 `json:"id"`
+	} `json:"effects"`
+	// Enchantments are enchant_book_for_trading's choices, each with its level range.
+	Enchantments []struct {
+		Name string `json:"name"`
+		Min  int32  `json:"min"`
+		Max  int32  `json:"max"`
+	} `json:"enchantments"`
 }
 
-// apply runs the function on d when its conditions pass.
-func (f *function) apply(d *Drop, c *EntityContext) {
+// enchant gives the item an enchantment by name and level. A book becomes an enchanted book.
+func (d *Drop) enchant(id string, level int32) {
+	d.Enchants = append(d.Enchants, Enchant{ID: id, Level: level})
+	if d.Name == itemname.Book {
+		d.Name = itemname.EnchantedBook
+	}
+}
+
+// apply runs the function of a table of t on d when its conditions pass.
+func (f *function) apply(t *EntityTables, d *Drop, c *EntityContext) {
 	if !passes(f.Conditions, c) {
 		return
 	}
-	switch strings.TrimPrefix(f.Function, "minecraft:") {
-	case "set_count":
+	switch identifier.Short(f.Function) {
+	case FunctionSetCount:
 		// BDS: min plus a random part of the range.
 		var r intRange
 		if json.Unmarshal(f.Count, &r) == nil {
 			d.Count = r.randomInt(c.Random)
 		}
-	case "looting_enchant":
-		// BDS: with Looting, count + round((min + draw * (max - min)) * looting).
-		if c.Looting <= 0 {
+	case FunctionLootingEnchant:
+		// BDS: with Looting, count + round((min + draw * (max - min)) * looting). A drop whose
+		// count came out as 0 is gone by then: Looting does not bring it back.
+		if c.Looting <= 0 || d.Count <= 0 {
 			return
 		}
 		var r floatRange
@@ -511,16 +609,18 @@ func (f *function) apply(d *Drop, c *EntityContext) {
 		if f.Limit > 0 {
 			d.Count = min(d.Count, f.Limit)
 		}
-	case "enchant_random_gear":
+	case FunctionEnchantRandomGear:
 		// BDS: when chance * special beats the draw, enchant at level
 		// special * random(18) + 5.
 		if f.Chance*c.Special > c.Random.Float() {
+			d.EnchantDraw = true
 			d.EnchantLevel = int32(c.Special*float32(c.Random.Intn(18)) + 5)
 		}
-	case "enchant_with_levels":
+	case FunctionEnchantWithLevels:
+		d.EnchantDraw = true
 		d.EnchantLevel = randomFloatInt(f.Levels, c.Random)
 		d.Treasure = f.Treasure
-	case "enchant_randomly":
+	case FunctionEnchantRandomly:
 		// BDS: a draw at a random level under 30. Its treasure flag never lets treasure
 		// enchantments in: BDS passes it as 1 extra enchantability.
 		d.EnchantDraw = true
@@ -529,37 +629,51 @@ func (f *function) apply(d *Drop, c *EntityContext) {
 		if f.Treasure {
 			d.EnchantBonus = 1
 		}
-	case "specific_enchants":
+	case FunctionSpecificEnchants:
 		for _, e := range f.Enchants {
-			d.Enchants = append(d.Enchants, Enchant{ID: e.ID, Level: randomFloatInt(e.Level, c.Random)})
+			d.enchant(e.ID, randomFloatInt(e.Level, c.Random))
 		}
-	case "furnace_smelt":
+	case FunctionEnchantBookForTrading:
+		// One of the listed enchantments, picked evenly, at a level in its range (both
+		// ends included), both drawn from the roll's random; a book becomes an enchanted
+		// book. Matches BDS 1.26.70's vault rewards.
+		if len(f.Enchantments) == 0 {
+			return
+		}
+		e := f.Enchantments[c.Random.Intn(int32(len(f.Enchantments)))] //nolint:gosec // a short list
+		lvl := intRange{Min: e.Min, Max: e.Max}.randomInt(c.Random)
+		d.enchant(e.Name, lvl)
+	case FunctionFurnaceSmelt:
 		d.Smelt = true
-	case "set_damage":
-		d.Damage = f.Damage.Min + c.Random.Float()*(f.Damage.Max-f.Damage.Min)
-	case "set_data":
+	case FunctionSetDamage:
+		// Nothing is drawn for an item without durability, such as a compass.
+		if t.durable(d.Name) {
+			d.Damage = f.Damage.Min + c.Random.Float()*(f.Damage.Max-f.Damage.Min)
+		}
+	case FunctionSetStewEffect:
+		// One of the listed effects, picked evenly.
+		if len(f.Effects) > 0 && d.Name == itemname.SuspiciousStew {
+			d.Data = f.Effects[c.Random.Intn(int32(len(f.Effects)))].ID //nolint:gosec // a short list
+		}
+	case FunctionSetData:
 		d.Data = randomFloatInt(f.Data, c.Random)
-	case "random_aux_value":
+	case FunctionRandomAuxValue:
 		d.Data = randomFloatInt(f.Values, c.Random)
-	case "set_data_from_color_index":
+	case FunctionSetDataFromColorIndex:
 		d.Data = c.Color
-	case "set_potion":
+	case FunctionSetPotion:
 		d.Potion = f.ID
-	case "set_banner_details":
+	case FunctionSetBannerDetails:
 		d.Banner = f.Type
-	case "set_ominous_bottle_amplifier":
+	case FunctionExplorationMap:
+		d.Map = f.Destination
+	case FunctionSetOminousBottleAmplifier:
 		d.Ominous = randomFloatInt(f.Amplifier, c.Random)
 	}
 }
 
-// randomFloatInt is a whole number from a range: min plus a random part of it.
-func randomFloatInt(r floatRange, rnd Random) int32 {
-	lo, hi := int32(math.Floor(float64(r.Min))), int32(math.Floor(float64(r.Max)))
-	if hi > lo {
-		return lo + rnd.Intn(hi-lo+1)
-	}
-	return lo
-}
+// randomFloatInt is a whole number from a range, its ends rounded down, drawn as [intRange.randomInt] does.
+func randomFloatInt(r floatRange, rnd Random) int32 { return r.whole().randomInt(rnd) }
 
 // SpecialMultiplier is BDS's level special multiplier (ServerLevel), the clamped
 // regional difficulty: difficulty * (0.75 + a time part + a moon part + 0.375, 0.5 on hard,
@@ -570,7 +684,7 @@ func SpecialMultiplier(difficulty int32, worldTick int64, dayTime int64) float32
 	if difficulty <= 0 {
 		return 0
 	}
-	moon := [8]float32{1, 0.75, 0.5, 0.25, 0, 0.25, 0.5, 0.75}[((dayTime/24000)%8+8)%8]
+	moon := [8]float32{1, 0.75, 0.5, 0.25, 0, 0.25, 0.5, 0.75}[daytime.MoonPhase(dayTime)]
 	t := float32(worldTick) - 0.5
 	timePart := max(t, 0) * 0.25
 	if t > 1 {
@@ -593,4 +707,14 @@ func SpecialMultiplier(difficulty int32, worldTick int64, dayTime int64) float32
 		return 1
 	}
 	return (r - 2) * 0.5
+}
+
+// rename gives a drop with an old item name its current one. A name that split by data uses the
+// data up.
+func (d *Drop) rename(old *data.OldItemNames) {
+	now, byData := old.Current(d.Name, d.Data)
+	d.Name = now
+	if byData {
+		d.Data = -1
+	}
 }

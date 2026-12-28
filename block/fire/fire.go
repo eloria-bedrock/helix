@@ -4,20 +4,21 @@
 // private.
 //
 // Not ported: nether portals lit by fire, and bees in a burning hive.
+//
+// API: advanced (block behaviour follows Minecraft versions).
 package fire
 
 import (
 	"math/rand/v2"
 	"sync/atomic"
 
+	"github.com/helix-bedrock/helix-data/blockname"
+	"github.com/helix-bedrock/helix-data/statename"
 	"github.com/helix-bedrock/helix/block/attach"
 	"github.com/helix-bedrock/helix/game/weather"
 	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/world/cube"
-
-	"github.com/helix-bedrock/helix-data/blockname"
-	"github.com/helix-bedrock/helix-data/statename"
 )
 
 // Blocks fire looks for.
@@ -180,6 +181,19 @@ func NewTicker(reg *registry.Registry, support *attach.Table, rules Rules, prime
 
 // SetRules changes the rules fire reads. Runs: any goroutine.
 func (t *Ticker) SetRules(r Rules) { t.rules.Store(&r) }
+
+// EditRules changes the rules fire reads with fn, which must only set fields: it may run more
+// than once when others change them too. Runs: any goroutine.
+func (t *Ticker) EditRules(fn func(r *Rules)) {
+	for {
+		old := t.rules.Load()
+		next := *old
+		fn(&next)
+		if t.rules.CompareAndSwap(old, &next) {
+			return
+		}
+	}
+}
 
 // SetWeather sets what says where it rains, which puts fire out and stops it spreading. Call
 // it before any player joins; without it, it never rains on fire.
@@ -411,3 +425,79 @@ func (t *Ticker) local(r *world.Region) *local {
 }
 
 func (t *Ticker) rng(r *world.Region) *rand.Rand { return t.local(r).rng }
+
+// Next is the ticker this one hands every call it does not take to.
+func (t *Ticker) Next() world.BlockTicker { return t.BlockTicker }
+
+// PassesNeighbour reports whether block on layer is not fire, soul fire, a campfire or a
+// candle, so NeighbourChanged only hands it on.
+func (t *Ticker) PassesNeighbour(block uint32, layer uint8) bool {
+	return layer != 0 || !t.is(block, isFire) && !t.is(block, isSoulFire) && !t.is(block, isCampfire) && !t.is(block, isCandle)
+}
+
+// PassesPlaced reports whether Placed only hands block on: on layer 0, a block that is not
+// fire, soul fire, a campfire or a candle. On layer 1 Placed looks at the world (a
+// waterlogged campfire or candle), so it never passes.
+func (t *Ticker) PassesPlaced(block uint32, layer uint8) bool {
+	return layer == 0 && t.PassesNeighbour(block, layer)
+}
+
+// PassesQueued implements world.ChainLink: fire ticks, and lava lights fires before it flows.
+func (t *Ticker) PassesQueued(block uint32) bool {
+	return !t.is(block, isFire) && !t.is(block, isSoulFire) && !t.is(block, isLava)
+}
+
+// ChangeKind says what a change fire makes on its own is.
+type ChangeKind uint8
+
+const (
+	// Burn is a block burning in the fire beside it: burnt away (often to fire), or TNT lit.
+	Burn ChangeKind = iota
+	// Spread is fire spreading into an empty block near it, or lighting a campfire beside it.
+	Spread
+	// Lava is lava setting fire to an empty block near it.
+	Lava
+	// Fade is fire going out: rained on, with nothing to stand on, nothing left to burn, or
+	// old; soul fire off soul sand or soul soil.
+	Fade
+)
+
+// Change is one block change fire is about to make on its own.
+type Change struct {
+	Kind ChangeKind
+	// Pos is the block that changes and Block what is there now: the block burning, the air
+	// fire spreads into (the campfire it lights), the fire going out.
+	Pos   cube.Pos
+	Block uint32
+	// From is the fire or lava the change comes from, Pos for a Fade.
+	From cube.Pos
+}
+
+// GuardFunc says whether fire may make change c: false keeps the block as it is. Runs: owner
+// of the region, before the change.
+type GuardFunc func(r *world.Region, c Change) bool
+
+// SetGuard sets what allows or refuses the changes fire makes on its own; nil allows them
+// all. Runs: any goroutine.
+func (t *Ticker) SetGuard(f GuardFunc) {
+	if f == nil {
+		t.guard.Store(nil)
+		return
+	}
+	t.guard.Store(&f)
+}
+
+// allowed asks the guard whether c may happen.
+func (t *Ticker) allowed(r *world.Region, c Change) bool {
+	g := t.guard.Load()
+	return g == nil || (*g)(r, c)
+}
+
+// goOut puts out the fire (block) at pos when the guard allows it. True if it went out.
+func (t *Ticker) goOut(r *world.Region, pos cube.Pos, block uint32) bool {
+	if !t.allowed(r, Change{Kind: Fade, Pos: pos, Block: block, From: pos}) {
+		return false
+	}
+	t.remove(r, pos)
+	return true
+}

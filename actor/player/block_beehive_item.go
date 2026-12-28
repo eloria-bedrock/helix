@@ -1,0 +1,105 @@
+package player
+
+import (
+	"maps"
+
+	"github.com/helix-bedrock/helix-data/itemname"
+	"github.com/helix-bedrock/helix-data/statename"
+	"github.com/helix-bedrock/helix/game/gameevent"
+	"github.com/helix-bedrock/helix/world"
+	"github.com/helix-bedrock/world/cube"
+)
+
+// Hive items that carry their bees, and dispensers harvesting hives, matching BDS 1.26.60.
+// BDS makes the item one way for both a creative break and a Silk Touch break: HoneyLevel
+// (only above 0) and the hive's Occupants, as it saves them, in the item's data. Placing such
+// an item reads both back (inferred: BDS's reading side was not found).
+
+// hiveHoneyTag is the item data's honey level.
+const hiveHoneyTag = "HoneyLevel"
+
+// hiveItemTag is the item data of the hive at pos: its honey and its bees.
+func (s *Host) hiveItemTag(r *world.Region, pos cube.Pos, block uint32) map[string]any {
+	tag := map[string]any{}
+	if level, _ := s.reg.Blocks.States(block)[statename.HoneyLevel].(int32); level > 0 {
+		tag[hiveHoneyTag] = level
+	}
+	if h, ok := BeehiveAt(r, pos); ok {
+		tag[hiveOccupantsTag] = h.occupantList()
+	}
+	if len(tag) == 0 {
+		return nil
+	}
+	return tag
+}
+
+// hiveItem is the hive at pos as an item with its data.
+func (s *Host) hiveItem(r *world.Region, pos cube.Pos, block uint32) (ItemStack, bool) {
+	it, ok := s.NewItem(s.reg.Blocks.Name(block), 1, 0)
+	if !ok {
+		return ItemStack{}, false
+	}
+	if tag := s.hiveItemTag(r, pos, block); tag != nil {
+		it.Tag = tag
+	}
+	return it, true
+}
+
+// hiveSilkDrops gives a hive broken with Silk Touch its bees and honey in the dropped item.
+func (p *Player) hiveSilkDrops(r *world.Region, pos cube.Pos, block uint32, items []ItemStack) []ItemStack {
+	name := p.s.reg.Blocks.Name(block)
+	if !isHiveName(name) || !p.minesSilky() {
+		return items
+	}
+	tag := p.s.hiveItemTag(r, pos, block)
+	for i, it := range items {
+		if it.Name == name {
+			it.Tag = maps.Clone(tag)
+			items[i] = it
+		}
+	}
+	return items
+}
+
+// hiveCreativeDrop is BDS's creative break of a hive: the hive item with its bees and honey,
+// when tile drops are on.
+func (p *Player) hiveCreativeDrop(r *world.Region, pos cube.Pos, block uint32) (BlockDrop, bool) {
+	if !p.creative() || !isHiveName(p.s.reg.Blocks.Name(block)) || !p.s.rules().DoTileDrops {
+		return BlockDrop{}, false
+	}
+	it, ok := p.s.hiveItem(r, pos, block)
+	if !ok {
+		return BlockDrop{}, false
+	}
+	return NewBlockDrop(r, pos, it), true
+}
+
+// hiveFromItem puts a placed hive item's honey and bees in the new hive.
+func (s *Host) hiveFromItem(r *world.Region, pos cube.Pos, tag map[string]any) {
+	if tag == nil {
+		return
+	}
+	if level, ok := tag[hiveHoneyTag].(int32); ok && level > 0 {
+		s.setHoneyLevel(r, pos, min(level, hiveHoneyMax))
+	}
+	if h, ok := BeehiveAt(r, pos); ok {
+		if list, ok := tag[hiveOccupantsTag].([]any); ok {
+			h.bees = h.bees[:0]
+			h.addOccupants(list)
+			h.changed()
+		}
+	}
+}
+
+// bottleHive is BDS's glass bottle in a dispenser facing a full hive: it becomes a honey
+// bottle and the honey goes to 0. Unlike a player's harvest it never angers the bees. False
+// for anything else, so the item is dispensed as usual. Shears are dispenseShears.
+func (s *Host) bottleHive(d dispense) bool {
+	if d.c.items[d.slot].Name != itemname.GlassBottle || !s.fullHive(d.r, d.front) {
+		return false
+	}
+	d.swapOne(ItemStack{Name: itemname.HoneyBottle, Count: 1})
+	s.setHoneyLevel(d.r, d.front, 0)
+	s.postBlockGameEvent(d.r, gameevent.FluidPickup, d.front, nil, 0, false)
+	return true
+}

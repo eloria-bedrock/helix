@@ -15,27 +15,30 @@ import (
 // tick; a region a parked one waits for parks too when its tick ends, so
 // the merge always happens and no tick ever waits.
 
-// overrunWarnEvery limits the over-budget warnings of one region.
-const overrunWarnEvery = 5 * time.Second
+// DefaultOverrunLogInterval is Config.OverrunLogInterval when it is 0.
+const DefaultOverrunLogInterval = 5 * time.Second
 
 // newRegion makes an empty region. Under d.mu.
 func (d *Dimension) newRegion(next time.Time) *Region {
 	d.nextID++
 	r := &Region{
-		d: d, id: d.nextID, seq: d.sched.seq.Add(1), next: next,
+		d: d, id: d.nextID, seq: d.sched.workers.seq.Add(1), next: next,
 		sections: map[sectionPos]struct{}{}, chunks: map[mcdb.ChunkPos]*Chunk{}, holds: map[mcdb.ChunkPos]int{},
-		sectionHolds: map[sectionPos]int{}, loading: map[mcdb.ChunkPos]bool{}, awaiting: map[mcdb.ChunkPos][]func(*Region){},
-		byChunk: map[mcdb.ChunkPos][]*Entity{}, actorsByChunk: map[mcdb.ChunkPos]*actorList{}, lcg: randomTickSeed, light: &lightWork{},
+		sectionHolds: map[sectionPos]int{}, loading: map[mcdb.ChunkPos]*chunkLoad{}, awaiting: map[mcdb.ChunkPos][]func(*Region){},
+		byChunk: map[mcdb.ChunkPos][]*Entity{}, lcg: randomTickSeed, light: &lightWork{}, rnd: d.sched.newRandom(),
 	}
+	r.actorsByChunk, r.targetsByChunk, r.hearersByChunk, r.pushedByChunk = newChunkIndexes()
 	d.regions = append(d.regions, r)
+	d.sched.regions.Add(1)
 	d.sched.Register(&r.gate)
+	r.simTick = r.gate.tick.Load()
 	return r
 }
 
 // schedule queues a ready region's next tick. Under d.mu.
 func (d *Dimension) schedule(r *Region) {
 	if !d.closing {
-		d.sched.schedule(r)
+		d.sched.workers.schedule(r)
 	}
 }
 
@@ -43,6 +46,8 @@ func (d *Dimension) schedule(r *Region) {
 // d.mu.
 func (d *Dimension) kill(r *Region) {
 	r.state = stateDead
+	d.sched.regions.Add(-1)
+	d.sched.ticked.Add(-r.ticked.Swap(0))
 	d.sched.Unregister(&r.gate)
 	for s := range r.sections {
 		if d.sections[s] == r {
@@ -66,17 +71,29 @@ func (d *Dimension) runTick(r *Region) {
 		d.mu.Unlock()
 		return
 	}
+	if d.held {
+		d.heldBack = append(d.heldBack, r)
+		d.mu.Unlock()
+		return
+	}
 	r.state = stateTicking
 	d.ticking++
 	d.mu.Unlock()
 
 	start, tick := time.Now(), d.sched.CurrentTick()
 	r.ticking.Store(true)
+	ended := false
+	defer func() {
+		if !ended {
+			d.tickFailed(r)
+		}
+	}()
 	r.tick()
 	took := r.phases.total()
 	// Still marked ticking, so the region's chunks and entities are its own to count.
 	d.observe(r, start, took, tick)
 	r.ticking.Store(false)
+	ended = true
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -97,7 +114,7 @@ func (d *Dimension) runTick(r *Region) {
 		r.next = start
 	}
 	r.next = r.next.Add(length)
-	if took > length && length > sprintPace && start.Sub(r.lastWarn) > overrunWarnEvery {
+	if took > length && length > sprintPace && start.Sub(r.lastWarn) > d.conf.OverrunLogInterval {
 		r.lastWarn = start
 		d.log.Warn("region tick over budget", "region", r.id, "took", took, "chunks", len(r.chunks), "viewers", len(r.viewers), "entities", len(r.entities), "phases", r.phases.String())
 	}
@@ -108,12 +125,14 @@ func (d *Dimension) runTick(r *Region) {
 	}
 	reschedule := r.state == stateReady
 	d.settleParked()
-	if d.closing {
+	if d.closing || d.held {
 		d.idle.Broadcast()
+	}
+	if d.closing {
 		return
 	}
 	if reschedule && r.state == stateReady {
-		d.sched.schedule(r)
+		d.sched.workers.schedule(r)
 	}
 }
 
@@ -121,9 +140,13 @@ func (d *Dimension) runTick(r *Region) {
 // sections no longer touch, and removes it once it has nothing left. Under
 // d.mu, with r not ticking.
 func (d *Dimension) maintain(r *Region) {
-	if near := d.neighbours(r, false); len(near) > 0 {
+	for {
+		near := d.neighbours(r, false)
 		if anyLeased(near) {
 			return
+		}
+		if len(near) == 0 {
+			break
 		}
 		if anyTicking(near) {
 			if anyLeased(d.neighbours(r, true)) {
@@ -133,8 +156,11 @@ func (d *Dimension) maintain(r *Region) {
 			d.parked = append(d.parked, r)
 			return
 		}
+		// A region taken in brings its new sections, and with them the regions it was itself
+		// still waiting to merge with: look again until none is left.
 		d.absorbAll(r, near)
-	} else if r.contested {
+	}
+	if r.contested {
 		// The regions it waited for let their sections go meanwhile, and neighbours claimed
 		// them: what it holds there was never asked for.
 		d.loadClaimed(r)
@@ -170,12 +196,12 @@ func (d *Dimension) claim(r *Region, s sectionPos) {
 
 // neighbours returns the regions r must merge with, ordered by ID: the
 // owners of sections r holds chunks in, and the regions within
-// MergeDistance of its new sections (of all its sections if all is set).
+// MergeDistance of its new sections (of all its sections if all is set), without crashed ones.
 // Sections r waited for that are free now are claimed. Under d.mu.
 func (d *Dimension) neighbours(r *Region, all bool) []*Region {
 	var out []*Region
 	add := func(o *Region) {
-		if o != r && !slices.Contains(out, o) {
+		if o != r && o.state != stateCrashed && !slices.Contains(out, o) {
 			out = append(out, o)
 		}
 	}
@@ -242,11 +268,14 @@ func (d *Dimension) absorb(dst, src *Region) {
 		dst.sections[s] = struct{}{}
 	}
 	clear(src.sections)
+	// The two may be at different world ticks: what waits keeps how long it has left.
+	src.shiftTicks(dst.simTick - src.simTick)
 	// Chunk tick stamps count the region's own ticks: move src's onto dst's count.
 	shift := int64(dst.ticks) - int64(src.ticks) //nolint:gosec // tick counts
 	for _, c := range src.chunks {
 		c.tickedAt += shift
 		c.plannedAt = -1
+		c.r = dst
 	}
 	maps.Copy(dst.chunks, src.chunks)
 	src.chunkDrops++ // for ChunkCache: src is going away
@@ -256,9 +285,7 @@ func (d *Dimension) absorb(dst, src *Region) {
 	for s, n := range src.sectionHolds {
 		dst.sectionHolds[s] += n
 	}
-	for pos := range src.loading {
-		dst.loading[pos] = true
-	}
+	maps.Copy(dst.loading, src.loading)
 	for pos, fns := range src.awaiting {
 		dst.awaiting[pos] = append(dst.awaiting[pos], fns...)
 	}
@@ -272,7 +299,7 @@ func (d *Dimension) absorb(dst, src *Region) {
 	dst.viewers = append(dst.viewers, src.viewers...)
 	slices.SortFunc(dst.viewers, func(a, b *Viewer) int { return cmp.Compare(a.id, b.id) })
 	for _, e := range src.entities {
-		e.region = dst
+		e.setRegion(dst)
 		dst.insertEntity(e)
 	}
 	dst.added = append(dst.added, src.added...)
@@ -287,6 +314,7 @@ func (d *Dimension) absorb(dst, src *Region) {
 	}
 	dst.inMu.Lock()
 	dst.in = append(dst.in, src.in...)
+	dst.addsWait.Store(true)
 	src.in = nil
 	dst.queueLoaded()
 	dst.inMu.Unlock()
@@ -341,14 +369,9 @@ func (d *Dimension) settleParked() {
 			if p.state != stateParked {
 				continue
 			}
-			near := d.neighbours(p, true)
-			if anyLeased(near) {
+			if !d.absorbNear(p) {
 				continue
 			}
-			if anyTicking(near) {
-				continue
-			}
-			d.absorbAll(p, near)
 			d.parked = slices.DeleteFunc(d.parked, func(o *Region) bool { return o == p })
 			p.state = stateReady
 			d.settle(p)
@@ -360,18 +383,40 @@ func (d *Dimension) settleParked() {
 	}
 }
 
+// absorbNear merges p, a parked region, with every region near it, and with those near the
+// ones it takes in; false if one of them is ticking, and p has to wait on. Under d.mu.
+func (d *Dimension) absorbNear(p *Region) bool {
+	for {
+		near := d.neighbours(p, true)
+		if anyLeased(near) || anyTicking(near) {
+			return false
+		}
+		d.absorbAll(p, near)
+		if len(near) == 0 {
+			return true
+		}
+	}
+}
+
 // split gives each group of r's sections that no longer touches the rest
-// its own region; the largest group stays in r. Under d.mu, with r not
+// its own region; the largest group stays in r. What is tied has to be saved from one
+// region: r then stays whole for one more tick, which saves it (handOff). Under d.mu, with r not
 // ticking.
 func (d *Dimension) split(r *Region) {
 	groups := d.sectionGroups(r.sections)
 	if len(groups) < 2 {
 		return
 	}
+	if r.anyTied() {
+		r.reshaped = true
+		return
+	}
 	for _, g := range groups[1:] {
 		n := d.newRegion(r.next)
 		// The chunks keep their tick stamps, so the new region counts on from r.
 		n.ticks = r.ticks
+		n.simTick = r.simTick
+		n.gate.tick.Store(r.simTick)
 		in := func(pos mcdb.ChunkPos) bool { _, ok := g[d.sectionOf(pos)]; return ok }
 		for s := range g {
 			d.sections[s] = n
@@ -383,6 +428,9 @@ func (d *Dimension) split(r *Region) {
 			}
 		}
 		moveIf(n.chunks, r.chunks, in)
+		for _, c := range n.chunks {
+			c.r = n
+		}
 		r.chunkDrops++ // for ChunkCache
 		moveIf(n.holds, r.holds, in)
 		moveIf(n.loading, r.loading, in)
@@ -423,12 +471,13 @@ func (d *Dimension) split(r *Region) {
 				return false
 			}
 			r.unindex(e)
-			e.region = n
+			e.setRegion(n)
 			n.insertEntity(e)
 			return true
 		})
 		r.syncPlayers()
 		r.inMu.Lock()
+		n.addsWait.Store(true)
 		r.in = slices.DeleteFunc(r.in, func(e entry) bool {
 			if e.every {
 				n.in = append(n.in, e)

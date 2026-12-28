@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"sync/atomic"
 
 	"github.com/helix-bedrock/protocol/nbt"
 	"github.com/helix-bedrock/world/chunk"
@@ -18,6 +19,7 @@ type ChestCheckpointResult struct {
 	Err    error
 }
 
+const checkpointBlock = "minecraft:chest"
 const chestCheckpointBudget = 4 << 20
 
 func (r *Region) SaveChestCheckpoint(id [16]byte, first, second BlockEntity, profile mcdb.LinkedPlayer,
@@ -68,7 +70,7 @@ func (r *Region) SaveChestCheckpoint(id [16]byte, first, second BlockEntity, pro
 			return nil
 		}
 		positions[i] = c.pos
-		columns[i] = mcdb.LinkedColumn{Dimension: binding.Dimension, Pos: c.pos, Column: &snap}
+		columns[i] = mcdb.LinkedColumn{Dim: binding.Dimension, Pos: c.pos, Column: &snap}
 	}
 	if !found[0] || len(targets) == 2 && !found[1] || !detachCheckpointData(&profile.Data, &budget) {
 		return nil
@@ -161,7 +163,7 @@ func (r *Region) checkpointChest(pos cube.Pos, chest BlockEntity) *Chunk {
 		return nil
 	}
 	block, ok := r.Block(pos, 0)
-	if !ok || r.d.conf.Blocks == nil || r.d.conf.Blocks.Name(block) != "minecraft:chest" {
+	if !ok || r.d.conf.Blocks == nil || r.d.conf.Blocks.Name(block) != checkpointBlock {
 		return nil
 	}
 	return c
@@ -190,7 +192,7 @@ func detachChestCheckpointColumn(s *chunk.Column, targets []cube.Pos, found *[2]
 				return false
 			}
 			if len(targets) == 1 {
-				for _, key := range [...]string{"pairx", "pairz", "pairlead"} {
+				for _, key := range [...]string{nbtkey.PairX, nbtkey.PairZ, nbtkey.PairLead} {
 					if _, present := e.Data[key]; present {
 						return false
 					}
@@ -251,5 +253,124 @@ func detachCheckpointData(value *map[string]any, budget *int) bool {
 	}
 	*budget -= len(raw)
 	*value = detached
+	return true
+}
+
+type chestColumnBatch struct {
+	count int
+	ready [2]*chain
+	job   func()
+}
+
+func (p *pool) queueChestColumns(positions []mcdb.ChunkPos, job func()) bool {
+	if len(positions) == 0 || len(positions) > 2 || len(positions) == 2 && positions[0] == positions[1] || job == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return false
+	}
+	batch := &chestColumnBatch{count: len(positions), job: job}
+	for _, pos := range positions {
+		c := p.chains[pos]
+		if c == nil {
+			c = p.newChain(pos)
+		}
+		c.jobs = append(c.jobs, poolJob{prio: prioSave, chest: batch})
+		p.raiseLocked(c, prioSave)
+		if !c.busy && c.idx < 0 {
+			p.push(c)
+		}
+	}
+	p.cond.Broadcast()
+	return true
+}
+
+func (p *pool) arriveChestColumn(c *chain, b *chestColumnBatch) {
+	if b.ready[0] == nil {
+		b.ready[0] = c
+		if b.count == 2 {
+			return
+		}
+	} else {
+		b.ready[1] = c
+	}
+	p.mu.Unlock()
+	b.job()
+	p.mu.Lock()
+	for _, c := range b.ready[:b.count] {
+		c.busy = false
+		p.finished(c)
+	}
+}
+
+type TradeSaveAudit struct {
+	failed atomic.Bool
+}
+
+func (a *TradeSaveAudit) Fail() {
+	if a != nil {
+		a.failed.Store(true)
+	}
+}
+
+func (a *TradeSaveAudit) Failed() bool { return a != nil && a.failed.Load() }
+
+func (d *Dimension) failTradeAudit() { d.conf.TradeAudit.Fail() }
+
+func (d *Dimension) catchTradeAuditPanic() {
+	if problem := recover(); problem != nil {
+		d.failTradeAudit()
+		panic(problem)
+	}
+}
+
+func (d *Dimension) checkTradeAuditDrain(r *Region) {
+	if d.conf.TradeAudit == nil {
+		return
+	}
+	r.inMu.Lock()
+	pending := len(r.in) > 0
+	r.inMu.Unlock()
+	if pending || len(r.awaiting) > 0 || len(r.leaving) > 0 {
+		d.failTradeAudit()
+	}
+}
+
+func (e *Entity) TradeReady(ids mcdb.PlayerIDs) bool {
+	return e.tied == nil && e.tradeIdle(ids, nil)
+}
+func (e *Entity) ChestTradeReady(ids mcdb.PlayerIDs, positions []mcdb.ChunkPos) bool {
+	g := e.tied
+	if g == nil || len(g.players) != 1 || g.players[0] != e || len(g.passages) != 0 || len(g.chunks) != len(positions) {
+		return false
+	}
+	for _, c := range g.chunks {
+		if !slices.Contains(positions, c.pos) || c.saving.Load() != 0 {
+			return false
+		}
+	}
+	return e.tradeIdle(ids, positions)
+}
+func (e *Entity) tradeIdle(ids mcdb.PlayerIDs, positions []mcdb.ChunkPos) bool {
+	if e.region == nil {
+		return false
+	}
+	conf := &e.region.d.conf
+	s := conf.PlayerSaves
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.players[lastingIDs(ids)] != nil {
+		return false
+	}
+	for _, pos := range positions {
+		if s.chunks[tiedPos{conf.Dim, pos}] != nil {
+			return false
+		}
+	}
 	return true
 }

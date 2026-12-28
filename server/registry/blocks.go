@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/helix-bedrock/helix-data/blockstate"
+	"github.com/helix-bedrock/helix-data/data"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/chunk"
@@ -23,6 +24,7 @@ type Blocks struct {
 	firstState []uint32   // per block
 	defaults   []uint32   // per block
 	tags       [][]string // per block
+	langKeys   []string   // per block
 	byName     map[string]uint32
 
 	stateBlock []uint32 // per state: its block
@@ -68,6 +70,11 @@ type Registry struct {
 	// own; shared, do not change them.
 	VoxelShapes      *packet.VoxelShapes
 	JigsawStructures *packet.JigsawStructureData
+	// CameraPresets, CameraAimAssist and CameraSplines are the cameras of /camera, what their aim
+	// assist turns to and the paths they follow, sent to joining players; shared, do not change them.
+	CameraPresets   *packet.CameraPresets
+	CameraAimAssist *packet.CameraAimAssistPresets
+	CameraSplines   *packet.CameraSpline
 }
 
 // Freeze builds the tables from everything registered and ends the Setup:
@@ -98,6 +105,9 @@ func (s *Setup) Freeze() (*Registry, error) {
 	}
 	if s.s.jigsaw == nil {
 		s.s.jigsaw = &packet.JigsawStructureData{}
+	}
+	if s.s.cameras == nil {
+		s.s.cameras, s.s.aimAssist, s.s.splines = &packet.CameraPresets{}, &packet.CameraAimAssistPresets{}, &packet.CameraSpline{}
 	}
 	creative, crafting := s.s.creative, s.s.crafting
 	if creative == nil {
@@ -134,6 +144,7 @@ func (s *Setup) Freeze() (*Registry, error) {
 		Blocks: b, Items: it, Biomes: bs, EntityTypes: et,
 		Creative: newLive(creative, cloneCreative), Crafting: newLive(crafting, cloneCrafting),
 		VoxelShapes: s.s.voxelShapes, JigsawStructures: s.s.jigsaw,
+		CameraPresets: s.s.cameras, CameraAimAssist: s.s.aimAssist, CameraSplines: s.s.splines,
 	}, nil
 }
 
@@ -152,6 +163,10 @@ func (s *Setup) freezeBlocks() (*Blocks, error) {
 		b.firstState = append(b.firstState, first)
 		b.defaults = append(b.defaults, first+uint32(t.Default)) //nolint:gosec // checked by RegisterBlock
 		b.tags = append(b.tags, slices.Clone(t.Tags))
+		if t.LangKey == "" {
+			t.LangKey = data.BlockLangKeys{}.Of(name)
+		}
+		b.langKeys = append(b.langKeys, t.LangKey)
 		b.byName[name] = idx
 		for _, st := range t.States {
 			id := uint32(len(b.states)) //nolint:gosec // far below 2^32 states
@@ -269,6 +284,15 @@ func (b *Blocks) Name(id uint32) string {
 		return ""
 	}
 	return b.names[b.stateBlock[id]]
+}
+
+// LangKey is the key of the text clients name the block of a state by in their own language, or ""
+// for an unknown ID.
+func (b *Blocks) LangKey(id uint32) string {
+	if int(id) >= len(b.stateBlock) {
+		return ""
+	}
+	return b.langKeys[b.stateBlock[id]]
 }
 
 // States returns a state's property values. The map is shared: do not

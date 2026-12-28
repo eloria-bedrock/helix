@@ -7,6 +7,7 @@ import (
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/world/cube"
 
+	"github.com/helix-bedrock/helix-data/blockfamily"
 	"github.com/helix-bedrock/helix-data/blockname"
 	"github.com/helix-bedrock/helix-data/statename"
 )
@@ -44,7 +45,7 @@ import (
 //     holds things, not magma, soul sand or a fence; tall seagrass needs its other half, and the lower
 //     half a block whose top holds things under it. It goes 2 ticks later, not 1.
 //
-// Not ported: coral blocks' and fans' dying out of water and coral plants (one tick with both).
+// Coral dying out of water is in coral.go.
 // Small dripleaf is in dripleaf.go.
 
 // foliageRule is what a foliage block stands on.
@@ -60,6 +61,8 @@ const (
 	ruleDouble
 	ruleBed
 	ruleMushroom
+	// ruleLitter is leaf litter: a mushroom's hold, but it does not spread.
+	ruleLitter
 	ruleLily
 	rulePropagule
 	rulePickle
@@ -68,7 +71,28 @@ const (
 	ruleWallFan
 	ruleShelf
 	ruleSeagrass
+	ruleSpawn
+	ruleCoral
+	// ruleEyeblossom is a flower's soil; eyeblossom.go has what the time of day does.
+	ruleEyeblossom
 )
+
+// ticks reports whether a foliage block of this rule does something in a random tick.
+func (f foliageRule) ticks() bool {
+	return f == ruleEyeblossom || f == rulePropagule || f == ruleMushroom
+}
+
+// foliageTick is the random tick of the foliage that has one.
+func (t *Ticker) foliageTick(r *world.Region, pos cube.Pos, block uint32, s stateInfo) {
+	switch foliageRule(s.crop) {
+	case ruleEyeblossom:
+		t.turnEyeblossom(r, pos, block)
+	case rulePropagule:
+		t.propaguleTick(r, pos, s)
+	case ruleMushroom:
+		t.mushroomTick(r, pos, block)
+	}
+}
 
 // foliageRules are the foliage blocks by their rule.
 var foliageRules = map[string]foliageRule{
@@ -76,11 +100,13 @@ var foliageRules = map[string]foliageRule{
 	blockname.Allium: ruleSoil, blockname.AzureBluet: ruleSoil, blockname.RedTulip: ruleSoil,
 	blockname.OrangeTulip: ruleSoil, blockname.WhiteTulip: ruleSoil, blockname.PinkTulip: ruleSoil,
 	blockname.OxeyeDaisy: ruleSoil, blockname.Cornflower: ruleSoil, blockname.LilyOfTheValley: ruleSoil,
-	blockname.OpenEyeblossom: ruleSoil, blockname.ClosedEyeblossom: ruleSoil,
+	blockname.OpenEyeblossom: ruleEyeblossom, blockname.ClosedEyeblossom: ruleEyeblossom,
 	blockname.GoldenDandelion: ruleSoil, blockname.Torchflower: ruleSoil,
 	blockname.ShortGrass: ruleSoil, blockname.Fern: ruleSoil, blockname.Bush: ruleSoil,
 	blockname.RedShrub: ruleSoil, blockname.FireflyBush: ruleSoil,
 	blockname.CrimsonRoots: ruleNetherFlower, blockname.WarpedRoots: ruleNetherFlower,
+	blockname.NetherSprouts: ruleNetherFlower, blockname.CrimsonFungus: ruleNetherFlower, blockname.WarpedFungus: ruleNetherFlower,
+	blockname.FrogSpawn:     ruleSpawn,
 	blockname.WitherRose:    ruleWitherRose,
 	blockname.Deadbush:      ruleDeadBush,
 	blockname.ShortDryGrass: ruleDryGrass, blockname.TallDryGrass: ruleDryGrass,
@@ -88,7 +114,7 @@ var foliageRules = map[string]foliageRule{
 	blockname.Sunflower: ruleDouble, blockname.Lilac: ruleDouble, blockname.RoseBush: ruleDouble,
 	blockname.Peony: ruleDouble, blockname.TallGrass: ruleDouble, blockname.LargeFern: ruleDouble,
 	blockname.PitcherPlant: ruleDouble,
-	blockname.LeafLitter:   ruleMushroom, blockname.PinkPetals: ruleBed, blockname.Wildflowers: ruleBed,
+	blockname.LeafLitter:   ruleLitter, blockname.PinkPetals: ruleBed, blockname.Wildflowers: ruleBed,
 	blockname.BrownMushroom: ruleMushroom, blockname.RedMushroom: ruleMushroom,
 	blockname.Waterlily:         ruleLily,
 	blockname.MangrovePropagule: rulePropagule,
@@ -98,14 +124,27 @@ var foliageRules = map[string]foliageRule{
 	blockname.Seagrass:          ruleSeagrass,
 }
 
-// coralColours are the coral kinds, each with a fan, a wall fan and their dead forms.
-var coralColours = [...]string{"tube", "brain", "bubble", "fire", "horn"}
+// foliageRuleOf is the rule of the named block, false for a block that is no foliage.
+func foliageRuleOf(name string) (foliageRule, bool) {
+	switch {
+	case blockfamily.CoralFan.Has(name):
+		return ruleCoralFan, true
+	case blockfamily.CoralWallFan.Has(name):
+		return ruleWallFan, true
+	case blockfamily.Coral.Has(name):
+		return ruleCoral, true
+	}
+	rule, ok := foliageRules[name]
+	return rule, ok
+}
 
 // wallFanFace is the face a wall coral fan's coral_direction points to.
 var wallFanFace = [...]cube.Face{cube.FaceWest, cube.FaceEast, cube.FaceNorth, cube.FaceSouth}
 
 // shelfFace is the face a shelf mushroom's cardinal_direction points to.
-var shelfFace = map[string]cube.Face{"south": cube.FaceSouth, "west": cube.FaceWest, "north": cube.FaceNorth, "east": cube.FaceEast}
+var shelfFace = map[string]cube.Face{
+	statename.ValueSouth: cube.FaceSouth, statename.ValueWest: cube.FaceWest, statename.ValueNorth: cube.FaceNorth, statename.ValueEast: cube.FaceEast,
+}
 
 // The materials foliage rules read (BDS's MaterialType).
 const (
@@ -119,7 +158,9 @@ const (
 	seagrassBottom
 )
 
-var seagrassTypes = map[string]int8{"default": seagrassShort, "double_top": seagrassTop, "double_bot": seagrassBottom}
+var seagrassTypes = map[string]int8{
+	statename.ValueDefault: seagrassShort, statename.ValueDoubleTop: seagrassTop, statename.ValueDoubleBot: seagrassBottom,
+}
 
 // seagrassDelay is how many ticks after a neighbour changed seagrass that cannot stay goes.
 const seagrassDelay = 2
@@ -149,24 +190,16 @@ func (t *Ticker) newFoliageKit() *foliageKit {
 	names(k.nether, blockname.SoulSoil, blockname.WarpedNylium, blockname.CrimsonNylium)
 	names(k.wither, blockname.Netherrack, blockname.SoulSand)
 	names(k.dry, blockname.Sand, blockname.RedSand, blockname.SuspiciousSand)
-	for _, c := range [...]string{"white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
-		"light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"} {
-		names(k.terracotta, "minecraft:"+c+"_terracotta")
-	}
 	k.hardenedClay, _ = b.Block(blockname.HardenedClay)
 	k.clay, _ = b.Block(blockname.Clay)
 	k.pot, _ = b.Block(blockname.DecoratedPot)
 	k.leaves, _ = b.Block(blockname.MangroveLeaves)
 	k.water, _ = b.Block(blockname.Water)
-	rules := maps.Clone(foliageRules)
-	for _, c := range coralColours {
-		for _, dead := range [...]string{"", "dead_"} {
-			rules["minecraft:"+dead+c+"_coral_fan"] = ruleCoralFan
-			rules["minecraft:"+dead+c+"_coral_wall_fan"] = ruleWallFan
-		}
-	}
 	for id := range uint32(len(t.info)) { //nolint:gosec // the registry's block count fits uint32
-		rule, ok := rules[b.Name(id)]
+		if name := b.Name(id); blockfamily.Terracotta.Has(name) && !blockfamily.GlazedTerracotta.Has(name) {
+			k.terracotta[id] = true
+		}
+		rule, ok := foliageRuleOf(b.Name(id))
 		if !ok {
 			continue
 		}
@@ -177,6 +210,9 @@ func (t *Ticker) newFoliageKit() *foliageKit {
 		if rule == ruleSeagrass {
 			v, _ := b.States(id)[statename.SeaGrassType].(string)
 			upper = seagrassTypes[v]
+		}
+		if rule == rulePropagule {
+			upper = t.newPropagule(id)
 		}
 		t.info[id].kind, t.info[id].crop, t.info[id].facing = kindFoliage, uint8(rule), upper
 		if rule == ruleDouble && upper == 0 {
@@ -199,7 +235,8 @@ func (t *Ticker) foliageSurvives(r *world.Region, pos cube.Pos, block, below uin
 	case ruleWitherRose:
 		return soils[below] || k.wither[below]
 	case ruleDeadBush:
-		return soils[below] || t.hasTag(below, tagSand) || below == k.hardenedClay || k.terracotta[below]
+		// The dirt blocks but farmland, as sugar cane.
+		return soils[below] && t.state(below).kind != kindFarmland || t.hasTag(below, tagSand) || below == k.hardenedClay || k.terracotta[below]
 	case ruleDryGrass:
 		return k.dry[below] || below == k.hardenedClay || k.terracotta[below] || soils[below]
 	case ruleAzalea:
@@ -222,18 +259,22 @@ func (t *Ticker) foliageSurvives(r *world.Region, pos cube.Pos, block, below uin
 			}
 		}
 		return t.hasTag(below, tagDirt)
-	case ruleMushroom:
+	case ruleMushroom, ruleLitter:
 		return !t.liquidAt(r, pos) && t.topHolds(below)
 	case ruleLily:
 		return t.waterSourceAt(r, pos.Side(cube.FaceDown)) || t.blocks.Properties(below).Material == materialIce
+	case ruleSpawn:
+		return t.waterSourceAt(r, pos.Side(cube.FaceDown))
 	case rulePropagule:
-		if v, _ := t.blocks.States(block)[statename.Hanging].(uint8); v != 0 {
+		if s.facing == propaguleHanging {
 			above, ok := r.Block(pos.Side(cube.FaceUp), 0)
 			return !ok || t.blocks.Name(above) == t.blocks.Name(k.leaves)
 		}
 		return soils[below] || below == k.clay
 	case rulePickle:
 		return below == k.pot || t.topHolds(below)
+	case ruleCoral:
+		return t.state(below).kind != kindFarmland && t.topHolds(below)
 	case ruleCoralFan:
 		return t.topHolds(below)
 	case ruleWallFan:
@@ -285,10 +326,61 @@ func (t *Ticker) isSeagrass(block uint32, half int8) bool {
 
 // foliageDelay is how long after a neighbour changed a plant that cannot stay goes.
 func foliageDelay(s stateInfo) int32 {
-	if s.kind == kindFoliage && foliageRule(s.crop) == ruleSeagrass {
-		return seagrassDelay
+	if s.kind == kindFoliage {
+		switch foliageRule(s.crop) {
+		case ruleSeagrass:
+			return seagrassDelay
+		case ruleCoral:
+			return coralPlantDelay
+		}
 	}
 	return surviveDelay
+}
+
+// IsDoublePlant reports whether block is a half of a flower, grass or fern two blocks high. Safe
+// from any goroutine.
+func (t *Ticker) IsDoublePlant(block uint32) bool {
+	s := t.state(block)
+	return s.kind == kindFoliage && foliageRule(s.crop) == ruleDouble
+}
+
+// SetHalf sets a half of a double plant without its other half, which a lower one set the usual way
+// brings along. Runs: owner of the chunk.
+func (t *Ticker) SetHalf(r *world.Region, pos cube.Pos, half uint32) { t.quietSet(r, pos, half) }
+
+// KeepsWater reports whether block is a live plant of the water: kelp, seagrass, a sea pickle or a
+// coral fan that is not dead. Set by a command, it brings its own water source, and set without a
+// hold it breaks by itself, leaving that water. Measured on BDS. Safe from any goroutine.
+func (t *Ticker) KeepsWater(block uint32) bool {
+	s := t.state(block)
+	switch {
+	case s.kind == kindKelp:
+		return true
+	case s.kind != kindFoliage:
+		return false
+	}
+	switch foliageRule(s.crop) {
+	case ruleSeagrass:
+		return true
+	case rulePickle:
+		return t.pickleKit.of[block][1] == 0
+	case ruleCoralFan, ruleWallFan:
+		return t.seabedKit.live[block]
+	}
+	return false
+}
+
+// waterPlantPlaced has a plant of the water that was just set look for its hold, one tick later
+// (seagrass two), when what holds it may have been set as well.
+func (t *Ticker) waterPlantPlaced(r *world.Region, pos cube.Pos) {
+	now, ok := r.Block(pos, 0)
+	if !ok || !t.KeepsWater(now) {
+		return
+	}
+	s := t.state(now)
+	if s.kind == kindKelp && !t.kelpSurvives(r, pos) || s.kind == kindFoliage && !t.plantSurvives(r, pos, s) {
+		r.ScheduleTick(pos, now, foliageDelay(s), 0)
+	}
 }
 
 // liquidAt reports whether water or lava is in the block at pos.
@@ -390,4 +482,59 @@ func (t *Ticker) doublePlantPlaced(r *world.Region, pos cube.Pos, block uint32) 
 func (t *Ticker) DoublePlantUpper(block uint32) bool {
 	s := t.state(block)
 	return s.kind == kindFoliage && foliageRule(s.crop) == ruleDouble && s.facing == 1
+}
+
+// Mushrooms spreading, matching BDS 1.26.70 (read in the code): in 1 of 25 random ticks, unless 5 of
+// the kind (itself among them) stand within 4 blocks on x and z and 1 on y, a spore takes 5 steps of up
+// to 1 block on every axis. It goes on only from a place where it could stand, and grows at the last.
+const (
+	mushroomOdds    = 25
+	mushroomCrowd   = 5
+	mushroomReach   = 4
+	mushroomReachY  = 1
+	mushroomWanders = 4
+)
+
+// mushroomTick is a mushroom's random tick.
+func (t *Ticker) mushroomTick(r *world.Region, pos cube.Pos, block uint32) {
+	rng := t.rng(r)
+	if rng.IntN(mushroomOdds) != 0 {
+		return
+	}
+	near := 0
+	for dx := -mushroomReach; dx <= mushroomReach; dx++ {
+		for dz := -mushroomReach; dz <= mushroomReach; dz++ {
+			for dy := -mushroomReachY; dy <= mushroomReachY; dy++ {
+				if b, ok := r.Block(pos.Add(cube.Pos{dx, dy, dz}), 0); ok && b == block {
+					if near++; near >= mushroomCrowd {
+						return
+					}
+				}
+			}
+		}
+	}
+	from := pos
+	for range mushroomWanders {
+		if at := t.sporeStep(r, from); t.mushroomFits(r, at, block) {
+			from = at
+		}
+	}
+	if at := t.sporeStep(r, from); t.mushroomFits(r, at, block) {
+		t.change(r, Spread, pos, at, block)
+	}
+}
+
+// sporeStep is a place at most one block from from on every axis; its own height is likeliest.
+func (t *Ticker) sporeStep(r *world.Region, from cube.Pos) cube.Pos {
+	rng := t.rng(r)
+	dx := rng.IntN(3) - 1
+	dy := rng.IntN(2) - rng.IntN(2)
+	return from.Add(cube.Pos{dx, dy, rng.IntN(3) - 1})
+}
+
+// mushroomFits reports whether at is air the mushroom block can stand in.
+func (t *Ticker) mushroomFits(r *world.Region, at cube.Pos, block uint32) bool {
+	b, ok := r.Block(at, 0)
+	below, loaded := r.Block(at.Side(cube.FaceDown), 0)
+	return ok && loaded && b == t.blocks.Air() && t.foliageSurvives(r, at, block, below, t.state(block))
 }

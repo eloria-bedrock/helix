@@ -8,6 +8,8 @@
 // items, biomes, entity types) cannot change after that; the numbers BDS
 // keeps per block state can, through [Blocks.UpdateProperties], and so can
 // the creative inventory and recipes, through [Live.Update].
+//
+// API: advanced (the registries follow Minecraft versions).
 package registry
 
 import (
@@ -62,8 +64,9 @@ type Properties struct {
 	Shifted *ShiftedBoxes
 	// Selection is the state's selection (outline) boxes inside its block, for a block with
 	// no collision box: what a player's look meets and the client outlines (item frames,
-	// signs, banners, buttons, levers, torches...; selection.go). Nil where none is known
-	// or the collision boxes are the shape. Shared between states: never change the slice.
+	// signs, banners, buttons, levers, torches...; selection.go), and the outline of a block
+	// with RayOutline (fences, walls; selection.go). Nil where none is known or the collision
+	// boxes are the shape. Shared between states: never change the slice.
 	Selection []Box
 	// SelectionRule is how Selection is placed in the world: at the block (most), left at
 	// the origin (fire's BDS quirk), or worked out from the neighbours (a vine with no side).
@@ -83,6 +86,14 @@ type Properties struct {
 	PushesOut bool
 	// Stairs is BDS's flag for stairs, which push them out more slowly.
 	Stairs bool
+	// RayFromEnd is set for a block whose own BDS clip tests a ray against each of its
+	// boxes and keeps the hit farthest from the ray's end, so a hit exactly at the end
+	// never counts (stairs, hoppers). Other blocks keep the nearest hit.
+	RayFromEnd bool
+	// RayOutline is set for a block whose own BDS clip tests every ray, whatever shape it
+	// asks for, against one outline box, Selection, in place of its collision boxes (fences,
+	// walls). A block with no collision box is still passed through.
+	RayOutline bool
 	// HalfSlab is BDS's half slab flag (its slab block sets it for single slabs only).
 	// It stops full sunlight in a column like a block that dampens light.
 	HalfSlab bool
@@ -145,15 +156,15 @@ const (
 )
 
 // liquidReaction is the reaction helix-data names name.
-func liquidReaction(name string) (LiquidReaction, bool) {
+func liquidReaction(name data.LiquidReaction) (LiquidReaction, bool) {
 	switch name {
-	case "broken":
+	case data.ReactionBroken:
 		return LiquidBroken, true
-	case "popped":
+	case data.ReactionPopped:
 		return LiquidPopped, true
-	case "blocking":
+	case data.ReactionBlocking:
 		return LiquidBlocking, true
-	case "no_reaction":
+	case data.ReactionNone:
 		return LiquidNoReaction, true
 	}
 	return 0, false
@@ -190,6 +201,9 @@ type BlockType struct {
 	// have built in, in StartGame: components, states, geometry. BDS
 	// sends one for each data-driven vanilla block; nil for the others.
 	Definition map[string]any
+	// LangKey is the key of the text clients name the block by in their own language, such as
+	// "tile.log.oak.name". Empty takes the one that follows from Name.
+	LangKey string
 }
 
 // ErrFrozen is returned by Setup calls after Freeze.
@@ -241,6 +255,10 @@ type setupState struct {
 
 	voxelShapes *packet.VoxelShapes
 	jigsaw      *packet.JigsawStructureData
+	// cameras, aimAssist and splines are the camera packets, all three set or none.
+	cameras   *packet.CameraPresets
+	aimAssist *packet.CameraAimAssistPresets
+	splines   *packet.CameraSpline
 
 	// vanillaOwner is the owner of the Setup NewSetup returned: changes by
 	// anyone else make the registry differ from BDS's packets.

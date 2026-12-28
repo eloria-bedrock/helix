@@ -1,6 +1,8 @@
 // Package crafting holds the recipes a player crafts with and BDS 1.26.60's rule
 // for whether a crafting grid fits one. It knows nothing of players: the player
 // package checks requests and moves items.
+//
+// API: advanced (the recipe rules follow Minecraft versions).
 package crafting
 
 import (
@@ -93,6 +95,9 @@ type Recipe struct {
 	Mirrored bool
 	Input    []Ingredient
 	Output   []protocol.ItemStack
+	// KeepsData says the result takes over the data of the item it is made from: what a
+	// dyed shulker box or bundle holds, and its name.
+	KeepsData bool
 }
 
 // Large reports whether the recipe does not fit the player's own small grid, by
@@ -191,19 +196,36 @@ type Table struct {
 	smelt, smeltTags map[string]map[string][]*Recipe
 	// brewing is the brewing stand's recipes, indexed on first use.
 	brewing atomic.Pointer[brewing]
+	// unlocks says how recipes are unlocked, built on first use.
+	unlocks atomic.Pointer[Unlocks]
 	// made is the crafting table's recipes by the network ID of their first output, in
 	// packet order (shaped, then shapeless).
 	made map[int32][]*Recipe
 }
 
-// smeltBlocks are the blocks whose recipes take one item, looked up by that item.
-var smeltBlocks = map[string]bool{"furnace": true, "blast_furnace": true, "smoker": true, "campfire": true, "soul_campfire": true}
+// The blocks that cook, by the tags of their recipes.
+const (
+	// BlockFurnace is the furnace.
+	BlockFurnace = "furnace"
+	// BlockBlastFurnace is the blast furnace.
+	BlockBlastFurnace = "blast_furnace"
+	// BlockSmoker is the smoker.
+	BlockSmoker = "smoker"
+	// BlockCampfire is the campfire.
+	BlockCampfire = "campfire"
+	// BlockSoulCampfire is the soul campfire.
+	BlockSoulCampfire = "soul_campfire"
+)
 
-// NewTable reads the shaped and shapeless recipes of a packet. The rest of the packet
+// smeltBlocks are the blocks whose recipes take one item, looked up by that item.
+var smeltBlocks = map[string]bool{BlockFurnace: true, BlockBlastFurnace: true, BlockSmoker: true, BlockCampfire: true, BlockSoulCampfire: true}
+
+// NewTable reads the shaped and shapeless recipes of a packet, those that keep an item's
+// data included. The rest of the packet
 // is what other screens or special rules use, so it is not in the table.
 func NewTable(pk *packet.CraftingData) *Table {
 	t := &Table{
-		source: pk, recipes: make(map[uint32]*Recipe, len(pk.ShapedRecipes)+len(pk.ShapelessRecipes)),
+		source: pk, recipes: make(map[uint32]*Recipe, len(pk.ShapedRecipes)+len(pk.ShapelessRecipes)+len(pk.UserDataShapelessRecipes)),
 		smithing: make(map[uint32]*SmithingRecipe, len(pk.SmithingTransformRecipes)),
 		special:  make(map[uint32]uuid.UUID, len(pk.MultiRecipes)),
 		made:     make(map[int32][]*Recipe),
@@ -230,6 +252,12 @@ func NewTable(pk *packet.CraftingData) *Table {
 			Input: ingredients(r.Input), Output: r.Output,
 		}
 		t.addMade(t.recipes[r.RecipeNetworkID])
+	}
+	for _, r := range pk.UserDataShapelessRecipes {
+		t.recipes[r.RecipeNetworkID] = &Recipe{
+			ID: r.RecipeID, NetworkID: r.RecipeNetworkID, Block: r.Block,
+			Input: ingredients(r.Input), Output: r.Output, KeepsData: true,
+		}
 	}
 	for _, r := range pk.ShapelessRecipes {
 		rec := &Recipe{
@@ -341,10 +369,33 @@ func (t *Table) Special(id uint32) (uuid.UUID, bool) {
 	return u, ok
 }
 
+// FindSpecial returns the UUID of the special recipe fits accepts, the lowest network ID if it
+// accepts several.
+func (t *Table) FindSpecial(fits func(uuid.UUID) bool) (uuid.UUID, bool) {
+	var found uuid.UUID
+	at, ok := uint32(0), false
+	for id, u := range t.special {
+		if (!ok || id < at) && fits(u) {
+			found, at, ok = u, id, true
+		}
+	}
+	return found, ok
+}
+
 // Recipe returns the recipe with a network ID.
 func (t *Table) Recipe(id uint32) (*Recipe, bool) {
 	r, ok := t.recipes[id]
 	return r, ok
+}
+
+// Has reports whether a shaped or shapeless recipe has an ID. It walks them all.
+func (t *Table) Has(id string) bool {
+	for _, r := range t.recipes {
+		if r.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // Find returns the recipe for block that fits the grid, the lowest network ID if several do,

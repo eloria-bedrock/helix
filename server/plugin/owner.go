@@ -3,6 +3,8 @@
 // whether the plugin is on, counts its panics and measures the time its code takes. The plugin
 // system itself is in package helix; this package only holds what every part of the engine
 // that calls plugin code shares.
+//
+// API: stable
 package plugin
 
 import (
@@ -14,6 +16,30 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/helix-bedrock/helix-data/identifier"
+)
+
+// The owners that are no plugins.
+const (
+	// OwnerVanilla owns what the game itself brings.
+	OwnerVanilla = identifier.Namespace
+	// OwnerServer owns what the server's own Setup adds.
+	OwnerServer = "server"
+)
+
+// The kinds of code a plugin's panic is logged with (Owner.Panicked).
+const (
+	// WhatChange is a change to the registry.
+	WhatChange = "change"
+	// WhatTask is a task of the scheduler.
+	WhatTask = "task"
+	// WhatSetup is the plugin's Setup.
+	WhatSetup = "Setup"
+	// WhatEnable is the plugin's Enable.
+	WhatEnable = "Enable"
+	// WhatDisable is the plugin's Disable.
+	WhatDisable = "Disable"
 )
 
 // Owner is one plugin as the engine sees it. Safe from any goroutine.
@@ -76,7 +102,7 @@ type Owners struct {
 
 	mu      sync.Mutex
 	byName  map[string]*Owner
-	changed []func()
+	changed []*func()
 	onPanic atomic.Pointer[func(o *Owner)]
 }
 
@@ -122,16 +148,22 @@ func (s *Owners) SetEnabled(name string, on bool) {
 	fns := slices.Clone(s.changed)
 	s.mu.Unlock()
 	for _, fn := range fns {
-		fn()
+		(*fn)()
 	}
 }
 
 // OnChange adds fn, called after an Owner is turned on or off. It may be called by more than
-// one goroutine at once.
-func (s *Owners) OnChange(fn func()) {
+// one goroutine at once. What it returns takes fn away again.
+func (s *Owners) OnChange(fn func()) (remove func()) {
 	s.mu.Lock()
-	s.changed = append(s.changed, fn)
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	h := &fn
+	s.changed = append(s.changed, h)
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.changed = slices.DeleteFunc(s.changed, func(o *func()) bool { return o == h })
+	}
 }
 
 // OnPanic sets what is told of every recovered panic, after it was logged and counted. It is

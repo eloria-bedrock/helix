@@ -4,37 +4,42 @@
 // The oxidation roll is BDS's (read in 1.21.3): a random tick draws two numbers; the first
 // must be under 0.06826667. Unwaxed copper within four blocks (taxicab, not the block itself)
 // that is less oxidized stops it; the rest counts as the same stage or more oxidized. The
-// second number must be under ((more+1)/(more+same+1)) squared, times 0.75 when nothing
-// near is more oxidized.
+// second number must be under the block's [Info.Chance].
+//
+// API: advanced (block behaviour follows Minecraft versions).
 package copper
 
 import (
 	"math/rand/v2"
 	"strings"
 
+	"github.com/helix-bedrock/helix-data/identifier"
 	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/world/cube"
 )
 
-// The parts of a copper block's name.
+// The parts of a copper block's name, after the namespace.
 const (
-	namespace  = "minecraft:"
-	waxedPart  = "waxed_"
-	blockName  = "copper_block" // the fresh full block; its other stages are "copper"
-	blockOther = "copper"
+	waxedPart = "waxed_"
+	// exposedPart, weatheredPart and oxidizedPart are the starts of the aged stages' names.
+	exposedPart   = "exposed_"
+	weatheredPart = "weathered_"
+	oxidizedPart  = "oxidized_"
+	blockName     = "copper_block" // the fresh full block; its other stages are "copper"
+	blockOther    = "copper"
 	// LastStage is fully oxidized.
 	LastStage = 3
 )
 
 // stages are the name prefixes of stages 1 to 3.
-var stages = [...]string{"exposed_", "weathered_", "oxidized_"}
+var stages = [...]string{exposedPart, weatheredPart, oxidizedPart}
 
 // The oxidation roll.
 const (
 	tickChance  = 0.06826667
 	scanReach   = 4
-	aloneFactor = 0.75
+	freshFactor = 0.75
 )
 
 // Info is what kind of copper a block is.
@@ -43,6 +48,17 @@ type Info struct {
 	Family string
 	Stage  int8
 	Waxed  bool
+}
+
+// Chance is how likely a roll that got through takes the block one stage on, with same copper
+// blocks near it at its stage and more further on: the share of older ones, itself among them,
+// squared, and three quarters of that for copper that has not aged at all.
+func (i Info) Chance(same, more int) float32 {
+	share := float32(more+1) / float32(more+same+1)
+	if i.Stage == 0 {
+		return share * share * freshFactor
+	}
+	return share * share
 }
 
 // Table knows every block state's copper kind. It does not change once built.
@@ -72,7 +88,7 @@ func NewTable(blocks *registry.Blocks) *Table {
 
 // parse splits a block's name; ok is false for a block that is no ageing copper.
 func (t *Table) parse(name string) (Info, bool) {
-	base, ok := strings.CutPrefix(name, namespace)
+	base, ok := strings.CutPrefix(name, identifier.Prefix)
 	if !ok {
 		return Info{}, false
 	}
@@ -88,7 +104,7 @@ func (t *Table) parse(name string) (Info, bool) {
 		base = blockOther
 	}
 	in.Family = base
-	if _, ok := t.blocks.Block(namespace + stages[LastStage-1] + base); !ok {
+	if _, ok := t.blocks.Block(identifier.Prefix + stages[LastStage-1] + base); !ok {
 		return Info{}, false
 	}
 	// The name must be the one this kind really has: "minecraft:copper" is no block.
@@ -107,7 +123,7 @@ func (t *Table) Name(in Info) string {
 	if in.Waxed {
 		base = waxedPart + base
 	}
-	return namespace + base
+	return identifier.Prefix + base
 }
 
 // Of is the copper kind of a block state.
@@ -184,12 +200,7 @@ func (k *Ticker) RandomTick(r *world.Region, pos cube.Pos, block uint32, layer u
 			}
 		}
 	}
-	chance := float32(more+1) / float32(more+same+1)
-	chance *= chance
-	if more == 0 {
-		chance *= aloneFactor
-	}
-	if second < chance {
+	if second < in.Chance(same, more) {
 		in.Stage++
 		k.change(r, pos, block, in)
 	}
@@ -201,3 +212,15 @@ func abs(v int) int {
 	}
 	return v
 }
+
+// Next is the ticker this one hands every call it does not take to.
+func (k *Ticker) Next() world.BlockTicker { return k.BlockTicker }
+
+// PassesNeighbour reports true: this ticker has no NeighbourChanged of its own.
+func (*Ticker) PassesNeighbour(uint32, uint8) bool { return true }
+
+// PassesPlaced reports true: this ticker has no Placed of its own.
+func (*Ticker) PassesPlaced(uint32, uint8) bool { return true }
+
+// PassesQueued implements world.ChainLink: copper has no queued tick.
+func (*Ticker) PassesQueued(uint32) bool { return true }

@@ -1,7 +1,7 @@
 package world
 
 import (
-	"container/heap"
+	"cmp"
 	"errors"
 	"slices"
 	"sync/atomic"
@@ -74,7 +74,7 @@ type SprintResult struct {
 	Took time.Duration
 	// Complete is false when the sprint was ended before every part ran all its ticks: by
 	// StopSprint, by another sprint taking its place, by the scheduler closing, or by
-	// sprintTimeout.
+	// its timeout (SetSprintTimeout).
 	Complete bool
 	// Frozen is whether the world went back to frozen (true) or to running.
 	Frozen bool
@@ -110,11 +110,13 @@ const (
 	// sprintPoll is how often a sprint checks whether every part has run all its ticks; the
 	// measured time is at most this much too long.
 	sprintPoll = 200 * time.Microsecond
-	// sprintTimeout ends a sprint whose parts did not finish: a region that never ticks
-	// again (its dimension closed) must not hold the world in a sprint for ever.
-	sprintTimeout = 2 * time.Minute
+	// DefaultSprintTimeout is what Scheduler.SetSprintTimeout starts at.
+	DefaultSprintTimeout = 2 * time.Minute
 	// MaxTickRun is the most ticks one Step or Sprint call takes.
 	MaxTickRun = 1_000_000
+	// maxTickDrift is how many ticks a part may be off the world's tick before it jumps to it
+	// (Scheduler.Advance).
+	maxTickDrift = 5
 )
 
 // The errors of the tick state calls.
@@ -133,6 +135,8 @@ type sprintRun struct {
 	target, n int64
 	// began is when the sprint was asked for.
 	began time.Time
+	// timeout is how long the sprint may take.
+	timeout time.Duration
 	// frozen is whether the world goes back to frozen (true) or running.
 	frozen bool
 	// done is told the result, nil for none.
@@ -159,13 +163,18 @@ func (c *tickClock) now(t time.Time) int64 {
 	return c.tick + max(n, 0)
 }
 
-// Register adds g to the parts a sprint waits for, at the world's tick now. Regions are
-// registered by their dimension; a server registers its global loop's gate. Safe from any
-// goroutine.
+// Register adds g to the parts a sprint waits for, at the world's tick now; during a sprint at
+// the tick its furthest part reached, from where g runs the rest. Regions are registered by
+// their dimension; a server registers its global loop's gate. Safe from any goroutine.
 func (s *Scheduler) Register(g *SimGate) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	g.tick.Store(s.CurrentTick())
+	tick := s.CurrentTick()
+	if s.sprint != nil {
+		// Not at the sprint's end: ended early, the world would go on from there.
+		tick = s.reached()
+	}
+	g.tick.Store(tick)
 	s.gates = append(s.gates, g)
 }
 
@@ -185,34 +194,51 @@ func (s *Scheduler) Unregister(g *SimGate) {
 
 // Advance is asked by a simulating part once per tick of its own: run says whether the part
 // simulates this tick, and tick is the world tick it simulates (or stands at, when not).
-// While the world runs normally that is always true, at the world's tick. While frozen it is
-// false; during a step or sprint it is true until the part has run every tick released,
-// each call counting one. Runs: the part's owner; allocates nothing.
+// While the world runs normally that is always true, at the tick after the part's last one: a
+// part whose turn comes a little late or early must neither run a tick twice nor leave one
+// out, which stops redstone clocks. BDS counts its ticks the same way. Only a part more than
+// maxTickDrift ticks off jumps to the world's tick. While frozen it is false; during a step or
+// sprint it is true until the part has run every tick released, each call counting one.
+// Runs: the part's owner; allocates nothing.
 func (s *Scheduler) Advance(g *SimGate) (tick int64, run bool) {
-	c := s.clock.Load()
+	for {
+		c, last := s.clock.Load(), g.tick.Load()
+		tick, run = s.advanceOn(c, g)
+		if !run || s.clock.Load() == c {
+			return tick, run
+		}
+		// The clock was changed meanwhile, and whoever changed it may have missed this tick
+		// (halt): a freeze would then have one part a tick ahead of the world. Ask again, from
+		// where the part was, or from the world's tick when it had jumped back to that.
+		g.tick.Store(min(last, tick))
+	}
+}
+
+// advanceOn is Advance by the clock c.
+func (s *Scheduler) advanceOn(c *tickClock, g *SimGate) (tick int64, run bool) {
 	now := c.now(time.Now())
 	if !c.gated {
-		g.tick.Store(now)
-		return now, true
+		next := g.tick.Load() + 1
+		if off := now - next; off > maxTickDrift || off < -maxTickDrift {
+			next = now
+		}
+		g.tick.Store(next)
+		return next, true
 	}
 	last := max(g.tick.Load(), c.floor)
 	if last >= now {
+		g.tick.Store(last)
 		return last, false
 	}
 	g.tick.Store(last + 1)
 	return last + 1, true
 }
 
-// TickOf is the world tick the part of g is at: the world's tick while it runs normally,
-// else the last tick the part simulated, which during a step or sprint may be behind the
-// world's. Safe from any goroutine.
+// TickOf is the world tick the part of g is at: the last one it simulated, the same for the
+// whole of one of its ticks. It may be a few ticks off the world's (maxTickDrift), and further
+// behind during a step or sprint. Safe from any goroutine.
 func (s *Scheduler) TickOf(g *SimGate) int64 {
-	c := s.clock.Load()
-	now := c.now(time.Now())
-	if !c.gated {
-		return now
-	}
-	return min(max(g.tick.Load(), c.floor), now)
+	return max(g.tick.Load(), s.clock.Load().floor)
 }
 
 // Pace is the tick length regions are scheduled by right now: TickLength, or next to nothing
@@ -281,10 +307,11 @@ func (s *Scheduler) Freeze() bool {
 		return changed
 	}
 	c := s.clock.Load()
-	now := c.now(time.Now())
-	if c.gated && now >= c.tick+c.limit {
+	if c.gated && c.now(time.Now()) >= c.tick+c.limit {
 		return false
 	}
+	// Not behind a part that is a tick ahead: it would miss the first tick of a step.
+	now := s.halt()
 	floor := now
 	if c.gated {
 		// A step cut short: parts still behind keep the ticks already released.
@@ -292,6 +319,21 @@ func (s *Scheduler) Freeze() bool {
 	}
 	s.clock.Store(&tickClock{tick: now, start: time.Now(), length: c.length, gated: true, floor: floor})
 	return !c.gated
+}
+
+// halt stops every part where it is and returns the world tick to go on from: the clock's now,
+// or the furthest part's when that is ahead. No part starts a tick beyond it: the parts are
+// stopped first and looked at then, and a part that took a tick while they were stopped gives
+// it back (Advance). The caller stores the clock that follows. Under s.mu.
+func (s *Scheduler) halt() int64 {
+	c, t := s.clock.Load(), time.Now()
+	now := c.now(t)
+	floor := now
+	if c.gated {
+		floor = c.floor
+	}
+	s.clock.Store(&tickClock{tick: now, start: t, length: c.length, gated: true, floor: floor})
+	return max(now, s.reached())
 }
 
 // Unfreeze lets the simulation run again from the world's tick now, ending a step, and
@@ -333,6 +375,10 @@ func (s *Scheduler) Step(n int64) error {
 	t := time.Now()
 	now := c.now(t)
 	left := c.tick + c.limit - now
+	if left <= 0 {
+		// A part that was just starting a tick when the world froze may be past the clock.
+		now, left = max(now, s.reached()), 0
+	}
 	start := t.Add(-c.length)
 	if left > 0 {
 		// Still stepping: the next tick stays due when it was.
@@ -348,27 +394,30 @@ func (s *Scheduler) StopStep() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c := s.clock.Load()
-	now := c.now(time.Now())
-	if s.sprint != nil || !c.gated || now >= c.tick+c.limit {
+	if s.sprint != nil || !c.gated || c.now(time.Now()) >= c.tick+c.limit {
 		return false
 	}
+	now := s.halt()
 	s.clock.Store(&tickClock{tick: now, start: time.Now(), length: c.length, gated: true, floor: c.floor})
 	return true
 }
 
-// reached is the world tick the furthest registered part has simulated, between the clock's
-// floor and its tick now; the clock's tick with no parts. Under s.mu.
+// reached is the world tick the furthest registered part has simulated, not below the clock's
+// floor, nor below its tick now while the world runs normally; the clock's tick with no parts.
+// A part far ahead of the clock, which was set back, does not count. Under s.mu.
 func (s *Scheduler) reached() int64 {
 	c := s.clock.Load()
 	now := c.now(time.Now())
-	if len(s.gates) == 0 || !c.gated {
-		return now
+	at := now
+	if c.gated && len(s.gates) > 0 {
+		at = c.floor
 	}
-	at := c.floor
 	for _, g := range s.gates {
-		at = max(at, g.tick.Load())
+		if tick := g.tick.Load(); tick <= now+maxTickDrift {
+			at = max(at, tick)
+		}
 	}
-	return min(at, now)
+	return at
 }
 
 // Sprint runs n ticks of the world as fast as its parts can, whether it was frozen or
@@ -391,27 +440,38 @@ func (s *Scheduler) Sprint(n int64, done func(SprintResult)) error {
 	c := s.clock.Load()
 	t := time.Now()
 	// Parts behind the furthest one skip to it, so each runs exactly n from here.
-	from, frozen := s.reached(), c.gated
+	from, frozen := s.sprintStart(), c.gated
 	if old := s.sprint; old != nil {
 		frozen = old.frozen
 		old.stop()
 	}
-	run := &sprintRun{target: from + n, n: n, began: t, frozen: frozen, done: done, end: make(chan struct{})}
+	run := &sprintRun{target: from + n, n: n, began: t, timeout: cmp.Or(s.sprintTimeout, DefaultSprintTimeout), frozen: frozen, done: done, end: make(chan struct{})}
 	s.sprint = run
 	s.clock.Store(&tickClock{tick: from + n, start: t, length: c.length, gated: true, floor: from})
 	s.sprinting.Store(true)
 	// Regions waiting for their next tick at the old pace are due now.
-	for _, r := range s.queue {
-		r.next = t
-	}
-	heap.Init(&s.queue)
+	s.workers.hurry(s, t)
 	s.sprintWG.Add(1)
 	go s.watchSprint(run)
-	select {
-	case s.wake <- struct{}{}:
-	default:
-	}
 	return nil
+}
+
+// sprintStart is the world tick a sprint starts from: the one the furthest part reached. A
+// running world is stopped there first (halt). Under s.mu.
+func (s *Scheduler) sprintStart() int64 {
+	if s.clock.Load().gated {
+		return s.reached()
+	}
+	return s.halt()
+}
+
+// SetSprintTimeout changes how long the sprints started from now on may take before they are ended
+// early: a region that never ticks again (its dimension closed) must not hold the world in a sprint
+// for ever. 0 is DefaultSprintTimeout. Safe from any goroutine.
+func (s *Scheduler) SetSprintTimeout(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sprintTimeout = d
 }
 
 // StopSprint ends the sprint early: the world goes back to what it was, at the tick the
@@ -445,7 +505,7 @@ func (s *Scheduler) watchSprint(run *sprintRun) {
 			s.mu.Unlock()
 			if left <= 0 {
 				complete, waiting = true, false
-			} else if t.Sub(run.began) > sprintTimeout {
+			} else if t.Sub(run.began) > run.timeout {
 				waiting = false
 			}
 		}

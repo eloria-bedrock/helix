@@ -5,14 +5,14 @@ import (
 	"math/rand/v2"
 
 	"github.com/go-gl/mathgl/mgl32"
+	"github.com/helix-bedrock/helix-data/blockname"
+	"github.com/helix-bedrock/helix-data/statename"
+	"github.com/helix-bedrock/helix/block/attach"
 	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/world/mcdb"
-
-	"github.com/helix-bedrock/helix-data/blockname"
-	"github.com/helix-bedrock/helix-data/statename"
 )
 
 // Magma melting what sits on it, matching BDS 1.26.70:
@@ -49,20 +49,25 @@ const (
 	heatWater
 	heatIce
 	heatSnow
+	// heatSnowBlock is a full snow block, which does not melt and keeps the layers under it.
+	heatSnowBlock
 	heatIcicle
 )
 
 // heatOf reads one state.
 func heatOf(blocks *registry.Blocks, id uint32) heat {
+	if attach.IsWater(blocks, id) {
+		return heatWater
+	}
 	switch blocks.Name(id) {
 	case blockname.Magma:
 		return heatMagma
-	case blockname.Water, blockname.FlowingWater:
-		return heatWater
 	case blockname.Ice:
 		return heatIce
 	case blockname.SnowLayer:
 		return heatSnow
+	case blockname.Snow:
+		return heatSnowBlock
 	case blockname.Icicle:
 		return heatIcicle
 	}
@@ -85,7 +90,7 @@ func (t *Ticker) magmaNeighbour(r *world.Region, pos, from cube.Pos, block uint3
 	if from == pos.Side(cube.FaceUp) && t.blocks.Properties(nb).Material == materialWater {
 		return
 	}
-	if h == heatNone || h == heatMagma {
+	if h == heatNone || h == heatMagma || h == heatSnowBlock {
 		return
 	}
 	t.queueMagma(r, pos, block)
@@ -99,8 +104,8 @@ func (t *Ticker) queueMagma(r *world.Region, pos cube.Pos, block uint32) {
 	r.ScheduleTick(pos, block, magmaDelay+rand.Int32N(magmaSpread), 0) //nolint:gosec // gameplay delay, not a secret
 }
 
-// tickMagma is magma's queued tick: by chance it melts the block above and queues again.
-func (t *Ticker) tickMagma(r *world.Region, pos cube.Pos, block uint32) {
+// TickMagma is magma's queued tick: by chance it melts the block above and queues again.
+func (t *Ticker) TickMagma(r *world.Region, pos cube.Pos, block uint32) {
 	if rand.IntN(magmaOdds) != 0 { //nolint:gosec // gameplay chance, not a secret
 		return
 	}
@@ -108,11 +113,11 @@ func (t *Ticker) tickMagma(r *world.Region, pos cube.Pos, block uint32) {
 	h, b := t.heatAt(r, above)
 	switch h {
 	case heatIcicle:
-		t.meltIcicle(r, above, b, icicleMeltOf(meltLight, false, t.attached[b], isHanging(t.kindOfID(b))))
+		t.meltIcicle(r, above, b, IcicleMeltOf(meltLight, false, t.attached[b], isHanging(t.KindOfID(b))))
 	case heatIce:
 		t.meltIce(r, above, b)
 	case heatSnow:
-		t.thinSnow(r, above, b)
+		t.thinSnow(r, above, b, 1)
 	default:
 		return
 	}
@@ -138,14 +143,14 @@ func (t *Ticker) meltIce(r *world.Region, pos cube.Pos, block uint32) {
 	}
 }
 
-// thinSnow takes a layer off a snow layer; the last one gives way to the block it covered
+// thinSnow takes layers off a snow layer; when none is left it gives way to the block it covered
 // (the extra layer), or air.
-func (t *Ticker) thinSnow(r *world.Region, pos cube.Pos, block uint32) {
+func (t *Ticker) thinSnow(r *world.Region, pos cube.Pos, block uint32, layers int32) {
 	states := maps.Clone(t.blocks.States(block))
 	height, _ := states[statename.Height].(int32)
 	var into uint32
-	if height > 0 {
-		states[statename.Height] = height - 1
+	if height >= layers {
+		states[statename.Height] = height - layers
 		id, ok := t.blocks.StateID(blockname.SnowLayer, states)
 		if !ok {
 			return
@@ -160,5 +165,30 @@ func (t *Ticker) thinSnow(r *world.Region, pos cube.Pos, block uint32) {
 	}
 	if r.SetBlock(pos, 0, into) {
 		r.UpdateNeighbours(pos)
+	}
+}
+
+// Ice and snow layers melting beside a light, matching BDS 1.26.70 (measured at every light level):
+// ice in its random tick when the block light in it is over 11 less what the ice takes off, snow by
+// one layer for each level its block light is over 11. Sky light melts neither, nor does any light
+// melt packed ice or snow blocks. A snow block on top keeps the layers below it, no other block does.
+const lampMelts = 11
+
+// melts reports whether block is ice or a snow layer, which light melts.
+func (t *Ticker) melts(block uint32) bool {
+	return int(block) < len(t.heat) && (t.heat[block] == heatIce || t.heat[block] == heatSnow)
+}
+
+// meltTick is the random tick of ice and snow layers.
+func (t *Ticker) meltTick(r *world.Region, pos cube.Pos, block uint32) {
+	light := int32(r.BlockLight(pos))
+	if t.heat[block] == heatIce {
+		if light > lampMelts-int32(t.blocks.Properties(block).LightDampening) {
+			t.meltIce(r, pos, block)
+		}
+		return
+	}
+	if above, _ := t.heatAt(r, pos.Side(cube.FaceUp)); above != heatSnowBlock && light > lampMelts {
+		t.thinSnow(r, pos, block, light-lampMelts)
 	}
 }

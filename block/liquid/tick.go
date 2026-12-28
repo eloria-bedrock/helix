@@ -5,6 +5,7 @@ import (
 	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/world/cube"
+	"github.com/helix-bedrock/world/mcdb"
 )
 
 // horizontal are the four sides, in the order BDS spreads to them.
@@ -14,9 +15,9 @@ func horizontal(i int) cube.Face { return direction.Spread()[i&3] }
 func opposite(i int) int { return i ^ 1 }
 
 // drop is how much a liquid's depth grows per block it spreads: 1 for
-// water, 2 for lava, 1 for lava in an ultra-warm dimension.
-func (l *Liquids) drop(k Kind) int {
-	if k == Lava && !l.UltraWarm {
+// water, 2 for lava, 1 for lava where it is ultra-warm (world.UltraWarm).
+func drop(k Kind, dim mcdb.Dimension) int {
+	if k == Lava && !world.UltraWarm(dim) {
 		return 2
 	}
 	return 1
@@ -29,8 +30,8 @@ func (l *Liquids) tick(r *world.Region, pos cube.Pos, k Kind) {
 	lq := &l.liq[k]
 	inLayer0 := l.layerOf(r, pos, lq.typ) == 0
 	depth := l.depthOf(r, pos, k)
-	drop := l.drop(k)
-	delay := l.TickDelay(k)
+	drop := drop(k, r.Dimension().ID())
+	delay := TickDelay(k, r.Dimension().ID())
 	unchanged := true
 	if depth > 0 {
 		newDepth := l.settle(r, pos, k, drop)
@@ -48,6 +49,9 @@ func (l *Liquids) tick(r *world.Region, pos cube.Pos, k Kind) {
 	}
 	l.flow(r, pos, k, depth, drop)
 }
+
+// InfiniteSources is how many water sources beside a cell make it a source, as BDS.
+const InfiniteSources = 2
 
 // settle is the depth the liquid at pos should have: one more than its
 // shallowest neighbour, falling under liquid above, and a source where
@@ -77,9 +81,9 @@ func (l *Liquids) settle(r *world.Region, pos cube.Pos, k Kind, drop int) int {
 		}
 	}
 	if sources == 1 && aboveDepth == 0 {
-		sources = 2
+		sources = InfiniteSources
 	}
-	if sources < 2 || k != Water {
+	if sources < InfiniteSources || k != Water {
 		return depth
 	}
 	below := pos.Add(cube.Pos{0, -1, 0})
@@ -185,6 +189,9 @@ func (l *Liquids) flow(r *world.Region, pos cube.Pos, k Kind, depth, drop int) {
 	if depth < 0 || depth != 0 && !l.blocking(r, below, pos, cube.FaceUp) {
 		return
 	}
+	if !l.opensSideways(r, pos, k) {
+		return
+	}
 	var costs [4]int
 	for i := range costs {
 		costs[i] = noCost
@@ -217,6 +224,24 @@ func (l *Liquids) flow(r *world.Region, pos cube.Pos, k Kind, depth, drop int) {
 			l.spreadTo(r, pos.Side(d), pos, d.Opposite(), k, next)
 		}
 	}
+}
+
+// opensSideways reports whether any side of the liquid k at pos is one spreadTo would go
+// on with. If none is, the ways down need no search: whichever side won, nothing would
+// happen. That is every liquid inside a settled pool or sheet, most ticks of new chunks.
+func (l *Liquids) opensSideways(r *world.Region, pos cube.Pos, k Kind) bool {
+	for i := range 4 {
+		d := horizontal(i)
+		n := pos.Side(d)
+		if _, ok := r.Block(n, 0); !ok {
+			continue
+		}
+		m := l.material(l.liquidAt(r, n))
+		if m != registry.MaterialLava && m != l.liq[k].material && !l.blocking(r, n, pos, d.Opposite()) {
+			return true
+		}
+	}
+	return false
 }
 
 // source reports whether a source of liquid k is at pos.
@@ -361,7 +386,7 @@ func (l *Liquids) spreadTo(r *world.Region, pos, from cube.Pos, face cube.Face, 
 	if !l.set(r, pos, layer, b) {
 		return
 	}
-	r.ScheduleTick(pos, l.liq[k].states[0], l.TickDelay(k), 0)
+	r.ScheduleTick(pos, l.liq[k].states[0], TickDelay(k, r.Dimension().ID()), 0)
 }
 
 // pop throws out the drops of a block a liquid replaces.

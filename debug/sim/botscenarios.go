@@ -1,10 +1,14 @@
 package sim
 
 import (
+	"context"
 	"math"
+	"time"
+
+	"github.com/helix-bedrock/helix/world/generator"
 
 	"github.com/go-gl/mathgl/mgl32"
-	"github.com/helix-bedrock/helix/player"
+	"github.com/helix-bedrock/helix/actor/player"
 	"github.com/helix-bedrock/protocol"
 )
 
@@ -27,20 +31,40 @@ const (
 	explorerSpeed  = 1.5
 	explorerRange  = 250
 	explorerHeight = 140
+	// crowdSize is the side of the crowd's area.
+	crowdSize = 256
+	// joinsEvery is how many ticks pass between two waves of the joins scenario, joinsStay
+	// how long a wave stays.
+	joinsEvery = 200
+	joinsStay  = 5 * time.Second
 )
 
 // botScenarios are the scenarios with bots.
 func botScenarios() []Scenario {
 	return []Scenario{
-		{Name: "players", About: "n bots sprinting about the area, sending input 20 times a second", Unit: "bots", Bot: walker},
+		{Name: "players", About: "n bots sprinting about the area, sending input 20 times a second", Unit: "bots", Bot: Walker},
+		{Name: "standers", About: "n bots standing still, sending input 20 times a second as an idle client does", Unit: "bots", Bot: stander},
 		{Name: "breakers", About: "n creative bots each breaking two blocks a second on its own patch", Unit: "bots", Bot: creativeBreaker, BotMode: creative},
 		{Name: "miners", About: "n survival bots each mining blocks by hand on its own patch, server-side break time", Unit: "bots", Bot: survivalMiner, BotMode: player.GameModeSurvival},
-		{Name: "explorers", About: "n bots flying out from spawn over vanilla terrain and back: generation, loading, saving", Unit: "bots", Bot: explorer, BotMode: creative, WorldType: "vanilla"},
+		{Name: "explorers", About: "n bots flying out from spawn over vanilla terrain and back: generation, loading, saving", Unit: "bots", Bot: explorer, BotMode: creative, WorldType: generator.NameVanilla},
+		{
+			Name: "crowd", About: "everything at once over vanilla terrain: n bots, one in five exploring, with 3n cows, 10n items and n/2 lit TNT",
+			Unit: "bots", Size: crowdSize, Bot: crowdBot, BotMode: creative, Start: startCrowd, Tick: tickCrowd, WorldType: generator.NameVanilla,
+		},
+		{Name: "joins", About: "n bots joining at once and leaving again, every ten seconds", Unit: "bots", Tick: tickJoins},
 	}
 }
 
-// walker sprints about the area, turning now and then and turning back at its edge.
-func walker(w *World, b *Bot, i, tick int) []protocol.PlayerBlockAction {
+// stander stands on its spot.
+func stander(w *World, b *Bot, i, tick int) []protocol.PlayerBlockAction {
+	if tick == 0 {
+		b.MoveTo(w.spotOf(i, 3))
+	}
+	return nil
+}
+
+// Walker sprints about the area, turning now and then and turning back at its edge.
+func Walker(w *World, b *Bot, i, tick int) []protocol.PlayerBlockAction {
 	if tick == 0 {
 		b.MoveTo(w.spotOf(i, 3))
 	}
@@ -55,6 +79,43 @@ func walker(w *World, b *Bot, i, tick int) []protocol.PlayerBlockAction {
 	}
 	b.MoveTo(next)
 	return nil
+}
+
+// crowdBot is an explorer for one bot in five and a walker for the rest.
+func crowdBot(w *World, b *Bot, i, tick int) []protocol.PlayerBlockAction {
+	if i%5 == 0 {
+		return explorer(w, b, i, tick)
+	}
+	return Walker(w, b, i, tick)
+}
+
+// startCrowd adds the crowd's cows and items.
+func startCrowd(ctx context.Context, w *World, n int) error {
+	if err := startMobs(ctx, w, 3*n); err != nil {
+		return err
+	}
+	return startItems(ctx, w, 10*n)
+}
+
+// tickCrowd keeps the crowd's TNT going.
+func tickCrowd(w *World, n, tick int) { tickTNT(w, n/2, tick) }
+
+// tickJoins lets n bots join at once every joinsEvery ticks, who leave joinsStay later.
+func tickJoins(w *World, n, tick int) {
+	if tick%joinsEvery != 0 || n == 0 {
+		return
+	}
+	go func() {
+		// The run may end while they join, which fails the join and nothing else.
+		if bs, err := w.JoinBots(context.Background(), n, player.GameModeSurvival); err == nil {
+			time.Sleep(joinsStay)
+			for _, b := range bs.List {
+				w.spawns.add(b.spawned)
+				w.views.add(time.Duration(b.lastChunk.Load()))
+			}
+			bs.Close()
+		}
+	}()
 }
 
 // inArea reports whether pos is inside the loaded square.

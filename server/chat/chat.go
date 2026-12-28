@@ -6,12 +6,14 @@
 // Chat event fires, one message at a time in the order they came, and the message goes to the
 // recipients its listeners leave, as the client's own "<name> message" line or in a format of
 // a listener's.
+//
+// API: stable
 package chat
 
 import (
 	"slices"
 
-	"github.com/helix-bedrock/helix/player"
+	"github.com/helix-bedrock/helix/actor/player"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/cube"

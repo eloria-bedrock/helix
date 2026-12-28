@@ -1,9 +1,8 @@
 package fire
 
 import (
-	"strings"
-
 	"github.com/go-gl/mathgl/mgl32"
+	"github.com/helix-bedrock/helix-data/blockfamily"
 	"github.com/helix-bedrock/helix-data/statename"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol/packet"
@@ -17,9 +16,8 @@ import (
 // it with extinguish.candle there. Water reaching a lit one puts it out (neighborChanged).
 // Clicks, placing and eating are the player package's.
 //
-// Not done: the smoke particles extinguish shows per candle and the cake's
-// particle when lit (LevelEvent 2032), and a burning projectile lighting a candle; Helix's
-// projectiles do not ask blocks yet.
+// Not done: the smoke particles extinguish shows per candle, and the cake's
+// particle when lit (LevelEvent 2032).
 
 // IsCandle reports whether block is a candle or a candle cake, of any colour.
 func (t *Ticker) IsCandle(block uint32) bool { return t.is(block, isCandle) }
@@ -87,5 +85,5 @@ func (t *Ticker) setCandle(r *world.Region, pos cube.Pos, b uint32, lit uint8, s
 
 // candleName reports whether name is a candle or candle cake block, of any colour.
 func candleName(name string) bool {
-	return strings.HasSuffix(name, "candle") || strings.HasSuffix(name, "candle_cake")
+	return blockfamily.Candle.Has(name) || blockfamily.CandleCake.Has(name)
 }

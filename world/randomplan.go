@@ -1,6 +1,9 @@
 package world
 
 import (
+	"math/rand/v2"
+	"sync"
+
 	"github.com/helix-bedrock/world/chunk"
 	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/world/mcdb"
@@ -57,11 +60,29 @@ const (
 	lcgIncrement  = 1013904223
 )
 
-// topSub is the highest sub chunk of c holding a block, -1 for none.
+// topSub is the highest sub chunk of c holding a block, -1 for none. It is kept with the
+// chunk until a block of it changes. Runs: owner, never in a Parallel phase.
 func (r *Region) topSub(c *Chunk) int {
+	if top, ok := c.knownTop(); ok {
+		return top
+	}
+	top := r.scanTopSub(c, len(c.col.Chunk.Sub())-1)
+	c.top, c.topVersion = top, c.version+1
+	return top
+}
+
+// knownTop is c's highest sub chunk holding a block, if it is known for c's current
+// blocks. It only reads.
+func (c *Chunk) knownTop() (int, bool) {
+	return c.top, c.topVersion == c.version+1
+}
+
+// scanTopSub is the highest sub chunk of c holding a block at or below from, -1 for none.
+// It only reads.
+func (r *Region) scanTopSub(c *Chunk, from int) int {
 	subs := c.col.Chunk.Sub()
 	air := r.d.conf.Blocks.Air()
-	for i := len(subs) - 1; i >= 0; i-- {
+	for i := from; i >= 0; i-- {
 		if !subEmpty(subs[i], air) {
 			return i
 		}
@@ -140,23 +161,57 @@ func (r *Region) drawPlan(i int) {
 	baseX, baseZ := int(p.c.pos[0])<<4, int(p.c.pos[1])<<4
 	lcg := p.start
 	out := r.planned[p.from : p.from+p.n]
+	may := r.randomLayers(p.c)
 	for k := range out {
 		lcg = lcgMultiplier*lcg + lcgIncrement
 		x, z := uint8(lcg>>2)&15, uint8(lcg>>10)&15
 		y := uint16(lcg>>18) % height
 		out[k] = plannedTick{pos: cube.Pos{baseX + int(x), r.d.r[0] + int(y), baseZ + int(z)}}
 		sub := subs[y>>4]
-		if sub == nil {
+		if sub == nil || may[y>>4] == 0 {
 			continue
 		}
 		layers := sub.Layers()
-		if len(layers) > 0 && ticker.RandomTicks(layers[0].At(x, uint8(y&15), z), 0) {
+		if len(layers) > 0 && may[y>>4]&plannedLayer0 != 0 && ticker.RandomTicks(layers[0].At(x, uint8(y&15), z), 0) {
 			out[k].ticks |= plannedLayer0
 		}
-		if len(layers) > 1 && ticker.RandomTicks(layers[1].At(x, uint8(y&15), z), 1) {
+		if len(layers) > 1 && may[y>>4]&plannedLayer1 != 0 && ticker.RandomTicks(layers[1].At(x, uint8(y&15), z), 1) {
 			out[k].ticks |= plannedLayer1
 		}
 	}
+}
+
+// randomLayers returns, per sub chunk of c, which layers' palettes hold a block taking
+// random ticks (Chunk.randomLayers), working it out again when c's blocks changed. A
+// palette can keep a block no longer in its layer, which only means that layer is read.
+// Runs: the planner's job for c.
+func (r *Region) randomLayers(c *Chunk) []uint8 {
+	if c.randomVersion == c.version+1 {
+		return c.randomLayers
+	}
+	ticker := r.d.conf.Ticker
+	subs := c.col.Chunk.Sub()
+	c.randomLayers = resize(c.randomLayers, len(subs))
+	for i, sub := range subs {
+		var m uint8
+		if sub != nil {
+			for l, layer := range sub.Layers() {
+				if l > 1 {
+					break
+				}
+				p := layer.Palette()
+				for j := range p.Len() {
+					if ticker.RandomTicks(p.Value(uint16(j)), uint8(l)) { //nolint:gosec // palettes hold at most 4096 entries; l is 0 or 1
+						m |= plannedLayer0 << l
+						break
+					}
+				}
+			}
+		}
+		c.randomLayers[i] = m
+	}
+	c.randomVersion = c.version + 1
+	return c.randomLayers
 }
 
 // runPlannedTicks runs c's planned random ticks and reports whether it could: false when the
@@ -219,3 +274,33 @@ func (r *Region) randomTickAt(subs []*chunk.SubChunk, pos cube.Pos, ticks uint8,
 		}
 	}
 }
+
+// lockedSource is a generator any goroutine may draw from.
+type lockedSource struct {
+	// mu guards pcg.
+	mu sync.Mutex
+	// pcg is the generator.
+	pcg rand.PCG
+}
+
+// Uint64 is the generator's next number.
+func (s *lockedSource) Uint64() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pcg.Uint64()
+}
+
+// newRandom returns a generator of its own, seeded from the world's.
+func (s *Scheduler) newRandom() *rand.Rand {
+	return rand.New(rand.NewPCG(s.seeds.Uint64(), s.seeds.Uint64())) //nolint:gosec // gameplay randomness
+}
+
+// Rand is the region's generator, for every roll that changes the world: its state is a part of the world, so a
+// world put back to an earlier tick (/playback) rolls the same again, which the global functions of math/rand never
+// do. A mob or player that has a generator of its own uses that. Runs: owner, and not inside Parallel, where only an
+// entity's own generator may be used.
+func (r *Region) Rand() *rand.Rand { return r.rnd }
+
+// Rand is a generator for what is rolled outside the regions, such as for an entity a plugin or the console adds.
+// Runs: anywhere.
+func (d *Dimension) Rand() *rand.Rand { return d.rnd }

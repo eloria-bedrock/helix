@@ -15,17 +15,12 @@ import (
 	"github.com/helix-bedrock/world/mcdb"
 )
 
-type TradeAuditConfig struct {
-	Automatic  bool
-	PriorRound uint64
-}
-
 const tradeAuditEpochKey = "helix:trade_audit_epoch_v1"
 const tradeAuditSealName = ".helix-trade-audit"
 
 type tradeAuditRun struct {
 	db       *hxdb.DB
-	audit    world.TradeSaveAudit
+	audit    *world.TradeSaveAudit
 	epoch    uuid.UUID
 	baseline uint64
 	seal     string
@@ -37,7 +32,7 @@ func (s *Server) beginTradeAudit(db *hxdb.DB) error {
 	if conf == nil {
 		return nil
 	}
-	if s.worldStore != db || s.playerStore != db {
+	if s.conf.Storage.World != nil || s.conf.Storage.Players != nil {
 		return errors.New("helix: trade audit requires native HxDB for both world and players")
 	}
 	if conf.Automatic && conf.PriorRound != 0 {
@@ -48,14 +43,15 @@ func (s *Server) beginTradeAudit(db *hxdb.DB) error {
 	}
 	mode := *conf
 	mode.Automatic = mode.Automatic && s.conf.OnlineMode
-	run, err := openTradeAudit(db, mode)
+	run, err := openTradeAudit(db, mode, &s.audit)
 	if err == nil {
 		s.tradeAudit = run
+
 	}
 	return err
 }
 
-func openTradeAudit(db *hxdb.DB, conf TradeAuditConfig) (*tradeAuditRun, error) {
+func openTradeAudit(db *hxdb.DB, conf TradeAuditConfig, audit *world.TradeSaveAudit) (*tradeAuditRun, error) {
 	if db == nil || !db.TradePersistenceHealthy() {
 		return nil, errors.New("helix: native trade storage is not healthy")
 	}
@@ -67,7 +63,7 @@ func openTradeAudit(db *hxdb.DB, conf TradeAuditConfig) (*tradeAuditRun, error) 
 	if err != nil {
 		return nil, err
 	}
-	r := &tradeAuditRun{db: db, epoch: epoch, seal: filepath.Join(dir, tradeAuditSealName)}
+	r := &tradeAuditRun{audit: audit, db: db, epoch: epoch, seal: filepath.Join(dir, tradeAuditSealName)}
 	if conf.Automatic && conf.PriorRound != 0 {
 		return nil, errors.New("helix: automatic and explicit trade rounds are mutually exclusive")
 	}

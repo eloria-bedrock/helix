@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"cmp"
 	"errors"
-	"maps"
 	"reflect"
 	"slices"
+	"weak"
 
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/nbt"
@@ -14,7 +14,6 @@ import (
 	"github.com/helix-bedrock/world/chunk"
 	"github.com/helix-bedrock/world/cube"
 	"github.com/helix-bedrock/world/mcdb"
-	"github.com/helix-bedrock/world/nbtkey"
 )
 
 // BlockEntity is what a block keeps beyond its state, such as a chest's items
@@ -24,7 +23,8 @@ type BlockEntity interface {
 	// SaveData returns the compound BDS saves for it. The result goes to a
 	// save worker, so it must not change afterwards.
 	SaveData(pos cube.Pos) map[string]any
-	// NetworkData returns the compound the client gets. The same rule applies.
+	// NetworkData returns the compound the client gets, with its ID and position, less what
+	// clientData takes out of every type. The same rule applies.
 	NetworkData(pos cube.Pos) map[string]any
 }
 
@@ -145,6 +145,9 @@ func (h ChunkHandle) StoredLater(pos cube.Pos, done func(r *Region, saved map[st
 func (h ChunkHandle) Changed() {
 	if h.c != nil {
 		h.c.dirty = true
+		if r := h.c.r; r != nil {
+			r.touch(h.c)
+		}
 	}
 }
 
@@ -181,33 +184,6 @@ func (d *Dimension) BlockEntityMaker() BlockEntities {
 	}
 	return nil
 }
-
-// networkHidden are the saved fields the client never needs.
-var networkHidden = [...]string{nbtkey.Items, nbtkey.Findable, nbtkey.LootTable, nbtkey.LootTableSeed}
-
-// SavedNetworkData is the client's view of a saved compound: it without what the client
-// never needs.
-func SavedNetworkData(saved map[string]any) map[string]any {
-	out := maps.Clone(saved)
-	for _, k := range networkHidden {
-		delete(out, k)
-	}
-	return out
-}
-
-// rawNetworkData is the client's view of a stored compound, decoding none of what it leaves
-// out.
-func rawNetworkData(raw []byte) map[string]any {
-	m, err := nbt.DecodeWithout(raw, nbt.LittleEndian, networkHiddenTag)
-	if err != nil {
-		return map[string]any{}
-	}
-	return m
-}
-
-// networkHiddenTag reports a saved field the client never needs. The lists named are skipped
-// whole, so nothing inside them is asked about.
-func networkHiddenTag(name string) bool { return slices.Contains(networkHidden[:], name) }
 
 // savedBlockEntity is a block entity the engine does not run yet: its data is
 // kept as it was loaded, decoded or as its stored bytes, so the world loses nothing.
@@ -404,8 +380,12 @@ func (r *Region) blockTypeChanged(c *Chunk, pos cube.Pos, old, block uint32) {
 		return
 	}
 	r.borderChanged(c, pos, old, block)
+	if removed := r.d.conf.BlockRemoved; removed != nil {
+		removed(r, pos, old)
+	}
 	if k, ok := c.blockEntities[pos].(BlockEntityKeeper); ok && k.KeepBlockEntity(block) {
 		c.dirty = true
+		r.touch(c)
 		c.netChanged()
 		return
 	}
@@ -422,6 +402,7 @@ func (r *Region) blockTypeChanged(c *Chunk, pos cube.Pos, old, block uint32) {
 	if be := (*m).New(block); be != nil {
 		c.addBlockEntity(pos, be)
 		c.dirty = true
+		r.touch(c)
 		c.netChanged()
 		if pl, ok := be.(BlockEntityPlacer); ok {
 			pl.BlockEntityPlaced(r, pos)
@@ -429,9 +410,9 @@ func (r *Region) blockTypeChanged(c *Chunk, pos cube.Pos, old, block uint32) {
 	}
 }
 
-// netChanged drops the chunk's network form.
+// netChanged forgets the chunk's network form: it is out of date.
 func (c *Chunk) netChanged() {
-	c.net = nil
+	c.net, c.loadedNet = weak.Pointer[NetChunk]{}, nil
 	c.version++
 }
 
@@ -455,6 +436,7 @@ func (r *Region) SetBlockEntity(pos cube.Pos, be BlockEntity) bool {
 	}
 	c.addBlockEntity(pos, be)
 	c.dirty = true
+	r.touch(c)
 	c.netChanged()
 	r.d.cache.drop(c.pos)
 	return true
@@ -473,6 +455,7 @@ func (r *Region) TakeBlockEntity(pos cube.Pos) (BlockEntity, bool) {
 	be, ok := c.removeBlockEntity(pos)
 	if ok {
 		c.dirty = true
+		r.touch(c)
 		c.netChanged()
 		r.d.cache.drop(c.pos)
 	}
@@ -484,6 +467,7 @@ func (r *Region) TakeBlockEntity(pos cube.Pos) (BlockEntity, bool) {
 func (r *Region) SaveBlockEntity(pos cube.Pos) {
 	if c, ok := r.chunkAt(pos); ok {
 		c.dirty = true
+		r.touch(c)
 	}
 }
 
@@ -499,11 +483,12 @@ func (r *Region) SendBlockEntity(pos cube.Pos) {
 		return
 	}
 	c.dirty = true
+	r.touch(c)
 	c.netChanged()
 	r.d.cache.drop(c.pos)
 	r.Broadcast(pos, &packet.BlockActorData{
 		Position: protocol.BlockPos{int32(pos[0]), int32(pos[1]), int32(pos[2])}, //nolint:gosec // block coordinates fit int32
-		NBTData:  be.NetworkData(pos),
+		NBTData:  clientData(be.NetworkData(pos)),
 	}, nil)
 }
 
@@ -600,7 +585,7 @@ func (r *Region) coolRound() {
 		return
 	}
 	for _, c := range r.chunks {
-		if (r.ticks+autoSavePhase(c.pos))%coolEveryTicks != 0 || c.dirty || c.discard || c.saving.Load() > 0 {
+		if (r.ticks+autoSavePhase(c.pos))%coolEveryTicks != 0 || c.dirty || c.discard || !c.stored() {
 			continue
 		}
 		for pos, be := range c.blockEntities {
@@ -618,7 +603,7 @@ func (c *Chunk) networkBlockEntities() []chunk.BlockEntity {
 	}
 	out := make([]chunk.BlockEntity, 0, len(c.blockEntities))
 	for pos, be := range c.blockEntities {
-		out = append(out, chunk.BlockEntity{Pos: pos, Data: be.NetworkData(pos)})
+		out = append(out, chunk.BlockEntity{Pos: pos, Data: clientData(be.NetworkData(pos))})
 	}
 	return sortedBlockEntities(out)
 }

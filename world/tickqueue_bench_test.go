@@ -32,34 +32,3 @@ func BenchmarkTickQueue(b *testing.B) {
 		}
 	}
 }
-
-// TestTickQueueHeap pushes, merges and removes ticks at random and checks every tick is found
-// at its key and the queue pops in time, priority and push order.
-func TestTickQueueHeap(t *testing.T) {
-	var q tickQueue
-	rnd := rand.New(rand.NewPCG(3, 4)) //nolint:gosec // a test
-	for round := range 50 {
-		fillQueue(&q, rnd, 300)
-		for range 50 {
-			tk := q.ticks[rnd.IntN(len(q.ticks))]
-			if _, i, ok := q.at(tk.pos, tk.typ); !ok {
-				t.Fatalf("round %d: tick %+v not found", round, tk)
-			} else {
-				q.remove(i)
-			}
-		}
-		for _, tk := range q.ticks {
-			if got, _, ok := q.at(tk.pos, tk.typ); !ok || *got != tk {
-				t.Fatalf("round %d: tick %+v found as %v", round, tk, got)
-			}
-		}
-		last := q.pop()
-		for range len(q.ticks) / 2 {
-			next := q.pop()
-			if next.before(&last) {
-				t.Fatalf("round %d: %+v popped after %+v", round, next, last)
-			}
-			last = next
-		}
-	}
-}

@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 
 	"github.com/go-gl/mathgl/mgl32"
+	"github.com/helix-bedrock/helix-data/messagekey"
 )
 
 // Permission is the command permission level a source needs, BDS's levels.
@@ -87,9 +88,23 @@ type Spec struct {
 	Permission Permission
 	// Hidden commands run but are never sent in the command list.
 	Hidden bool
+	// Cheat is a command that players may not run while the world's cheats are off.
+	Cheat bool
+	// Flags are what clients are told of the command besides Cheat, as BDS's command list has them.
+	Flags uint16
+	// OfClient is a command clients know by themselves (/help): it runs and is in /help, but is not
+	// in the list they are sent.
+	OfClient bool
+	// Words is what clients are sent for the Literals of the overloads, by the word. One that is
+	// not in it goes by the word itself, as argument and as list.
+	Words map[string]Word
 	// Overloads are the ways to call it, tried in order.
 	Overloads []Runnable
 }
+
+// Word is what clients are sent for a Literal: which argument it is, and the name of the list it is
+// the only word of. It changes nothing about what is typed.
+type Word struct{ Argument, List string }
 
 // Command is a command ready to register, from a Spec (Define) or a Builder (Build).
 type Command struct {
@@ -97,8 +112,12 @@ type Command struct {
 	aliases           []string
 	permission        Permission
 	hidden            bool
-	overloads         []overload
-	owner             string
+	cheat             bool
+	// flags and client are the Spec's Flags and OfClient.
+	flags     uint16
+	client    bool
+	overloads []overload
+	owner     string
 }
 
 // Name is the command's name.
@@ -109,6 +128,9 @@ func (c *Command) Description() string { return c.description }
 
 // Aliases are the command's other names.
 func (c *Command) Aliases() []string { return slices.Clone(c.aliases) }
+
+// Cheat is whether players may not run the command while the world's cheats are off.
+func (c *Command) Cheat() bool { return c.cheat }
 
 // Permission is the level the command needs.
 func (c *Command) Permission() Permission { return c.permission }
@@ -125,10 +147,16 @@ func Define(spec Spec) (*Command, error) {
 	if len(spec.Overloads) == 0 {
 		return nil, fmt.Errorf("command: %s: no overloads", spec.Name)
 	}
+	c.cheat, c.flags, c.client = spec.Cheat, spec.Flags, spec.OfClient
 	for i, r := range spec.Overloads {
 		o, err := structOverload(r)
 		if err != nil {
 			return nil, fmt.Errorf("command: %s: overload %d: %w", spec.Name, i, err)
+		}
+		for i := range o.params {
+			if w, ok := spec.Words[o.params[i].literal]; ok && o.params[i].kind == kindLiteral {
+				o.params[i].name, o.params[i].list = w.Argument, w.List
+			}
 		}
 		c.overloads = append(c.overloads, o)
 	}
@@ -177,6 +205,14 @@ type Call struct {
 	Output *Output
 }
 
+// CheatSource is a source that cheat commands may be closed to: a player. A source that is not
+// one, such as the console or a command block, runs them always.
+type CheatSource interface {
+	Source
+	// CheatsAllowed is whether the world's cheats are on.
+	CheatsAllowed() bool
+}
+
 // Middleware runs around every command: next runs the command (or the next middleware).
 // Not calling next stops the command.
 type Middleware func(c *Call, next func())
@@ -212,6 +248,10 @@ type table struct {
 	commands   []*Command
 	middleware []ownedMiddleware
 	options    map[string][]string
+	// limits say which words of a list clients keep back, by the list's name.
+	limits map[string]func(word string) []Limit
+	// byWords are the lists whose arguments clients show by their words, such as <eyes|feet>.
+	byWords map[string]bool
 }
 
 // ownedMiddleware is middleware and who added it.
@@ -226,11 +266,17 @@ func NewManager(log *slog.Logger) *Manager {
 		log = slog.New(slog.DiscardHandler)
 	}
 	m := &Manager{log: log}
-	options := make(map[string][]string, len(vanillaEnums))
-	for k, v := range vanillaEnums {
-		options[k] = v
+	words, err := vanillaWords()
+	if err != nil {
+		log.Error("no lists of words for the commands", "err", err)
 	}
-	m.state.Store(&table{byName: map[string]*Command{}, options: options})
+	options := make(map[string][]string, len(words))
+	maps.Copy(options, words)
+	byWords, err := shownByWords()
+	if err != nil {
+		log.Error("no lists of words shown for the commands", "err", err)
+	}
+	m.state.Store(&table{byName: map[string]*Command{}, options: options, limits: map[string]func(string) []Limit{}, byWords: byWords})
 	return m
 }
 
@@ -263,7 +309,7 @@ func (m *Manager) edit(fn func(t *table)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	old := m.state.Load()
-	t := &table{all: slices.Clone(old.all), wraps: slices.Clone(old.wraps), byName: make(map[string]*Command, len(old.byName)), options: maps.Clone(old.options)}
+	t := &table{all: slices.Clone(old.all), wraps: slices.Clone(old.wraps), byName: make(map[string]*Command, len(old.byName)), options: maps.Clone(old.options), limits: maps.Clone(old.limits), byWords: old.byWords}
 	fn(t)
 	on := func(string) bool { return true }
 	if fn := m.enabled.Load(); fn != nil {
@@ -279,6 +325,7 @@ func (m *Manager) edit(fn func(t *table)) {
 			t.middleware = append(t.middleware, w)
 		}
 	}
+	t.listNames()
 	m.state.Store(t)
 }
 
@@ -445,13 +492,27 @@ func (m *Manager) Execute(src Source, line string) *Output {
 	name, rest, _ := strings.Cut(line, " ")
 	t := m.state.Load()
 	c, ok := t.byName[strings.ToLower(name)]
-	if !ok || src.Permission() < c.permission || c.permission == Internal && src.Permission() != Internal {
-		out.Fail(keyUnknown, name)
+	// As BDS, before anything else about the line is looked at, an unknown command too.
+	if s, limited := src.(CheatSource); limited && !s.CheatsAllowed() && (!ok || c.cheat) {
+		out.Fail(keyDisabled)
 		return out
 	}
-	run, err := c.match(&matcher{m: m, t: t, src: src}, name, rest)
+	if !ok || c.permission == Internal && src.Permission() != Internal {
+		// BDS reads an unknown command as a line that is wrong from its start.
+		tail := line[len(name):]
+		out.Fail(KeySyntax, "", name, tail[:min(len(tail), syntaxContext)])
+		return out
+	}
+	// As BDS, a line that reads wrong says so before the permission is looked at, but who it means is
+	// looked for only after.
+	refused := src.Permission() < c.permission
+	run, err := c.match(&matcher{m: m, t: t, src: src, lazy: refused}, name, rest)
 	if err != nil {
-		err.report(out)
+		err.Report(out)
+		return out
+	}
+	if refused {
+		out.Fail(KeyPermission, name)
 		return out
 	}
 	call := &Call{Command: c, Source: src, Line: line, Output: out}
@@ -473,7 +534,7 @@ func (m *Manager) safeRun(c *Command, owner string, fn func(), out *Output) {
 			} else {
 				m.log.Error("command panicked", "command", c.name, "owner", owner, "panic", r)
 			}
-			out.Fail(keyException)
+			out.Fail(KeyException)
 		}
 	}()
 	fn()
@@ -481,11 +542,59 @@ func (m *Manager) safeRun(c *Command, owner string, fn func(), out *Output) {
 
 // BDS's message keys, from its en_US.lang.
 const (
-	keyUnknown   = "commands.generic.unknown"
-	keySyntax    = "commands.generic.syntax"
-	keyException = "commands.generic.exception"
-	keyNum       = "commands.generic.num.invalid"
-	keyBool      = "commands.generic.boolean.invalid"
-	keyNoTarget  = "commands.generic.noTargetMatch"
-	keyNoPlayer  = "commands.generic.player.notFound"
+	// KeyPermission is a command the source may not run (param: its name).
+	KeyPermission = messagekey.CommandsGenericErrorPermissions
+	// KeySelector is a selector used by a source that may only name players.
+	KeySelector = messagekey.CommandsGenericPermissionSelector
+	// KeySyntax is a line that does not read as the command (params: what stands before the
+	// wrong part, the part, what stands after it).
+	KeySyntax = messagekey.CommandsGenericSyntax
+	// keyDisabled is a cheat command run while the world's cheats are off.
+	keyDisabled = messagekey.CommandsGenericDisabled
+	// keyInvalidOperation is a /scoreboard players operation operator that is not one
+	// (param: the word typed).
+	keyInvalidOperation = messagekey.CommandsScoreboardPlayersOperationInvalidOperation
+	// KeyDuplicateArg is a selector argument given twice that may be given once (param:
+	// the argument).
+	KeyDuplicateArg = messagekey.CommandsGenericDuplicateSelectorArgument
+	// KeyException is a command that failed on its own mistake.
+	KeyException = messagekey.CommandsGenericException
+	// KeyNum is a number that is none or does not fit (param: the word typed).
+	KeyNum = messagekey.CommandsGenericNumInvalid
+	// KeyNoTarget is a selector nothing matches.
+	KeyNoTarget = messagekey.CommandsGenericNoTargetMatch
+	// KeyNoPlayer is a player's name nobody online has.
+	KeyNoPlayer = messagekey.CommandsGenericPlayerNotFound
+
+	// KeyInvalidMode is a selector's m that is no game mode (param: the word typed).
+	KeyInvalidMode = messagekey.CommandsGamemodeFailInvalid
+	// KeyRadiusNegative is a selector's r or rm below 0.
+	KeyRadiusNegative = messagekey.CommandsGenericRadiusNegative
+	// KeyRadiusError is a selector whose rm is above its r.
+	KeyRadiusError = messagekey.CommandsGenericRadiusError
+	// KeyRotationError is a selector's rx, rxm, ry or rym outside its range.
+	KeyRotationError = messagekey.CommandsGenericRotationError
+	// KeyLevelError is a selector whose lm is above its l.
+	KeyLevelError = messagekey.CommandsGenericLevelError
+	// KeyTooManyNames is a selector with a second name it must match.
+	KeyTooManyNames = messagekey.CommandsGenericTooManyNames
+	// KeyDuplicateType is a selector with a second type it must match.
+	KeyDuplicateType = messagekey.CommandsGenericDuplicateType
+	// KeyInvalidPlayerType is a type given to a selector that finds players only.
+	KeyInvalidPlayerType = messagekey.CommandsGenericInvalidPlayerType
+	// KeyItemMissing is a hasitem that names no item.
+	KeyItemMissing = messagekey.CommandsHasitemFailNoItem
+	// KeyItemNoLocation is a hasitem with a slot and no location.
+	KeyItemNoLocation = messagekey.CommandsHasitemFailSlotNoLocation
+	// KeyItemData is a hasitem whose data is not a whole number it takes.
+	KeyItemData = messagekey.CommandsHasitemFailInvalidData
+	// KeyItemQuantity is a hasitem whose quantity is not a range it takes.
+	KeyItemQuantity = messagekey.CommandsHasitemFailInvalidQuantity
+	// keyItemSlot is a hasitem whose slot is not a range it takes.
+	keyItemSlot = messagekey.CommandsHasitemFailInvalidSlot
+	// KeyInvalidPermission is a haspermission in another letter case than its own. BDS sends
+	// it without the word it is about.
+	KeyInvalidPermission = messagekey.CommandsInputpermissionSetInvalidfilter
+	// TextCountZero is a selector with a count of 0. It has no key: BDS sends the words.
+	TextCountZero = "Entity count cannot be 0"
 )

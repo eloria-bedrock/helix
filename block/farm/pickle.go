@@ -1,11 +1,10 @@
 package farm
 
 import (
-	"github.com/helix-bedrock/helix/world"
-	"github.com/helix-bedrock/world/cube"
-
 	"github.com/helix-bedrock/helix-data/blockname"
 	"github.com/helix-bedrock/helix-data/statename"
+	"github.com/helix-bedrock/helix/world"
+	"github.com/helix-bedrock/world/cube"
 )
 
 // Sea pickles, from BDS 1.26.60 (the research note is private). Their
@@ -18,7 +17,8 @@ import (
 
 // Numbers and states of sea pickles in BDS.
 const (
-	pickleMaxCluster  = 3
+	// PickleFull is the cluster_count of a block with four pickles, which takes no more.
+	PickleFull        = 3
 	pickleSpreadOdds  = 3
 	pickleSpreadWidth = 5
 )
@@ -26,17 +26,22 @@ const (
 // pickleKit is the states of sea pickles, made once by NewTicker.
 type pickleKit struct {
 	// pickle is each state by cluster_count and dead_bit.
-	pickle [pickleMaxCluster + 1][2]uint32
+	pickle [PickleFull + 1][2]uint32
 	// of is each pickle state's cluster_count, and whether it is dead.
 	of    map[uint32][2]int
 	coral map[uint32]bool
+}
+
+// coralBlocks are the live blocks of coral, which sea pickles spread on.
+var coralBlocks = [...]string{
+	blockname.TubeCoralBlock, blockname.BrainCoralBlock, blockname.BubbleCoralBlock, blockname.FireCoralBlock, blockname.HornCoralBlock,
 }
 
 // newPickleKit finds the sea pickle states and the coral blocks.
 func (t *Ticker) newPickleKit() *pickleKit {
 	b := t.blocks
 	k := &pickleKit{of: map[uint32][2]int{}, coral: map[uint32]bool{}}
-	for n := range int32(pickleMaxCluster + 1) {
+	for n := range int32(PickleFull + 1) {
 		for dead := range int32(2) {
 			if id, ok := b.StateID(blockname.SeaPickle, map[string]any{statename.ClusterCount: n, statename.DeadBit: uint8(dead)}); ok { //nolint:gosec // 0 or 1
 				k.pickle[n][dead] = id
@@ -44,8 +49,8 @@ func (t *Ticker) newPickleKit() *pickleKit {
 			}
 		}
 	}
-	for _, c := range coralColours {
-		if id, ok := b.Block("minecraft:" + c + "_coral_block"); ok {
+	for _, name := range coralBlocks {
+		if id, ok := b.Block(name); ok {
 			k.coral[id] = true
 		}
 	}
@@ -97,7 +102,7 @@ func (t *Ticker) fertilizePickle(r *world.Region, pos cube.Pos) bool {
 				if below, ok := r.Block(at.Side(cube.FaceDown), 0); !ok || !k.coral[below] {
 					continue
 				}
-				r.SetBlock(at, 0, k.pickle[rng.IntN(pickleMaxCluster)][0])
+				r.SetBlock(at, 0, k.pickle[rng.IntN(PickleFull)][0])
 				r.UpdateNeighbours(at)
 			}
 		}
@@ -107,7 +112,7 @@ func (t *Ticker) fertilizePickle(r *world.Region, pos cube.Pos) bool {
 			width, back = width-2, back-1
 		}
 	}
-	t.set(r, pos, k.pickle[pickleMaxCluster][0])
+	t.set(r, pos, k.pickle[PickleFull][0])
 	return true
 }
 

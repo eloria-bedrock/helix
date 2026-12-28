@@ -35,12 +35,15 @@ func NewTicker(t *Table, start StartFunc, destroy DestroyFunc, next world.BlockT
 // Table returns the rules the Ticker runs by.
 func (k *Ticker) Table() *Table { return k.t }
 
-// Placed is FallingBlock's onPlace listener: a look in 2 ticks. A snow layer does not look
-// when placed (TopSnowBlock's listener only does for a flag the snow layer is not built with).
+// Placed has a falling block and a snow layer look in 2 ticks whether they fall, however they were
+// set. Measured on BDS. A concrete powder put beside water is concrete at once.
 func (k *Ticker) Placed(r *world.Region, pos cube.Pos, block uint32, layer uint8) {
 	if layer == 0 {
 		switch k.t.Kind(block) {
-		case Block:
+		case Block, Snow:
+			if k.t.harden(r, pos, block) {
+				return
+			}
 			r.ScheduleTick(pos, block, delayPlaced, 0)
 		case Scaffold:
 			k.scaffoldPlaced(r, pos, block)
@@ -51,14 +54,16 @@ func (k *Ticker) Placed(r *world.Region, pos cube.Pos, block uint32, layer uint8
 
 // NeighbourChanged is neighborChanged: a falling block looks again in 1 tick when the
 // block under it changed and in 2 for any other side; a snow layer only for the block
-// under it.
+// under it. A concrete powder beside water looks again in 1 tick whatever changed. A falling block
+// and scaffolding do not look again for what generation's ticks change in a new chunk: gravel
+// over a cave stays up as generated water runs past it.
 func (k *Ticker) NeighbourChanged(r *world.Region, pos, from cube.Pos, block uint32, layer uint8) {
-	if layer == 0 {
+	if layer == 0 && (k.t.Kind(block) == Snow || !r.InFirstTicks(pos)) {
 		below := from == pos.Side(cube.FaceDown)
 		switch k.t.Kind(block) {
 		case Block:
 			delay := int32(delayAround)
-			if below {
+			if below || k.t.hardens(r, pos, block) {
 				delay = delayBelow
 			}
 			r.ScheduleTick(pos, block, delay, 0)
@@ -77,10 +82,15 @@ func (k *Ticker) NeighbourChanged(r *world.Region, pos, from cube.Pos, block uin
 func (k *Ticker) QueuedTick(r *world.Region, pos cube.Pos, block uint32) {
 	switch k.t.Kind(block) {
 	case Block:
-		k.tickBlock(r, pos)
+		// Generation queues none for it, so a player or something like it did.
+		r.NotFirstTick()
+		if !k.t.harden(r, pos, block) {
+			k.tickBlock(r, pos)
+		}
 	case Snow:
 		k.tickSnow(r, pos, block)
 	case Scaffold:
+		r.NotFirstTick()
 		k.tickScaffold(r, pos, block)
 	default:
 		k.BlockTicker.QueuedTick(r, pos, block)
@@ -137,3 +147,21 @@ func (k *Ticker) tickSnow(r *world.Region, pos cube.Pos, block uint32) {
 		k.destroy(r, pos, block)
 	}
 }
+
+// Next is the ticker this one hands every call it does not take to.
+func (k *Ticker) Next() world.BlockTicker { return k.BlockTicker }
+
+// PassesNeighbour reports whether block on layer is not a falling block, snow layer or
+// scaffolding, so NeighbourChanged only hands it on.
+func (k *Ticker) PassesNeighbour(block uint32, layer uint8) bool {
+	return layer != 0 || k.t.Kind(block) == None
+}
+
+// PassesPlaced reports whether block on layer is not a falling block or scaffolding, so
+// Placed only hands it on.
+func (k *Ticker) PassesPlaced(block uint32, layer uint8) bool {
+	return layer != 0 || k.t.Kind(block) == None
+}
+
+// PassesQueued implements world.ChainLink: only falling blocks, snow and scaffolding tick.
+func (k *Ticker) PassesQueued(block uint32) bool { return k.t.Kind(block) == None }

@@ -1,6 +1,7 @@
 package network
 
 import (
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/rand"
@@ -10,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -88,6 +90,12 @@ type NetherNetConfig struct {
 	// VerifyToken, if not nil, checks the token of each offer before anything is set up for it,
 	// and its error refuses the offer. The login checks the player's own token again.
 	VerifyToken func(token string) error
+	// ConnectTimeout is how long a connection may take from its offer to being open. 0 is
+	// DefaultConnectTimeout.
+	ConnectTimeout time.Duration
+	// SignInTimeout is how long one try at signing in to Microsoft's signaling service may take.
+	// 0 is DefaultSignInTimeout.
+	SignInTimeout time.Duration
 	// Log receives transport events. If nil, nothing is logged.
 	Log *slog.Logger
 }
@@ -103,6 +111,8 @@ func NetherNet(conf NetherNetConfig) (Transport, error) {
 	if conf.Log == nil {
 		conf.Log = slog.New(slog.DiscardHandler)
 	}
+	conf.ConnectTimeout = cmp.Or(conf.ConnectTimeout, DefaultConnectTimeout)
+	conf.SignInTimeout = cmp.Or(conf.SignInTimeout, DefaultSignInTimeout)
 	conf.Log = LimitLogs(conf.Log, logBurst, logWindow)
 	identity, err := nethernet.ServerIdentity(conf.IdentityKey, conf.Domain)
 	if err != nil {
@@ -119,6 +129,10 @@ func NetherNet(conf NetherNetConfig) (Transport, error) {
 	var se webrtc.SettingEngine
 	nethernet.ApplySettings(&se)
 	se.SetICETimeouts(iceDisconnectedTimeout, iceFailedTimeout, iceKeepalive)
+	local := loopback(conf.Address)
+	if local {
+		LoopbackOnly(&se)
+	}
 	mappings, err := portMappings(conf)
 	if err != nil {
 		return nil, err
@@ -134,7 +148,11 @@ func NetherNet(conf NetherNetConfig) (Transport, error) {
 		}
 	}
 	if conf.UDPPort != 0 {
-		mux, err := ice.NewMultiUDPMuxFromPort(int(conf.UDPPort))
+		var opts []ice.UDPMuxFromPortOption
+		if local {
+			opts = append(opts, ice.UDPMuxFromPortWithLoopback(), ice.UDPMuxFromPortWithIPFilter(net.IP.IsLoopback))
+		}
+		mux, err := ice.NewMultiUDPMuxFromPort(int(conf.UDPPort), opts...)
 		if err != nil {
 			return nil, fmt.Errorf("network: nethernet udp port: %w", err)
 		}
@@ -156,10 +174,10 @@ func NetherNet(conf NetherNetConfig) (Transport, error) {
 		PortMappings:        mappings,
 		IssueServerIdentity: issue,
 		NegotiationContext: func(parent context.Context) (context.Context, context.CancelFunc) {
-			return context.WithTimeout(parent, connectTimeout)
+			return context.WithTimeout(parent, conf.ConnectTimeout)
 		},
 		ConnContext: func(parent context.Context, _ *nethernet.Conn) (context.Context, context.CancelFunc) {
-			return context.WithTimeout(parent, connectTimeout)
+			return context.WithTimeout(parent, conf.ConnectTimeout)
 		},
 	}
 	if verify := conf.VerifyToken; verify != nil {
@@ -210,10 +228,10 @@ func NetherNet(conf NetherNetConfig) (Transport, error) {
 	return t, nil
 }
 
-// connectTimeout limits how long a connection may take from its offer to both data channels
+// DefaultConnectTimeout limits how long a connection may take from its offer to both data channels
 // being open. Helix's own rule, beyond BDS, which only has ICE's 30 s: a client that stops after ICE
 // would hold its place forever.
-const connectTimeout = 45 * time.Second
+const DefaultConnectTimeout = 45 * time.Second
 
 // The ICE timings of libwebrtc, which BDS uses: a connection is weak after 2.5 s without
 // hearing from the other side, and dead after 30 s. pion counts failure from the weak point.
@@ -249,17 +267,41 @@ func portMappings(conf NetherNetConfig) ([]nethernet.PortMapping, error) {
 	return mappings, nil
 }
 
-// listenLAN opens BDS's LAN port, or any free one if it is taken, as BDS does.
+// loopback says whether address names this machine alone. A server on such an address opens none of
+// its ports to the network: not the LAN port and not the ones of its connections. Helix's own
+// rule, BDS always listens on every address.
+func loopback(address string) bool {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return false
+	}
+	ip, err := netip.ParseAddr(host)
+	return host == "localhost" || err == nil && ip.IsLoopback()
+}
+
+// LoopbackOnly keeps the connections of se on this machine.
+func LoopbackOnly(se *webrtc.SettingEngine) {
+	se.SetIncludeLoopbackCandidate(true)
+	se.SetIPFilter(net.IP.IsLoopback)
+	se.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
+}
+
+// listenLAN opens BDS's LAN port, or any free one if it is taken, as BDS does. A server on a
+// loopback address opens it there only.
 func listenLAN(conf NetherNetConfig) (*discovery.Listener, error) {
 	id := make([]byte, 8)
 	if _, err := rand.Read(id); err != nil {
 		return nil, fmt.Errorf("network: lan network id: %w", err)
 	}
 	lc := discovery.ListenConfig{NetworkID: binary.LittleEndian.Uint64(id), DisableBroadcast: true, Log: conf.Log}
-	l, err := lc.Listen(fmt.Sprintf(":%d", discovery.DefaultPort))
+	host := ""
+	if loopback(conf.Address) {
+		host, _, _ = net.SplitHostPort(conf.Address)
+	}
+	l, err := lc.Listen(net.JoinHostPort(host, strconv.Itoa(discovery.DefaultPort)))
 	if err != nil {
 		conf.Log.Info("LAN port already occupied, trying ephemeral port", "port", discovery.DefaultPort)
-		return lc.Listen("")
+		return lc.Listen(net.JoinHostPort(host, "0"))
 	}
 	return l, nil
 }
@@ -307,7 +349,7 @@ func (t *netherNetTransport) signIn(conf NetherNetConfig, listen nethernet.Liste
 
 // signedIn signs in once, and returns when the connection ends.
 func (t *netherNetTransport) signedIn(conf NetherNetConfig, listen nethernet.ListenConfig, token func(context.Context) (string, error)) error {
-	ctx, cancel := context.WithTimeout(context.Background(), signingInTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), conf.SignInTimeout)
 	defer cancel()
 	base := conf.DiscoveryURL
 	if base == "" {
@@ -364,11 +406,10 @@ func signalingToken(conf NetherNetConfig) func(context.Context) (string, error) 
 // setSignedIn says whether the server is signed in, which the server list shows.
 func (t *netherNetTransport) setSignedIn(in bool) {
 	t.statusMu.Lock()
+	defer t.statusMu.Unlock()
 	t.signed = in
-	s, ok := t.status, t.hasStatus
-	t.statusMu.Unlock()
-	if ok {
-		t.SetStatus(s)
+	if t.hasStatus {
+		t.publishStatus()
 	}
 }
 
@@ -448,22 +489,28 @@ func (t *netherNetTransport) pass(a accepted) bool {
 // SetStatus gives the server list all of BDS's fields, which a pong has not.
 func (t *netherNetTransport) SetStatus(s Status) {
 	t.statusMu.Lock()
+	defer t.statusMu.Unlock()
 	t.status, t.hasStatus = s, true
-	connection := connectionNetherNet
+	t.publishStatus()
+}
+
+// publishStatus gives the last status to the server list. The caller holds statusMu until it is done:
+// otherwise a status from before signing in could be told after the one from after it, and stay.
+func (t *netherNetTransport) publishStatus() {
+	s, connection := t.status, ConnectionNetherNet
 	if t.signed {
-		connection = connectionSignedIn
+		connection = ConnectionSignedIn
 	}
-	t.statusMu.Unlock()
 	t.handler.Status(endpoint.Status{
 		Connection: connection,
 		ServerName: s.Name, Protocol: int(protocol.CurrentProtocol), Version: protocol.CurrentVersion, LevelName: s.LevelName,
-		PlayerCount: s.Players, MaxPlayerCount: s.MaxPlayers, GameType: s.GameModeID, Hardcore: s.Hardcore,
+		PlayerCount: s.Players, MaxPlayerCount: s.MaxPlayers, GameType: int(s.GameMode), Hardcore: s.Hardcore,
 		OnlineAuth: s.OnlineAuth, SelfSignedAuth: s.SelfSignedAuth,
 	})
 	if t.lan != nil {
 		t.lan.ServerData(&discovery.ServerData{
 			ServerName: s.Name, Protocol: protocol.CurrentProtocol, Version: protocol.CurrentVersion, LevelName: s.LevelName,
-			GameType: int32(s.GameModeID), PlayerCount: int32(s.Players), MaxPlayerCount: int32(s.MaxPlayers), //nolint:gosec // small counts
+			GameType: s.GameMode, PlayerCount: int32(s.Players), MaxPlayerCount: int32(s.MaxPlayers), //nolint:gosec // small counts
 			Hardcore: s.Hardcore, AcceptsOnlineAuth: s.OnlineAuth, AcceptsSelfSignedAuth: s.SelfSignedAuth,
 			Nonce: t.handler.Nonce(), ConnectionType: int32(connection),
 		})
@@ -471,12 +518,12 @@ func (t *netherNetTransport) SetStatus(s Status) {
 }
 
 const (
-	// connectionNetherNet and connectionSignedIn are BDS's connection kinds, without and with
-	// Microsoft's signaling service.
-	connectionNetherNet = 4
-	connectionSignedIn  = 7
-	// signingInTimeout limits one try at signing in.
-	signingInTimeout = time.Minute
+	// ConnectionNetherNet is BDS's connection kind of a server without Microsoft's signaling service.
+	ConnectionNetherNet = 4
+	// ConnectionSignedIn is BDS's connection kind of a server signed in to Microsoft's signaling service.
+	ConnectionSignedIn = 7
+	// DefaultSignInTimeout limits one try at signing in.
+	DefaultSignInTimeout = time.Minute
 	// signalingEnvironment is the environment BDS uses by default.
 	signalingEnvironment = "prod"
 )

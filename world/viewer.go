@@ -12,8 +12,8 @@ import (
 )
 
 // Viewer is a player's two zones in a dimension: the simulation zone,
-// kept loaded, and the view zone, sent to the client and released. Its
-// methods are safe for use by many goroutines at once.
+// kept loaded (with the ring of chunks beside it, edge.go), and the view zone, sent
+// to the client and released. Its methods are safe for use by many goroutines at once.
 type Viewer struct {
 	d *Dimension
 	// id orders the viewers of a region, so they are updated in a fixed
@@ -43,11 +43,19 @@ type Viewer struct {
 	removed bool
 	ready   chan struct{}
 
+	// chunkPks is packetsFor's list of block change packets for this client, reused each
+	// tick; only used while the dimension's mu is held (sendChunkPackets), so one region at
+	// a time.
+	chunkPks []packet.Packet
+
 	// nets are the chunks the client has been told about, for its sub
 	// chunk requests; read on the player's network goroutine.
 	netMu sync.Mutex
-	nets  map[mcdb.ChunkPos]*NetChunk
-	// subAsks is how many more sub chunks the client may ask for, earned at subAskRate up to
+	nets  map[mcdb.ChunkPos]toldChunk
+	// late are the sub chunk requests for chunks that changed since the client was told of them,
+	// answered once the chunk is encoded again (promise); under netMu.
+	late map[mcdb.ChunkPos][]*packet.SubChunkRequest
+	// subAsks is how many more sub chunks the client may ask for, earned at Config.SubChunkRate up to
 	// subAskBank since subAsksAt; under netMu (SubChunks).
 	subAsks   float64
 	subAsksAt time.Time
@@ -56,13 +64,33 @@ type Viewer struct {
 	// was seen.
 	lastCentre mcdb.ChunkPos
 	lastRadius int32
-	known      map[mcdb.ChunkPos]bool // sent, or asked for (waiting)
-	waiting    map[mcdb.ChunkPos]bool
-	queue      []mcdb.ChunkPos
-	held       map[mcdb.ChunkPos]bool
-	readyDone  bool
-	unflushed  bool
-	scratch    []mcdb.ChunkPos
+	// across is how many chunks wide the view is, 0 before the first Move; set by the viewer's
+	// region under d.mu.
+	across  int
+	known   map[mcdb.ChunkPos]bool // sent, or asked for (waiting)
+	waiting map[mcdb.ChunkPos]bool
+	// turn is its place among the players whose chunks are made, and turnLeft how many more
+	// chunks it may ask for in it (nextTurn).
+	turn, turnLeft int64
+	queue          []mcdb.ChunkPos
+	// held are the chunks it keeps loaded: true in the simulation zone, false beside it
+	// (edge.go).
+	held      map[mcdb.ChunkPos]bool
+	readyDone bool
+	unflushed bool
+	scratch   []mcdb.ChunkPos
+	orders    []loadOrder // scratch of reorderLoads
+	// heading is how far its last move to another chunk took it, zero for one as far as its
+	// view.
+	heading mcdb.ChunkPos
+	// edge are the chunks held beside the zone, the ring holdEdge works out.
+	edge []mcdb.ChunkPos
+	// touched are the chunks of the view past the ring held because something read or wrote
+	// there (holdTouched), held false until they leave the view.
+	touched []mcdb.ChunkPos
+	// areasSeen is the turn of the ticking areas (tickingBoxes.turn) its edge was last worked
+	// out for: a new turn has it work the edge out again.
+	areasSeen uint64
 	// nextQueue and nextScratch are the zones planViewer worked out on an idle core for
 	// planCentre and planRadius, when planned; updateViewer takes them.
 	nextQueue, nextScratch []mcdb.ChunkPos
@@ -79,7 +107,7 @@ type Viewer struct {
 func (d *Dimension) AddViewer(send func(pk packet.Packet), flush func()) *Viewer {
 	v := &Viewer{
 		d: d, out: send, flush: flush, ready: make(chan struct{}), lastRadius: -1,
-		nets: map[mcdb.ChunkPos]*NetChunk{}, known: map[mcdb.ChunkPos]bool{},
+		nets: map[mcdb.ChunkPos]toldChunk{}, late: map[mcdb.ChunkPos][]*packet.SubChunkRequest{}, known: map[mcdb.ChunkPos]bool{},
 		waiting: map[mcdb.ChunkPos]bool{}, held: map[mcdb.ChunkPos]bool{},
 	}
 	d.mu.Lock()
@@ -90,9 +118,13 @@ func (d *Dimension) AddViewer(send func(pk packet.Packet), flush func()) *Viewer
 	r.viewers = append(r.viewers, v)
 	v.region = r
 	d.viewers[v] = struct{}{}
+	d.countPlayers()
 	d.schedule(r)
 	return v
 }
+
+// viewSide is how many chunks wide a view of radius chunks is.
+func viewSide(radius int32) int { return 2*int(radius) + 1 }
 
 // Move sets the centre of the zones, a chunk position, and the view
 // radius in chunks. Runs: anywhere.
@@ -127,52 +159,135 @@ func (v *Viewer) send(pk packet.Packet) {
 }
 
 const (
-	// subAskRate is how many sub chunks a second a client may ask for, and subAskBank how many it
-	// may ask for at once: a whole view of 32 chunks is about 100,000, which a joining client asks
-	// for over a few seconds.
-	subAskRate = 16384
-	subAskBank = 1 << 17
+	// DefaultSubChunkRate is Config.SubChunkRate when it is 0, and subAskBank how many sub chunks a
+	// client may ask for at once: a whole view of 32 chunks is about 100,000, which a joining
+	// client asks for over a few seconds.
+	DefaultSubChunkRate = 16384
+	subAskBank          = 1 << 17
 	// maxUnknownSubAsks is how many sub chunks of chunks the client was not sent one request may
 	// ask for. A vanilla client asks only for chunks it was sent; a few may have just left its
 	// view.
 	maxUnknownSubAsks = 64
 )
 
-// SubChunks answers the client's request for sub chunks of chunks it was sent, or returns nil
-// to ignore it. Beyond BDS (Helix's own rule against floods): a request asking for more than
+// SubChunks answers the client's request for sub chunks of chunks it was sent, or returns false
+// to ignore it. The answer has the blocks of now, as BDS's: a chunk that changed since its
+// LevelChunk is encoded again first, and its sub chunks follow in an answer of their own a tick
+// or so later. Beyond BDS (Helix's own rule against floods): a request asking for more than
 // maxUnknownSubAsks sub chunks of chunks the client was not sent (another dimension included),
-// or for more than the client has earned at subAskRate, is ignored without building an answer.
+// or for more than the client has earned at Config.SubChunkRate, is ignored without building an answer.
 // Called on the player's network goroutine.
-func (v *Viewer) SubChunks(pk *packet.SubChunkRequest) *packet.SubChunk {
+func (v *Viewer) SubChunks(pk *packet.SubChunkRequest) bool {
 	v.netMu.Lock()
-	defer v.netMu.Unlock()
 	now := time.Now()
 	if v.subAsksAt.IsZero() {
 		v.subAsks = subAskBank
 	} else {
-		v.subAsks = min(v.subAsks+now.Sub(v.subAsksAt).Seconds()*subAskRate, subAskBank)
+		v.subAsks = min(v.subAsks+now.Sub(v.subAsksAt).Seconds()*float64(v.d.conf.SubChunkRate), subAskBank)
 	}
 	v.subAsksAt = now
 	if float64(len(pk.Offsets)) > v.subAsks || v.unknownSubAsks(pk) > maxUnknownSubAsks {
-		return nil
+		v.netMu.Unlock()
+		return false
 	}
 	v.subAsks -= float64(len(pk.Offsets))
 	resp := &packet.SubChunk{Dimension: pk.Dimension, Position: pk.Position}
 	resp.SubChunkEntries = make([]protocol.SubChunkEntry, 0, len(pk.Offsets))
+	var (
+		// last is the chunk of the entry before, for a request has many of one chunk, and at its
+		// position, if sent is set: the client was told of that chunk.
+		last toldChunk
+		at   mcdb.ChunkPos
+		sent bool
+		late *packet.SubChunkRequest // of last, when it has to be encoded again
+		ask  []mcdb.ChunkPos         // the chunks to have encoded again
+	)
 	for _, off := range pk.Offsets {
 		if pk.Dimension != int32(v.d.conf.Dim) {
 			resp.SubChunkEntries = append(resp.SubChunkEntries, protocol.SubChunkEntry{Offset: off, Result: protocol.SubChunkResultInvalidDimension})
 			continue
 		}
 		pos := mcdb.ChunkPos{pk.Position[0] + int32(off[0]), pk.Position[2] + int32(off[2])}
-		nc, ok := v.nets[pos]
-		if !ok {
+		if !sent || pos != at {
+			if sent {
+				v.asked(at, last)
+			}
+			last, sent = v.nets[pos]
+			at, late = pos, nil
+			if now := v.d.cache.get(pos); sent && last.nc == nil && now != nil {
+				last.nc = now // a chunk the client had all of and asks for again
+			} else if sent && (last.nc == nil || now != last.nc) {
+				late = &packet.SubChunkRequest{Dimension: pk.Dimension, Position: pk.Position}
+				if v.late[pos] = append(v.late[pos], late); len(v.late[pos]) == 1 {
+					ask = append(ask, pos)
+				}
+			}
+		}
+		if !sent {
 			resp.SubChunkEntries = append(resp.SubChunkEntries, protocol.SubChunkEntry{Offset: off, Result: protocol.SubChunkResultChunkNotFound})
 			continue
 		}
-		resp.SubChunkEntries = append(resp.SubChunkEntries, nc.entry(off, pk.Position[1]+int32(off[1])))
+		if late != nil {
+			late.Offsets = append(late.Offsets, off)
+			continue
+		}
+		y := pk.Position[1] + int32(off[1])
+		resp.SubChunkEntries = append(resp.SubChunkEntries, last.nc.entry(off, y))
+		last.left &^= last.nc.section(y)
 	}
-	return resp
+	if sent {
+		v.asked(at, last)
+	}
+	if len(resp.SubChunkEntries) > 0 || len(pk.Offsets) == 0 {
+		v.sendAnswer(resp)
+		v.flush()
+	} else {
+		v.netMu.Unlock()
+	}
+	if len(ask) > 0 {
+		v.d.postViewer(v, func(*Region) { v.askLate(ask) })
+	}
+	return true
+}
+
+// asked notes which sub chunks of the chunk at pos the client has still to ask for. Once it has
+// them all the chunk is only kept for as long as the dimension's cache does: clients rarely ask
+// twice, and what every player sees would take 30 KB a chunk. Under netMu.
+func (v *Viewer) asked(pos mcdb.ChunkPos, now toldChunk) {
+	if now.left == 0 && now.nc != nil {
+		v.d.cache.keep(now.nc)
+		now.nc = nil
+	}
+	v.nets[pos] = now
+}
+
+// askLate has the chunks at ps, which changed since the client was told of them, encoded again
+// for the requests put off (late). Runs: owner of v's region.
+func (v *Viewer) askLate(ps []mcdb.ChunkPos) {
+	for _, pos := range ps {
+		v.netMu.Lock()
+		asked := len(v.late[pos]) > 0
+		v.netMu.Unlock()
+		// One it waits for already (it left the view and came back) is on its way.
+		if asked && !v.waiting[pos] {
+			v.d.want(pos, v)
+		}
+	}
+}
+
+// sendAnswer queues resps for the client and unlocks netMu, which the caller holds since it
+// picked the chunks they are made of: a block change after that finds its way to the client
+// behind them, not before them where the client would lose it.
+func (v *Viewer) sendAnswer(resps ...*packet.SubChunk) {
+	v.sendMu.Lock()
+	v.netMu.Unlock()
+	defer v.sendMu.Unlock()
+	if v.closed {
+		return
+	}
+	for _, resp := range resps {
+		v.out(resp)
+	}
 }
 
 // unknownSubAsks counts the sub chunks pk asks for of chunks the client was not sent, stopping
@@ -215,7 +330,7 @@ func (r *Region) planViewer(i int) {
 		return
 	}
 	v.nextQueue = chunksInRadius(v.nextQueue, centre, radius)
-	v.nextScratch = chunksInRadius(v.nextScratch, centre, min(r.d.conf.SimulationDistance, radius))
+	v.nextScratch = chunksSimulated(v.nextScratch, centre, min(r.d.conf.SimulationDistance, radius))
 	v.planCentre, v.planRadius, v.planned = centre, radius, true
 }
 
@@ -238,12 +353,12 @@ func (r *Region) updateViewer(v *Viewer) bool {
 		return false
 	}
 	sim := min(r.d.conf.SimulationDistance, radius)
-	if centre != v.lastCentre || radius != v.lastRadius || v.queue == nil {
+	if centre != v.lastCentre || radius != v.lastRadius || v.queue == nil || v.areasSeen != r.d.tickingAreas.turn.Load() {
 		r.rezone(v, centre, radius, sim)
 	}
 	v.planned = false
 	r.sendQueued(v)
-	if !v.readyDone && simulationSent(v, centre, sim) {
+	if !v.readyDone && simulationSent(v) {
 		v.readyDone = true
 		close(v.ready)
 	}
@@ -256,19 +371,39 @@ func (r *Region) dropViewer(v *Viewer) {
 		r.release(pos)
 	}
 	clear(v.held)
+	v.touched = v.touched[:0]
 	for pos := range v.waiting {
 		r.d.unwant(pos, v)
 	}
 	clear(v.waiting)
+	v.netMu.Lock()
+	clear(v.nets)
+	for pos := range v.late {
+		r.d.unwant(pos, v)
+	}
+	clear(v.late)
+	v.netMu.Unlock()
 	r.d.mu.Lock()
 	delete(r.d.viewers, v)
+	r.d.countPlayers()
 	r.d.mu.Unlock()
 }
 
 // rezone gives the viewer its zones around centre: chunks out of the view radius are
 // forgotten, the send queue is rebuilt (or taken from the plan made in parallel), and the
-// simulation zone of radius sim is held and what left it released.
+// simulation zone of radius sim is held, with what its blocks reach (holdEdge), and the rest
+// released.
 func (r *Region) rezone(v *Viewer, centre mcdb.ChunkPos, radius, sim int32) {
+	v.heading = mcdb.ChunkPos{}
+	if v.lastRadius >= 0 && dist2(centre, v.lastCentre) <= int64(radius)*int64(radius) {
+		v.heading = mcdb.ChunkPos{centre[0] - v.lastCentre[0], centre[1] - v.lastCentre[1]}
+	}
+	if side := viewSide(radius); side != v.across {
+		r.d.mu.Lock()
+		v.across = side
+		r.d.countPlayers()
+		r.d.mu.Unlock()
+	}
 	v.lastCentre, v.lastRadius = centre, radius
 	v.netMu.Lock()
 	for pos := range v.known {
@@ -279,6 +414,10 @@ func (r *Region) rezone(v *Viewer, centre mcdb.ChunkPos, radius, sim int32) {
 				r.d.unwant(pos, v)
 			}
 			delete(v.nets, pos)
+			if _, ok := v.late[pos]; ok {
+				delete(v.late, pos)
+				r.d.unwant(pos, v)
+			}
 		}
 	}
 	v.netMu.Unlock()
@@ -287,22 +426,72 @@ func (r *Region) rezone(v *Viewer, centre mcdb.ChunkPos, radius, sim int32) {
 		v.scratch, v.nextScratch = v.nextScratch, v.scratch
 	} else {
 		v.queue = chunksInRadius(v.queue, centre, radius)
-		v.scratch = chunksInRadius(v.scratch, centre, sim)
+		v.scratch = chunksSimulated(v.scratch, centre, sim)
 	}
 	inSim := make(map[mcdb.ChunkPos]bool, len(v.scratch))
 	for _, pos := range v.scratch {
 		inSim[pos] = true
-		if !v.held[pos] {
-			v.held[pos] = true
-			r.hold(pos)
+		if _, ok := v.held[pos]; !ok {
+			r.holdAs(pos, v.zonePriority(pos))
 		}
+		v.held[pos] = true
+		r.wakeEntities(pos)
 	}
 	for pos := range v.held {
 		if !inSim[pos] {
-			delete(v.held, pos)
-			r.release(pos)
+			v.held[pos] = false
 		}
 	}
+	r.holdEdge(v)
+	r.shuffleZone(v)
+	r.reorderLoads(v)
+}
+
+// loadDist is the squared distance in chunks of pos from v for the order chunks are loaded in:
+// one behind a moving player counts as past its view, so it comes after all those ahead.
+func (v *Viewer) loadDist(pos mcdb.ChunkPos) int64 {
+	d := dist2(pos, v.lastCentre)
+	if (pos[0]-v.lastCentre[0])*v.heading[0]+(pos[1]-v.lastCentre[1])*v.heading[1] < 0 {
+		d += int64(v.lastRadius) * int64(v.lastRadius)
+	}
+	return d
+}
+
+// zonePriority is how urgent v needs the chunk at pos, which it holds loaded. The chunks a player
+// who joins waits for to be spawned come first, one player's after another's so that the first
+// need not wait for the last; then the nearest to any player.
+func (v *Viewer) zonePriority(pos mcdb.ChunkPos) priority {
+	turn := int64(maxTurn)
+	if !v.readyDone && inSimulation(pos, v.lastCentre, v.d.conf.SimulationDistance) {
+		turn = int64(min(v.id, maxTurn-1)) //nolint:gosec // below maxTurn
+	}
+	return zonePriority(turn, v.loadDist(pos))
+}
+
+// reorderLoads puts the loads under way for v in the order of their distance (loadDist) to where
+// it is now. They were asked for as it came by, and a player who flies faster than chunks are made
+// would otherwise get those about to leave its view first, and those ahead when it has passed
+// them too.
+func (r *Region) reorderLoads(v *Viewer) {
+	if len(r.loading) == 0 && len(v.waiting) == 0 {
+		return
+	}
+	v.orders = v.orders[:0]
+	if len(r.loading) > 0 {
+		for pos := range v.held {
+			if r.loading[pos] != nil {
+				v.orders = append(v.orders, loadOrder{pos: pos, prio: v.zonePriority(pos), atLeast: r.holds[pos] > 1})
+			}
+		}
+	}
+	r.d.loadMu.Lock()
+	for pos := range v.waiting {
+		if r.loading[pos] == nil {
+			v.orders = append(v.orders, loadOrder{pos: pos, prio: viewPriority(v.turn, v.loadDist(pos)), atLeast: len(r.d.waiters[pos]) > 1})
+		}
+	}
+	r.d.loadMu.Unlock()
+	r.d.pool.reorder(v.orders)
 }
 
 // ViewerChunkZone reports where the chunk at pos stands for the viewer: sent when its
@@ -327,17 +516,50 @@ func (r *Region) sendQueued(v *Viewer) {
 		}
 		n++
 		v.known[pos] = true
-		if nc := r.netChunk(pos); nc != nil {
-			v.deliver(nc)
+		if nc := r.netChunk(pos); nc != nil && r.deliver(v, nc) {
 			sent++
 			continue
 		}
 		v.waiting[pos] = true
 		r.d.want(pos, v)
 	}
+	r.encodeAhead(v)
 	if sent > 0 {
 		v.unflushed = true
 	}
+}
+
+// encodeAhead asks already for the chunks of the next tick's share of v's queue that are loaded
+// here but not encoded, which nobody saw until now: they reach v no later than encoded ones.
+func (r *Region) encodeAhead(v *Viewer) {
+	for _, pos := range v.queue[:min(len(v.queue), chunksPerTick)] {
+		if len(v.waiting) >= maxWaiting {
+			return
+		}
+		c, ok := r.chunks[pos]
+		if !ok || v.known[pos] || c.net.Value() != nil {
+			continue
+		}
+		r.encode(c)
+		v.known[pos], v.waiting[pos] = true, true
+		r.d.want(pos, v)
+	}
+}
+
+// nextTurn is the turn v's next chunk is made in. The workers finish the chunks of one turn
+// before those of the next, so they fill one player's view after another's. Filling them all at
+// once would need the terrain around every one of them at the same time: more than a generator
+// keeps, and with ten players joining far apart each chunk was generated twelve times over. A
+// turn is two views' worth of chunks, longestTurn at most, so a player who flies on and on, or
+// sees very far, lets the others through.
+// The zones that tick come before every view (prioZone). Runs: owner of v's region.
+func (v *Viewer) nextTurn() int64 {
+	if v.turnLeft <= 0 {
+		side := int64(viewSide(v.lastRadius))
+		v.turn, v.turnLeft = v.d.viewTurns.Add(1), min(2*side*side, longestTurn)
+	}
+	v.turnLeft--
+	return v.turn
 }
 
 // far reports whether the section of pos is more than MergeDistance
@@ -365,10 +587,15 @@ func (r *Region) far(pos mcdb.ChunkPos) bool {
 // lose its entity in the next visibility pass, and the work queued for it
 // goes with it. The caller drops it from the region's viewers.
 func (r *Region) moveViewer(v *Viewer, centre mcdb.ChunkPos) {
+	if i := slices.IndexFunc(r.players, func(o *Entity) bool { return o.conf.Viewer == v }); i >= 0 {
+		// Another region's from here on, apart from the chunks it is tied to.
+		r.SaveTied(r.players[i])
+	}
 	for pos := range v.held {
 		r.release(pos)
 	}
 	clear(v.held)
+	v.touched = v.touched[:0]
 	// It holds nothing now, so the new region zones it whatever its centre is then: back where
 	// it was zoned before the new region first sees it, it would otherwise look unmoved.
 	v.lastRadius = -1
@@ -389,7 +616,7 @@ func (r *Region) moveViewer(v *Viewer, centre mcdb.ChunkPos) {
 	}
 	v.region = dst
 	if e != nil {
-		e.region = nil
+		e.setRegion(nil)
 	}
 	r.inMu.Lock()
 	var queued []entry
@@ -417,29 +644,58 @@ func (r *Region) arriveViewer(v *Viewer, e *Entity) {
 	}
 }
 
-// simulationSent reports whether every chunk of v's simulation zone around
-// centre was sent.
-func simulationSent(v *Viewer, centre mcdb.ChunkPos, sim int32) bool {
-	for x := -sim; x <= sim; x++ {
-		for z := -sim; z <= sim; z++ {
-			pos := mcdb.ChunkPos{centre[0] + x, centre[1] + z}
-			if x*x+z*z <= sim*sim && (!v.known[pos] || v.waiting[pos]) {
-				return false
-			}
+// simulationSent reports whether every chunk of v's simulation zone (v.scratch) that is in its
+// view was sent. A view no wider than the zone leaves out the corners of its tips.
+func simulationSent(v *Viewer) bool {
+	for _, pos := range v.scratch {
+		if inDisc(pos, v.lastCentre, v.lastRadius) && (!v.known[pos] || v.waiting[pos]) {
+			return false
 		}
 	}
 	return true
 }
 
-// arrived gives v a chunk it may be waiting for, on its region's tick. It
-// is flushed at the end of the tick.
+// promise gives the client's sub chunk requests nc, whose LevelChunk is on its way (arrived).
+// From here on v gets the chunk's block changes too: they are queued behind it, so none made
+// before the LevelChunk goes out is lost. Requests put off until the chunk was encoded again are
+// answered here. Runs: anywhere.
+func (v *Viewer) promise(nc *NetChunk) {
+	v.netMu.Lock()
+	v.nets[nc.pos] = told(nc)
+	late := v.late[nc.pos]
+	if len(late) == 0 {
+		v.netMu.Unlock()
+		return
+	}
+	delete(v.late, nc.pos)
+	resps := make([]*packet.SubChunk, 0, len(late))
+	for _, pk := range late {
+		resp := &packet.SubChunk{Dimension: pk.Dimension, Position: pk.Position}
+		resp.SubChunkEntries = make([]protocol.SubChunkEntry, 0, len(pk.Offsets))
+		for _, off := range pk.Offsets {
+			resp.SubChunkEntries = append(resp.SubChunkEntries, nc.entry(off, pk.Position[1]+int32(off[1])))
+		}
+		resps = append(resps, resp)
+	}
+	v.sendAnswer(resps...)
+}
+
+// arrived sends v a chunk it was promised, on its region's tick, unless the chunk left its view
+// meanwhile. It is flushed at the end of the tick.
 func (v *Viewer) arrived(pos mcdb.ChunkPos, nc *NetChunk) {
-	if !v.waiting[pos] {
+	v.netMu.Lock()
+	has, promised := v.nets[pos]
+	if (has.nc == nc || has.nc == nil) && !v.known[pos] {
+		delete(v.nets, pos)
+	}
+	v.netMu.Unlock()
+	v.unflushed = true // promise may have answered requests put off
+	// One that left the view and came back was asked for again: the promise of now counts.
+	if !v.waiting[pos] || !promised {
 		return
 	}
 	delete(v.waiting, pos)
-	v.deliver(nc)
-	v.unflushed = true
+	v.send(nc.level)
 }
 
 // sendEntity queues an entity packet for the client, flushed at the end of
@@ -474,12 +730,18 @@ func (v *Viewer) SetRaw(fn func(b []byte) bool) {
 	v.sendMu.Unlock()
 }
 
-// deliver sends the chunk to the client.
-func (v *Viewer) deliver(nc *NetChunk) {
-	v.netMu.Lock()
-	v.nets[nc.pos] = nc
-	v.netMu.Unlock()
+// deliver sends v the chunk nc, false if nc went out of date meanwhile: a chunk of another
+// region can change until v is known to have it.
+func (r *Region) deliver(v *Viewer, nc *NetChunk) bool {
+	v.promise(nc)
+	if _, own := r.chunks[nc.pos]; !own && r.d.cache.get(nc.pos) != nc {
+		v.netMu.Lock()
+		delete(v.nets, nc.pos)
+		v.netMu.Unlock()
+		return false
+	}
 	v.send(nc.level)
+	return true
 }
 
 // ChunkPos returns the chunk position of block coordinates x and z.

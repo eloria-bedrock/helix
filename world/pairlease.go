@@ -16,7 +16,7 @@ func (d *Dimension) tryRegionPairLease(a, b *Region) *regionPairLease {
 }
 
 func (d *Dimension) readyPair(a, b *Region) bool {
-	return !d.closing && len(d.parked) == 0 && a != nil && b != nil &&
+	return !d.held && !d.closing && len(d.parked) == 0 && a != nil && b != nil &&
 		a.d == d && b.d == d && a.state == stateReady && b.state == stateReady && !a.leased && !b.leased
 }
 

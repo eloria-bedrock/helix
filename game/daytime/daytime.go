@@ -1,17 +1,33 @@
 // Package daytime is the world's clock and what the time of day means for the sky, as BDS
 // 1.26.60 has it: the overworld clock, the sun's angle, how dark the sky is, and what a
 // daylight sensor reads.
+//
+// API: advanced (may change with Minecraft versions).
 package daytime
 
 import (
+	"fmt"
 	"math"
 	"sync/atomic"
 
+	"github.com/helix-bedrock/helix-data/identifier"
 	"github.com/helix-bedrock/helix/game/direction"
+	"github.com/helix-bedrock/protocol/nbt"
+	"github.com/helix-bedrock/world/nbtkey"
 )
 
 // DayLength is the ticks in one day.
 const DayLength = 24000
+
+// The moon goes through moonPhases phases, one a day, from FullMoon.
+const (
+	moonPhases = 8
+	// FullMoon is the phase of the first day.
+	FullMoon = 0
+)
+
+// MoonPhase is the moon's phase, 0 to 7, at a time counted from the world's first day.
+func MoonPhase(t int64) int { return int(((t/DayLength)%moonPhases + moonPhases) % moonPhases) }
 
 // OverworldClockName is the name of the clock days run on, and OverworldClockID its ID.
 const (
@@ -22,6 +38,22 @@ const (
 // MarkerPeriod is how often each marker comes round.
 const MarkerPeriod = DayLength
 
+// The names of the markers, without the namespace they are sent with.
+const (
+	// MarkerSunrise is the marker at 23000 ticks.
+	MarkerSunrise = "sunrise"
+	// MarkerDay is the marker at 1000 ticks.
+	MarkerDay = "day"
+	// MarkerNoon is the marker at 6000 ticks.
+	MarkerNoon = "noon"
+	// MarkerSunset is the marker at 12000 ticks.
+	MarkerSunset = "sunset"
+	// MarkerNight is the marker at 13000 ticks.
+	MarkerNight = "night"
+	// MarkerMidnight is the marker at 18000 ticks.
+	MarkerMidnight = "midnight"
+)
+
 // Marker is a named moment of the day on a clock.
 type Marker struct {
 	ID   uint64
@@ -31,19 +63,22 @@ type Marker struct {
 
 // Markers are the overworld clock's markers, in BDS's order, read from a running BDS.
 var Markers = [...]Marker{
-	{2625810911898139949, "minecraft:sunrise", 23000},
-	{4918950784056990566, "minecraft:night", 13000},
-	{6827470627776846754, "minecraft:noon", 6000},
-	{11262090321339182944, "minecraft:midnight", 18000},
-	{13638948813458750018, "minecraft:day", 1000},
-	{16664792990819124822, "minecraft:sunset", 12000},
+	{2625810911898139949, identifier.Prefix + MarkerSunrise, 23000},
+	{4918950784056990566, identifier.Prefix + MarkerNight, 13000},
+	{6827470627776846754, identifier.Prefix + MarkerNoon, 6000},
+	{11262090321339182944, identifier.Prefix + MarkerMidnight, 18000},
+	{13638948813458750018, identifier.Prefix + MarkerDay, 1000},
+	{16664792990819124822, identifier.Prefix + MarkerSunset, 12000},
 }
 
 // clockState is the clock's reading at a world tick.
 type clockState struct {
-	time  int32
-	at    int64
-	cycle bool
+	// time is the clock's time at the world tick at.
+	time int32
+	at   int64
+	// cycle is the dodaylightcycle game rule, paused what /time pause and resume switch. The clock
+	// runs with the one on and the other off.
+	cycle, paused bool
 }
 
 // Clock is the overworld's clock. It is worked out from the world's tick rather than counted
@@ -64,7 +99,7 @@ func NewClock(ticks func() int64, time int32, cycle bool) *Clock {
 // Time returns the clock's time. It stops at the largest int32 rather than wrapping.
 func (c *Clock) Time() int32 {
 	s := c.state.Load()
-	if !s.cycle {
+	if !s.cycle || s.paused {
 		return s.time
 	}
 	t := int64(s.time) + c.ticks() - s.at
@@ -74,17 +109,79 @@ func (c *Clock) Time() int32 {
 	return int32(t) //nolint:gosec // range checked above
 }
 
-// Set changes the time.
-func (c *Clock) Set(time int32) {
-	c.state.Store(&clockState{time: time, at: c.ticks(), cycle: c.state.Load().cycle})
+// change replaces the reading with the one fn makes of it as it is now.
+func (c *Clock) change(fn func(s *clockState)) {
+	for {
+		old := c.state.Load()
+		s := clockState{time: c.Time(), at: c.ticks(), cycle: old.cycle, paused: old.paused}
+		fn(&s)
+		if c.state.CompareAndSwap(old, &s) {
+			return
+		}
+	}
 }
+
+// Set changes the time.
+func (c *Clock) Set(time int32) { c.change(func(s *clockState) { s.time = time }) }
 
 // Cycle reports whether days pass, the dodaylightcycle game rule.
 func (c *Clock) Cycle() bool { return c.state.Load().cycle }
 
 // SetCycle starts or stops days passing.
-func (c *Clock) SetCycle(on bool) {
-	c.state.Store(&clockState{time: c.Time(), at: c.ticks(), cycle: on})
+func (c *Clock) SetCycle(on bool) { c.change(func(s *clockState) { s.cycle = on }) }
+
+// Paused reports whether the clock was paused by itself, beside the dodaylightcycle game rule.
+func (c *Clock) Paused() bool { return c.state.Load().paused }
+
+// SetPaused stops the clock where it is, or lets it go on from there when the game rule does. The
+// world keeps it.
+func (c *Clock) SetPaused(on bool) { c.change(func(s *clockState) { s.paused = on }) }
+
+// Tags of the world's clocks as BDS saves them.
+const (
+	// tagClocks is the list of clocks, each with its name (nbtkey.Name).
+	tagClocks = "clocks"
+	// tagPaused says a clock is paused, and tagTime is its time. BDS leaves a clock whose time is
+	// not a TAG_Int running.
+	tagPaused = "IsPaused"
+	tagTime   = "Time"
+)
+
+// Save encodes the clock as BDS saves the world's clocks.
+func (c *Clock) Save() ([]byte, error) {
+	var paused uint8
+	if c.Paused() {
+		paused = 1
+	}
+	value, err := nbt.MarshalEncoding(map[string]any{tagClocks: []any{map[string]any{
+		tagPaused: paused, nbtkey.Name: OverworldClockName, tagTime: c.Time(),
+	}}}, nbt.LittleEndian)
+	if err != nil {
+		return nil, fmt.Errorf("daytime: encode clocks: %w", err)
+	}
+	return value, nil
+}
+
+// LoadPaused pauses the clock if value, what Save made, says so. The time is not read from it: the
+// world's level.dat has it, as for BDS, so it does not matter that some versions of Helix saved it as
+// a TAG_Long. An empty value leaves the clock running.
+func (c *Clock) LoadPaused(value []byte) error {
+	if len(value) == 0 {
+		return nil
+	}
+	var saved map[string]any
+	if err := nbt.UnmarshalEncoding(value, &saved, nbt.LittleEndian); err != nil {
+		return fmt.Errorf("daytime: read clocks: %w", err)
+	}
+	clocks, _ := saved[tagClocks].([]any)
+	for _, v := range clocks {
+		clock, _ := v.(map[string]any)
+		if clock[nbtkey.Name] == OverworldClockName {
+			paused, _ := clock[tagPaused].(uint8)
+			c.SetPaused(paused != 0)
+		}
+	}
+	return nil
 }
 
 // tableScale turns radians into steps of BDS's sine table, which all of this is read through.
@@ -150,13 +247,11 @@ func SensorSignal(sky uint8, angle float32, darken int32, inverted bool) int32 {
 	return min(max(power, 0), 15)
 }
 
-// markerPrefix is what the names of the markers start with.
-const markerPrefix = "minecraft:"
-
-// MarkerTime returns the time of day of the marker called name, such as noon.
+// MarkerTime returns the time of day of the marker called name, such as noon or
+// minecraft:noon.
 func MarkerTime(name string) (int32, bool) {
 	for _, m := range Markers {
-		if m.Name == markerPrefix+name {
+		if m.Name == identifier.Full(name) {
 			return m.Time, true
 		}
 	}
@@ -179,10 +274,23 @@ func NextOccurrence(now, timeOfDay int32) int32 {
 	return now
 }
 
-// Added is now moved on by n, stopping at the largest int32.
-func Added(now, n int32) int32 {
-	if now > math.MaxInt32-n {
-		return math.MaxInt32
+// PreviousOccurrence is the last time the time of day came round, now included. False says
+// it never has: it is still to come on the first day.
+func PreviousOccurrence(now, timeOfDay int32) (int32, bool) {
+	at := SameDay(now, timeOfDay)
+	if at > now {
+		at -= DayLength
 	}
-	return now + n
+	return at, at >= 0
+}
+
+// SameDay is the time of day on the day the clock shows, before or after now.
+func SameDay(now, timeOfDay int32) int32 {
+	at := int64(now-now%DayLength) + int64(timeOfDay)
+	return int32(min(at, math.MaxInt32)) //nolint:gosec // capped
+}
+
+// Added is now moved on by n, or back with n below 0, stopping at the largest int32.
+func Added(now, n int32) int32 {
+	return int32(min(int64(now)+int64(n), math.MaxInt32)) //nolint:gosec // capped
 }

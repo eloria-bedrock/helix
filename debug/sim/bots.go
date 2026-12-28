@@ -7,9 +7,11 @@ import (
 	"time"
 
 	"github.com/go-gl/mathgl/mgl32"
-	"github.com/helix-bedrock/helix/player"
+	"github.com/google/uuid"
+	"github.com/helix-bedrock/helix/actor/player"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
+	"github.com/helix-bedrock/protocol/login"
 )
 
 const (
@@ -23,19 +25,32 @@ const (
 // block actions to send with this tick's input. It runs on the bot's own goroutine.
 type BotFunc func(w *World, b *Bot, i, tick int) []protocol.PlayerBlockAction
 
-// bots are the bots of a run and the goroutines driving them.
-type bots struct {
-	list []*Bot
-	lat  latencies
+// Bots are the bots of a run and the goroutines driving them.
+type Bots struct {
+	// List is the bots, bot i at index i.
+	List []*Bot
+	lat  Latencies
 	stop chan struct{}
 	wg   sync.WaitGroup
 	// joined is how long the logins took, all bots together.
 	joined time.Duration
 }
 
-// joinBots logs n bots in, joinAtOnce at a time, and gives them the game mode.
-func (w *World) joinBots(ctx context.Context, n int, mode int32) (*bots, error) {
-	bs := &bots{list: make([]*Bot, n), stop: make(chan struct{})}
+// JoinBots logs n bots in and gives them the game mode.
+func (w *World) JoinBots(ctx context.Context, n int, mode int32) (*Bots, error) {
+	bs, err := w.login(ctx, n)
+	if err != nil {
+		return nil, err
+	}
+	return bs, w.setGameMode(ctx, n, mode)
+}
+
+// botName is bot i's player name.
+func botName(i int) string { return fmt.Sprintf("bot%d", i) }
+
+// login logs n bots in, joinAtOnce at a time.
+func (w *World) login(ctx context.Context, n int) (*Bots, error) {
+	bs := &Bots{List: make([]*Bot, n), stop: make(chan struct{})}
 	start := time.Now()
 	sem := make(chan struct{}, joinAtOnce)
 	errs := make(chan error, n)
@@ -46,53 +61,63 @@ func (w *World) joinBots(ctx context.Context, n int, mode int32) (*bots, error) 
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			b, err := newBot(ctx, w.memory, fmt.Sprintf("bot%d", i), uint64(botSeed+i), &bs.lat) //nolint:gosec // small
+			b, err := w.loginBot(ctx, i, &bs.lat)
 			if err != nil {
 				errs <- err
 				return
 			}
-			bs.list[i] = b
+			bs.List[i] = b
 		}()
 	}
 	wg.Wait()
 	close(errs)
 	if err := <-errs; err != nil {
-		bs.close()
+		bs.Close()
 		return nil, err
 	}
 	bs.joined = time.Since(start)
-	return bs, w.setGameMode(ctx, bs.list, mode)
+	return bs, nil
 }
 
-// setGameMode gives every bot's player the game mode, on the owner of its entity.
-func (w *World) setGameMode(ctx context.Context, list []*Bot, mode int32) error {
-	for _, b := range list {
-		p, ok := w.Host.FindName(b.Name)
+// loginBot logs bot i in.
+func (w *World) loginBot(ctx context.Context, i int, lat *Latencies) (*Bot, error) {
+	c, err := w.dial()
+	if err != nil {
+		return nil, fmt.Errorf("sim: dial: %w", err)
+	}
+	id := login.IdentityData{Identity: uuid.NewString(), DisplayName: botName(i)}
+	return joinOver(ctx, c, id, uuid.NewString(), uint64(botSeed+i), lat, nil, w.view) //nolint:gosec // small
+}
+
+// setGameMode gives the player of each of the first n bots the game mode, on the owner of its entity.
+func (w *World) setGameMode(ctx context.Context, n int, mode int32) error {
+	for i := range n {
+		p, ok := w.Host.FindName(botName(i))
 		if !ok {
-			return fmt.Errorf("sim: %s is not online", b.Name)
+			return fmt.Errorf("sim: %s is not online", botName(i))
 		}
-		if err := w.Do(ctx, chunkOf(p.State().Position), func(*world.Region) { p.SetGameMode(mode) }); err != nil {
+		if err := w.Do(ctx, ChunkOf(p.State().Position), func(*world.Region) { p.SetGameMode(mode) }); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// drive starts one goroutine per bot sending its input every 50 ms, as a client does.
-func (bs *bots) drive(w *World, fn BotFunc) {
-	for i, b := range bs.list {
+// Drive starts one goroutine per bot sending its input every 50 ms, as a client does.
+func (bs *Bots) Drive(w *World, fn BotFunc) {
+	for i, b := range bs.List {
 		bs.wg.Add(1)
 		go bs.run(w, b, i, fn)
 	}
 }
 
 // run is bot i's client tick loop.
-func (bs *bots) run(w *World, b *Bot, i int, fn BotFunc) {
+func (bs *Bots) run(w *World, b *Bot, i int, fn BotFunc) {
 	defer bs.wg.Done()
 	t := time.NewTicker(world.TickDuration)
 	defer t.Stop()
 	for tick := 0; ; tick++ {
-		last := b.pos
+		last := b.Pos
 		var actions []protocol.PlayerBlockAction
 		if fn != nil {
 			actions = fn(w, b, i, tick)
@@ -109,23 +134,23 @@ func (bs *bots) run(w *World, b *Bot, i int, fn BotFunc) {
 }
 
 // moves is the movement packets all bots received so far.
-func (bs *bots) moves() int64 {
+func (bs *Bots) moves() int64 {
 	var n int64
-	for _, b := range bs.list {
+	for _, b := range bs.List {
 		n += b.moves.Load()
 	}
 	return n
 }
 
-// close stops the bots and disconnects them.
-func (bs *bots) close() {
+// Close stops the bots and disconnects them.
+func (bs *Bots) Close() {
 	select {
 	case <-bs.stop:
 	default:
 		close(bs.stop)
 	}
 	bs.wg.Wait()
-	for _, b := range bs.list {
+	for _, b := range bs.List {
 		if b != nil {
 			_ = b.Close()
 		}
@@ -143,10 +168,10 @@ func (w *World) spotOf(i, cell int) mgl32.Vec3 {
 // creative is the game mode bots get when a scenario asks for it.
 const creative = player.GameModeCreative
 
-// The methods below take a nil *bots, for runs without bots.
+// The methods below take a nil *Bots, for runs without bots.
 
 // movesSoFar is moves, 0 without bots.
-func (bs *bots) movesSoFar() int64 {
+func (bs *Bots) movesSoFar() int64 {
 	if bs == nil {
 		return 0
 	}
@@ -154,25 +179,25 @@ func (bs *bots) movesSoFar() int64 {
 }
 
 // measure starts or stops keeping action delays.
-func (bs *bots) measure(on bool) {
+func (bs *Bots) measure(on bool) {
 	if bs != nil {
 		bs.lat.setOn(on)
 	}
 }
 
 // closeIfAny closes the bots, if there are any.
-func (bs *bots) closeIfAny() {
+func (bs *Bots) closeIfAny() {
 	if bs != nil {
-		bs.close()
+		bs.Close()
 	}
 }
 
 // addTo fills in the bot numbers of a report: moves were received while measuring.
-func (bs *bots) addTo(r *Report, moves int64) {
+func (bs *Bots) addTo(r *Report, moves int64) {
 	if bs == nil {
 		return
 	}
-	r.Bots, r.JoinTime = len(bs.list), bs.joined
+	r.Bots, r.JoinTime = len(bs.List), bs.joined
 	r.ActionMedian, r.ActionP99, r.ActionWorst, r.Actions = bs.lat.spread()
-	r.MovesPerBot = float64(moves) / float64(len(bs.list)) / r.Measured.Seconds()
+	r.MovesPerBot = float64(moves) / float64(len(bs.List)) / r.Measured.Seconds()
 }

@@ -2,6 +2,7 @@ package world
 
 import (
 	"errors"
+	"time"
 
 	"github.com/helix-bedrock/world/chunk"
 	"github.com/helix-bedrock/world/cube"
@@ -36,27 +37,50 @@ type BlockEntityViewer interface {
 // its network form needs and gives it to the players waiting. The chunk does
 // not join a region; one that is held is loaded whole by load.
 func (d *Dimension) loadView(pos mcdb.ChunkPos) {
+	if u := d.unsavedAt(pos); u != nil {
+		d.publish(pos, encodeNetChunk(pos, d.conf.Dim, u.save.col.Chunk, d.netBorderOf(u.save.col.Extra[borderTag]), encodeNetEntities(u.network), d.light), true)
+		return
+	}
+	made := d.saves.beginNew(tiedPos{d.conf.Dim, pos})
+	defer d.saves.endNew(made)
 	col, err := d.loadTerrain(pos)
+	if errors.Is(err, mcdb.ErrUnsaved) {
+		time.AfterFunc(unsavedLoadRetry, func() { d.poolLoad(pos, prioView, nil) })
+		return
+	}
 	if err != nil {
 		if !errors.Is(err, mcdb.ErrNotFound) {
 			d.log.Error("load chunk", "pos", pos, "err", err)
 		}
-		col = &chunk.Column{Chunk: chunk.New(d.conf.Blocks, d.r), Finalisation: chunk.FinalisationNeedsPopulation}
+		// Stores write the ticks down before they return: the list goes back with this worker.
+		lent := lendTickList()
+		col = &chunk.Column{Chunk: chunk.New(d.conf.Blocks, d.r), ScheduledBlocks: lent, Finalisation: chunk.FinalisationNeedsPopulation}
+		defer func() { returnTickList(lent, col.ScheduledBlocks) }()
 		if genErr := d.generate(pos, col); genErr != nil {
 			d.log.Error("generate chunk", "pos", pos, "err", genErr)
 		} else if errors.Is(err, mcdb.ErrNotFound) && !d.conf.DiscardGenerated {
 			// Saved as made, as BDS saves every chunk it generates: coming back reads it
 			// instead of generating it again, and it stays as it was first seen.
-			if err := d.conf.Store.StoreColumn(pos, d.conf.Dim, col); err != nil {
+			stored, err := made.store(func() error { return d.conf.Store.StoreColumn(pos, d.conf.Dim, col) })
+			if err != nil {
 				d.log.Error("save chunk", "pos", pos, "err", err)
 			}
+			if !stored {
+				// A region had it, and what it is there is what the players must see.
+				d.dropMobs(pos)
+				if !d.postAt(pos, func(o *Region) { o.produce(pos, prioView) }) {
+					d.poolLoad(pos, prioView, nil)
+				}
+				return
+			}
 		}
-		// Its structure mobs are left to the chunk's first full load, which works them
-		// out again (MobRestorer), so a chunk only seen keeps nothing in the generator.
-		d.GeneratedMobs(pos)
+		// Its structure mobs are left to the chunk's first tick, which works them out
+		// again (MobRestorer), so a chunk only seen keeps nothing in the generator.
+		d.dropMobs(pos)
 	} else {
 		col.Chunk.ReplaceBiomes(d.resolveBiome)
 	}
+	d.chunkSeen(pos, col.Chunk)
 	entities := make([]chunk.BlockEntity, 0, len(col.BlockEntities))
 	for _, be := range col.BlockEntities {
 		entities = append(entities, chunk.BlockEntity{Pos: be.Pos, Data: SavedNetworkData(be.Data)})
@@ -66,7 +90,7 @@ func (d *Dimension) loadView(pos mcdb.ChunkPos) {
 			d.log.Error("load chunk block entities", "pos", pos, "err", err)
 		}
 	}
-	d.publish(pos, encodeNetChunk(pos, d.conf.Dim, col.Chunk, d.netBorderOf(col.Extra[borderTag]), entities, d.light))
+	d.publish(pos, encodeNetChunk(pos, d.conf.Dim, col.Chunk, d.netBorderOf(col.Extra[borderTag]), encodeNetEntities(entities), d.light), true)
 }
 
 // loadTerrain reads the chunk's terrain, from the store's terrain call if it
@@ -97,7 +121,27 @@ func (d *Dimension) viewBlockEntities(pos mcdb.ChunkPos, network []chunk.BlockEn
 	}
 	switch s := d.conf.Store.(type) {
 	case BlockEntityViewer:
-		return network, s.EachBlockEntityView(pos, d.conf.Dim, networkHiddenTag, add)
+		first := len(network)
+		if err := s.EachBlockEntityView(pos, d.conf.Dim, networkHiddenTag, add); err != nil {
+			return network, err
+		}
+		l, ok := d.conf.Store.(mcdb.BlockEntityLoader)
+		if !ok {
+			return network, nil
+		}
+		// The view leaves out what a few types show: those are read whole.
+		for i := first; i < len(network); i++ {
+			be := &network[i]
+			if !showsHidden(be.Data) {
+				continue
+			}
+			whole, err := l.LoadBlockEntity(pos, d.conf.Dim, be.Pos)
+			if err != nil {
+				return network, err
+			}
+			be.Data = clientData(whole)
+		}
+		return network, nil
 	case mcdb.BlockEntityLoader:
 		return network, s.EachBlockEntity(pos, d.conf.Dim, add)
 	}

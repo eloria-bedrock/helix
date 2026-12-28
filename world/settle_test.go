@@ -12,7 +12,7 @@ import (
 // chunk's side.
 type sideSettler struct{ n int }
 
-func (s sideSettler) Settle(_ mcdb.ChunkPos, _ *chunk.Column, edge []chunk.ScheduledBlockUpdate) []chunk.ScheduledBlockUpdate {
+func (s sideSettler) Settle(_ mcdb.Dimension, _ mcdb.ChunkPos, _ *chunk.Column, edge []chunk.ScheduledBlockUpdate) []chunk.ScheduledBlockUpdate {
 	for i := range s.n {
 		edge = append(edge, chunk.ScheduledBlockUpdate{Pos: cube.Pos{0, i, 0}, Tick: 5})
 	}
@@ -46,5 +46,50 @@ func BenchmarkSettleChunk(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		_ = d.settleChunk(mcdb.ChunkPos{}, col)
+	}
+}
+
+// countSettler counts how often it is asked about edges, and decides none.
+type countSettler struct {
+	sideSettler
+	asked *int
+}
+
+func (s countSettler) SettleEdges(_ *Region, edge []chunk.ScheduledBlockUpdate) []chunk.ScheduledBlockUpdate {
+	*s.asked++
+	return edge
+}
+
+// TestSettleEdgesAsksOnChange checks that a chunk's waiting edge is asked about on its first tick
+// and again only when a chunk beside it loads, changes or unloads, and dropped after settleTicks.
+func TestSettleEdgesAsksOnChange(t *testing.T) {
+	r, _, _ := cacheRegion(t)
+	asked := 0
+	r.d.conf.Settler = countSettler{asked: &asked}
+	c, side := r.chunks[mcdb.ChunkPos{0, 0}], r.chunks[mcdb.ChunkPos{1, 0}]
+	c.settle = make([]chunk.ScheduledBlockUpdate, 1)
+	steps := []struct {
+		name string
+		do   func()
+	}{
+		{"first tick", func() {}},
+		{"side changed", func() { side.version++ }},
+		{"side unloaded", func() { delete(r.chunks, side.pos) }},
+		{"side loaded", func() { r.chunks[side.pos] = side }},
+	}
+	for i, s := range steps {
+		s.do()
+		for range 3 {
+			r.settleEdges(c)
+		}
+		if asked != i+1 {
+			t.Fatalf("%s: asked %d times in all, want %d", s.name, asked, i+1)
+		}
+	}
+	for range settleTicks {
+		r.settleEdges(c)
+	}
+	if c.settle != nil {
+		t.Fatal("the edge is kept past settleTicks")
 	}
 }
