@@ -78,6 +78,7 @@ func systemsOver(by *plugin.Owner, s, below *Systems) {
 	s.GlideTick = over1(by, s.GlideTick, below.GlideTick)
 	s.GlideCrash = over3(by, s.GlideCrash, below.GlideCrash)
 	s.Firework = over2(by, s.Firework, below.Firework)
+	s.CombatPath = over3r(by, s.CombatPath, below.CombatPath)
 	s.Hurt = over3r(by, s.Hurt, below.Hurt)
 	s.TakeHit = over1r(by, s.TakeHit, below.TakeHit)
 	s.HitParts = over1(by, s.HitParts, below.HitParts)

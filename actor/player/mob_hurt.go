@@ -216,6 +216,9 @@ func (m *Mob) Attack(_ *mob.Mob, target behavior.ID) (hit, killed bool) {
 	}
 	// BDS runs the weapon's after-attack enchantments (Fire Aspect, Bane) before the hurt, so
 	// they land even when the hurt is refused; its Knockback push comes first.
+	if !m.s.game.sys.CombatPath(r.Dimension(), m.Position(), p.feet()) {
+		return false, false
+	}
 	m.weaponKnockback(p)
 	m.afterAttack(p)
 	if !m.hitPlayer(r, p, m.meleeDamage(p), true) {
@@ -270,6 +273,9 @@ func (m *Mob) knockPlayer(r *world.Region, p *Player, damage float32) {
 func (m *Mob) attackMob(o *Mob) (hit, killed bool) {
 	r := m.entity.Region()
 	if o == m || o.entity == nil || o.Dead() || o.stand != nil || r == nil {
+		return false, false
+	}
+	if !m.s.game.sys.CombatPath(r.Dimension(), m.Position(), o.Position()) {
 		return false, false
 	}
 	m.weaponKnockback(o) // before the hurt, as for a player target
@@ -331,6 +337,9 @@ func (p *Player) attackMob(o *Mob) {
 		return
 	}
 	pos := p.entity.Position()
+	if !p.s.game.sys.CombatPath(r.Dimension(), p.feet(), o.Position()) {
+		return
+	}
 	h := p.s.game.sys.AttackParts(p, o)
 	sound := packet.SoundEventAttackNoDamage
 	if h != nil {

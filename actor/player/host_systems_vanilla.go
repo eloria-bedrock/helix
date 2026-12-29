@@ -1,6 +1,8 @@
 package player
 
 import (
+	"github.com/go-gl/mathgl/mgl32"
+
 	"github.com/helix-bedrock/entity/state"
 	"github.com/helix-bedrock/helix-data/blockname"
 	"github.com/helix-bedrock/helix-data/data"
@@ -73,7 +75,8 @@ type Systems struct {
 	GlideTick  GlideTickFunc
 	GlideCrash GlideCrashFunc
 	// Firework is a firework rocket exploding: its particles, then its damage.
-	Firework FireworkFunc
+	Firework   FireworkFunc
+	CombatPath func(*world.Dimension, mgl32.Vec3, mgl32.Vec3) bool
 	// Health and food.
 	Hurt HurtFunc
 	// TakeHit hurts a player with a Hit; HitParts adds the target's parts to it.
@@ -630,6 +633,7 @@ func vanillaGameplay(s *Setup) error {
 	sys.GlideTick = vanillaGlideTick
 	sys.GlideCrash = vanillaGlideCrash
 	sys.Firework = vanillaFirework
+	sys.CombatPath = func(*world.Dimension, mgl32.Vec3, mgl32.Vec3) bool { return true }
 	sys.Hurt = vanillaHurt
 	sys.TakeHit = vanillaTakeHit
 	sys.HitParts = vanillaHitParts

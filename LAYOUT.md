@@ -36,7 +36,7 @@ Folders:
   setting blocks), `netchunk.go`. `block/circuit`:
   `circuit.go`, `kinds.go`, `states.go`, `wire.go`.
 - `actor/player`: every file name starts with its area (list in AGENTS.md). `projectile.go` is the type
-  and its tick; beside it `projectile_flight.go`, `_hit`, `_stuck`, `_homing`, `_shoot`, `_owner`.
+  and its tick. Systems.CombatPath checks melee reach and projectile travel before impacts, movement and trident returns. Beside it `projectile_flight.go`, `_hit`, `_stuck`, `_homing`, `_shoot`, `_owner`.
   `vehicle_minecart.go` has `_hurt`, `_use`. `vehicle_riding.go` (`settleRiders`) says when a
   vehicle lets a rider go: one crossing to another region stays seated, one who leaves the game has the seat kept
   (`vehicle_keep_seat.go`). Every vehicle moves through its `moveVehicle`, which takes the players on it along when it

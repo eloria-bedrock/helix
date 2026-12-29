@@ -489,6 +489,9 @@ func (t *Projectile) fly(r *world.Region, e *world.Entity) {
 	}
 	if kind != projectileHitNone {
 		pos = hit.pos
+		if !t.allowImpact(r, e, hit) {
+			return
+		}
 		took := t.apply(r, e, hit, kind)
 		if t.gone || t.stuck {
 			return
@@ -500,6 +503,9 @@ func (t *Projectile) fly(r *world.Region, e *world.Entity) {
 	}
 	if t.gone {
 		// A hit on a player that landed this tick ended it (waitsOnPlayerHit).
+		return
+	}
+	if !t.allowPath(r, e, pos) {
 		return
 	}
 	rot := t.rot
@@ -564,6 +570,9 @@ func (t *Projectile) waitsOnPlayerHit(r *world.Region, e *world.Entity) bool {
 	hit := t.playerHit
 	t.playerHit, t.playerHitTicks = projectileHit{}, 0
 	if !hit.entity.Removed() && hit.entity.Region() != nil {
+		if !t.allowImpact(r, e, hit) {
+			return true
+		}
 		t.apply(r, e, hit, projectileHitEntity)
 	}
 	return false
@@ -731,6 +740,25 @@ func (t *Projectile) apply(r *world.Region, e *world.Entity, hit projectileHit, 
 		t.remove(e)
 	}
 	return true
+}
+
+func (t *Projectile) allowImpact(r *world.Region, e *world.Entity, hit projectileHit) bool {
+	return t.allowPath(r, e, hit.pos) && (hit.entity == nil || t.allowPath(r, e, hit.entity.Position()))
+}
+
+func (t *Projectile) allowPath(r *world.Region, e *world.Entity, to mgl32.Vec3) bool {
+	if t.s.game.sys.CombatPath(r.Dimension(), e.Position(), to) {
+		return true
+	}
+	if tr := t.trident; tr != nil {
+		if tr.loyalty > 0 && !tr.returning && !tr.dealt {
+			t.tridentHurt()
+			return false
+		}
+		t.dropTrident(r, e)
+	}
+	t.remove(e)
+	return false
 }
 
 // remove takes it out of the world.

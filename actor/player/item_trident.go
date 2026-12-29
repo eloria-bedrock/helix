@@ -168,10 +168,7 @@ func (t *Projectile) tridentReturns(r *world.Region, e *world.Entity) bool {
 		return false
 	}
 	if o.dead() {
-		if !t.item.Empty() && t.pickup != arrowPickupCreative {
-			d := e.Position()
-			t.s.spawnItemFor(r, t.s.freshStack(t.item), d, mgl32.Vec3{}, blockDropDelay, 0)
-		}
+		t.dropTrident(r, e)
 		t.remove(e)
 		return true
 	}
@@ -197,8 +194,17 @@ func (t *Projectile) returnStep(r *world.Region, e *world.Entity, o *Player, lev
 		e.Send(actorData(e.RuntimeID(), protocol.EntityMetadata{protocol.EntityDataKeyFlags: t.flags()}))
 	}
 	pos = pos.Add(t.vel)
+	if !t.allowPath(r, e, pos) {
+		return
+	}
 	t.turn()
 	e.Apply(world.Movement{Pos: pos, Rot: t.rot, OnGround: e.OnGround(), Tick: e.Tick()})
+}
+
+func (t *Projectile) dropTrident(r *world.Region, e *world.Entity) {
+	if !t.item.Empty() && t.pickup != arrowPickupCreative {
+		t.s.spawnItemFor(r, t.s.freshStack(t.item), e.Position(), mgl32.Vec3{}, blockDropDelay, 0)
+	}
 }
 
 // saveTrident and loadTrident keep the thrown trident's item as BDS does.
