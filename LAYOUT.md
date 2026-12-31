@@ -680,7 +680,7 @@ Folders:
   block breaking and placing as BDS 1.26.60 does them (research notes are
   private). PlayerAuthInput's block actions run before movement, in BDS's
   order (server-authoritative breaking: crack LevelEvents, reach 6.7 / 12
-  to the block corner, progress per input tick, break at 0.99999, the
+  to the block corner, one tick per input on the latest target, progress reset when switching blocks, no stale tick after a stop or rejected prediction, break at 0.99999, the
   resend of four blocks after a refused prediction; in creative and for
   blocks with no break time the block breaks as soon as breaking starts, as
   BDS's GameMode start does; after a block breaks, breaking stays on at that

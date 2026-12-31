@@ -194,13 +194,17 @@ func (p *Player) handleBlockActions(actions []protocol.PlayerBlockAction) {
 		return
 	}
 	creative := p.creative()
-	hadContinue, ticked, predicted, destroyed := false, false, false, false
+	hadContinue, stopped, predicted, destroyed := false, false, false, false
 	var predictPos cube.Pos
 	var predictFace int32
 	for _, a := range actions {
 		pos := toCube(a.BlockPos)
 		switch a.Action {
 		case protocol.PlayerActionStartBreak:
+			if predicted && !destroyed {
+				p.resendAround(r, predictPos, predictFace)
+			}
+			stopped, hadContinue, predicted, destroyed = false, false, false, false
 			p.attackCircuit(r, pos)
 			p.hitLectern(r, pos)
 			if p.startBreak(r, pos, a.Face) {
@@ -210,6 +214,7 @@ func (p *Player) handleBlockActions(actions []protocol.PlayerBlockAction) {
 			p.stopBreak()
 			p.stopCrackAt(r, pos)
 		case protocol.PlayerActionStopBreak:
+			stopped = true
 			p.stopCrackAt(r, cube.Pos{})
 		case protocol.PlayerActionPredictDestroyBlock:
 			predicted, predictPos, predictFace = true, pos, a.Face
@@ -220,20 +225,18 @@ func (p *Player) handleBlockActions(actions []protocol.PlayerBlockAction) {
 			if !creative {
 				p.stopCrack(r)
 				p.startCrack(r, pos)
+				p.brk.target, p.brk.targetFace = pos, a.Face
 			}
 			hadContinue = true
-			// Helix's own rule, beyond BDS: breaking moves one tick per input, so a client
-			// stuffing many continues into one input (Nyx's FastBreak) gets no extra progress.
-			if !ticked {
-				ticked = true
-				if p.serverBreakTick(pos, a.Face) {
-					destroyed = true
-				}
-			}
 		}
 	}
-	if !hadContinue && p.serverBreakTick(p.brk.pos, p.brk.face) {
+	mismatch := predicted && predictPos != p.brk.target
+	if !mismatch && (!stopped || predicted) && p.serverBreakTick() {
 		destroyed = true
+	}
+	if stopped || mismatch && !hadContinue {
+		p.stopCrack(r)
+		p.stopBreak()
 	}
 	if predicted && !destroyed {
 		p.resendAround(r, predictPos, predictFace)
@@ -264,8 +267,8 @@ func (p *Player) creativeDestroy(r *world.Region, pos cube.Pos) bool {
 
 // startBreak is BDS's StartDestroyBlock: the crack starts for everyone
 // near, and in reach the breaking starts if the BreakStart hook allows.
-// Progress is left as it is: only stopping or moving to another block resets
-// it. True if the block broke at once (creative, or a block with no break
+// Only stopping or moving to another block resets progress. True if
+// the block broke at once (creative, or a block with no break
 // time).
 func (p *Player) startBreak(r *world.Region, pos cube.Pos, face int32) bool {
 	// What the punch does to the block or beside it asks the same as breaking it does: adventure
@@ -278,12 +281,19 @@ func (p *Player) startBreak(r *world.Region, pos cube.Pos, face int32) bool {
 		p.startCrack(r, pos)
 	}
 	if !p.inReach(pos) {
+		p.stopBreak()
+		p.stopCrack(r)
 		return false
 	}
 	if !p.s.game.sys.BreakStart(p, pos, face) {
 		p.stopBreak()
+		p.stopCrack(r)
 		return false
 	}
+	if p.brk.pos != pos {
+		p.brk.progress = 0
+	}
+	p.brk.target, p.brk.targetFace = pos, face
 	p.brk.active, p.brk.pos, p.brk.face = true, pos, face
 	p.s.ores.Light(r, pos)
 	// BDS's GameMode start destroys the block now in creative and when it
@@ -360,14 +370,15 @@ func (p *Player) stopBreak() {
 }
 
 // serverBreakTick is BDS's server tick of block breaking, once per
-// PlayerAuthInput, aimed at pos: only a player who started breaking goes on,
+// PlayerAuthInput, aimed at the latest target: only a player who started breaking goes on,
 // out of reach stops it, else the clock moves and the BreakTick hook runs.
 // True if a block broke.
-func (p *Player) serverBreakTick(pos cube.Pos, face int32) bool {
+func (p *Player) serverBreakTick() bool {
 	if !p.brk.active || p.creative() {
 		return false
 	}
-	if !p.inReach(pos) {
+	if !p.inReach(p.brk.target) {
+		p.stopCrack(p.entity.Region())
 		p.stopBreak()
 		return false
 	}
@@ -375,7 +386,6 @@ func (p *Player) serverBreakTick(pos cube.Pos, face int32) bool {
 		return false
 	}
 	p.brk.credits--
-	p.brk.target, p.brk.targetFace = pos, face
 	p.brk.clock++
 	before := p.brk.broken
 	p.s.game.sys.BreakTick(p)
@@ -398,7 +408,7 @@ func vanillaBreakTick(p *Player) {
 			p.stopBreak()
 			return
 		}
-		brk.pos, brk.progress = brk.target, 0
+		brk.pos, brk.face, brk.progress = brk.target, brk.targetFace, 0
 		return
 	}
 	if b, ok := r.Block(brk.pos, 0); !ok || b == p.s.reg.Blocks.Air() {
