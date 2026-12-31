@@ -264,7 +264,8 @@ type Player struct {
 	spin   spinState
 	shield item.Shield
 	// respawn is how far the respawn sequence got (respawnNone when alive).
-	respawn int
+	respawn       int
+	respawnAcross bool
 	// dying is what the death being handled does, as its DeathEvent left it, and respawnAt
 	// where a RespawnEvent listener brings the player back (combat_lifeevents.go).
 	dying     deathChoice

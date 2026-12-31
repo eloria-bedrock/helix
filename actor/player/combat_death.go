@@ -399,7 +399,7 @@ func handlePlayerAction(p *Player, pk *packet.PlayerAction) {
 	if to := p.respawnDimension(); p.dim != to && to != nil {
 		// Death outside the dimension of the respawn point: the body resets where it is,
 		// then the player moves across.
-		p.s.game.sys.Respawn(p, p.entity.Position())
+		p.respawnBeforeTransfer()
 		p.toSpawn(true)
 		return
 	}
@@ -446,6 +446,12 @@ func (p *Player) respawnShown(found mgl32.Vec3) mgl32.Vec3 {
 	return positionIn(cube.Pos{stand[0], top, stand[2]})
 }
 
+func (p *Player) respawnBeforeTransfer() {
+	p.respawnAcross = true
+	p.s.game.sys.Respawn(p, p.entity.Position())
+	p.respawnAcross = false
+}
+
 // vanillaRespawn is BDS's respawn as far as built: the body resets, the
 // player moves to the spawn, is told its health, and those who see it get
 // the spawn-alive event. Which attributes BDS resets is a first reading:
@@ -456,6 +462,11 @@ func vanillaRespawn(p *Player, pos mgl32.Vec3) {
 	p.sleep.sinceRest.Store(restedTicks)
 	p.resetBody()
 	p.s.handlers.movement(p, moveTo(pos, p.entity.Rotation(), p.entity.Tick()))
+	if p.respawnAcross {
+		p.send(&packet.SetHealth{Health: int32(p.Health())})
+		p.flush()
+		return
+	}
 	// The players who saw it die still hold a dead body: lying down, its name at its feet and
 	// its box off, gone once their death animation ends. A fresh spawn brings it back alive.
 	p.entity.Respawn()

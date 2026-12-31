@@ -149,7 +149,7 @@ func (p *Player) respawnSet() bool {
 		p.teleportFeet(l.Position, l.Rotation)
 		return true
 	}
-	p.s.game.sys.Respawn(p, p.entity.Position())
+	p.respawnBeforeTransfer()
 	p.changeDimension(&dimMove{to: l.Dimension, eyes: eyes, rot: l.Rotation, respawn: true, arrive: func(*world.Region) bool {
 		p.teleportFeet(l.Position, l.Rotation)
 		return true
