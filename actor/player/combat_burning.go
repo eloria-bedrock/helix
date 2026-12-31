@@ -8,6 +8,7 @@ import (
 	"github.com/helix-bedrock/helix-data/entityname"
 	"github.com/helix-bedrock/helix-data/statename"
 	"github.com/helix-bedrock/helix/actor/mob"
+	"github.com/helix-bedrock/helix/block/liquid"
 	"github.com/helix-bedrock/helix/block/shape"
 	"github.com/helix-bedrock/helix/game/effect"
 	"github.com/helix-bedrock/helix/game/gameevent"
@@ -111,7 +112,7 @@ func (s *Host) touching(r *world.Region, lo, hi mgl32.Vec3) burnContact {
 				if !c.campfire.candle && s.fire != nil && s.fire.IsCandle(b) && !s.fire.CandleLit(b) {
 					c.campfire.candle, c.campfire.candlePos = true, pos
 				}
-				if m, _ := cachedLiquidAt(s.reg, r, &cc, pos); m == registry.MaterialLava {
+				if m, _ := liquid.CachedMaterialAt(s.reg.Blocks, r, &cc, pos); m == registry.MaterialLava {
 					c.lava = true
 					if s.liquidTop(r, pos) > lo[1] {
 						c.lavaBurn = true
@@ -135,7 +136,7 @@ func (s *Host) liquidTop(r *world.Region, pos cube.Pos) float32 {
 			}
 		}
 	}
-	if depth >= liquidFalling {
+	if depth >= liquid.FallingDepth {
 		depth = 0
 	}
 	return float32(pos[1]) + 1 - float32(depth+1)/liquidLevels
@@ -145,6 +146,10 @@ func (s *Host) liquidTop(r *world.Region, pos cube.Pos) float32 {
 type burnState struct {
 	ticks int32
 	shown bool
+	// inLava is set while the player touches lava, where water puts no fire out.
+	inLava bool
+	// splashed is set by a water bottle until the fire has had its next step (burnDown).
+	splashed bool
 }
 
 // OnFire returns how many ticks the player has left on fire. Runs: the player's region.
@@ -198,7 +203,7 @@ func (p *Player) fireProtection() int32 {
 func (p *Player) fireImmune() bool { return p.invulnerable() }
 
 // tickBurning is a player's tick of the shared hazards (mob_living.go): what it stands in hurts
-// it and sets it on fire, lava hurts it, and its fire burns down. A berry bush also slows it.
+// it and sets it on fire, and lava hurts it; its fire burns down later in the tick (burnDown). A berry bush also slows it.
 // Runs: the player's region, once a tick.
 func (p *Player) tickBurning() {
 	if p.entity == nil || p.dead() {
@@ -220,7 +225,8 @@ func (p *Player) tickBurning() {
 	if p.invulnerable() && c.contact == contactCactus {
 		c.contact = contactNone
 	}
-	p.s.tickHazardsFrom(r, p, lo, hi, moved, c)
+	p.s.tickHazardsFrom(r, p, moved, c)
+	p.burn.inLava = c.lava
 	if c.lava {
 		p.awardLavaSwim()
 	}
@@ -234,6 +240,22 @@ func (p *Player) tickBurning() {
 		p.s.standOnEggs(r, p.feet(), playerVolume, entityname.Player, p.abilities.Flag(AbilityMine))
 		p.s.standOnBrittleIce(r, p.feet(), p.vehicle != nil, false)
 	}
+}
+
+// burnDown is the player's burnStep. A player nothing hurts is out at once. Runs: Late.
+func (p *Player) burnDown(e *world.Entity) {
+	defer func() { p.burn.splashed = false }()
+	r := e.Region()
+	if p.burn.ticks <= 0 || r == nil || p.dead() {
+		return
+	}
+	defer p.guard()
+	if p.invulnerable() {
+		p.Extinguish()
+		return
+	}
+	lo, hi := p.bodyBox()
+	p.s.burnStep(r, p, lo, hi, p.burn.inLava)
 }
 
 // showBurning tells everyone, the player too, when the fire flag changes.

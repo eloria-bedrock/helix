@@ -2,6 +2,7 @@ package world
 
 import (
 	"math"
+	"slices"
 
 	"github.com/helix-bedrock/world/chunk"
 	"github.com/helix-bedrock/world/cube"
@@ -92,12 +93,14 @@ func (r *Region) blockType(block uint32) uint32 {
 	return typ
 }
 
-// chunkTicks is a chunk's two tick queues on their way from the worker that builds them to the
+// chunkTicks is a chunk's tick queues on their way from the worker that builds them to the
 // region that takes the chunk.
-type chunkTicks struct{ pending, random tickQueue }
+type chunkTicks struct{ pending, random, operator tickQueue }
 
 // buildTicks returns the tick queues of the chunk at pos from its column, leaving out ticks
-// outside the chunk. Runs: a worker, as a backlog takes longer than a tick has.
+// outside the chunk. The saved ticking queue holds those of operator blocks too: they go to
+// the operator queue (a backlog stays where it is). Runs: a worker, as a backlog takes longer than a
+// tick has.
 func (d *Dimension) buildTicks(pos mcdb.ChunkPos, col *chunk.Column) *chunkTicks {
 	typeOf := func(block uint32) uint32 {
 		typ, _ := d.conf.Blocks.Type(block)
@@ -107,9 +110,40 @@ func (d *Dimension) buildTicks(pos mcdb.ChunkPos, col *chunk.Column) *chunkTicks
 		return p[0]>>4 == int(pos[0]) && p[2]>>4 == int(pos[1]) && p[1] >= d.r[0] && p[1] <= d.r[1]
 	}
 	t := &chunkTicks{}
-	t.pending.load(col.ScheduledBlocks, col.Tick, typeOf, inside)
+	pending, operator := d.splitOperator(col.ScheduledBlocks)
+	t.pending.load(pending, col.Tick, typeOf, inside)
+	t.operator.load(operator, col.Tick, typeOf, inside)
 	t.random.load(col.RandomTicks, col.RandomTick, typeOf, inside)
 	return t
+}
+
+// splitOperator parts saved ticking-queue ticks into the rest and those of operator blocks
+// (Config.OperatorTicks), in the order saved. ticks itself comes back when it has none of the
+// latter.
+func (d *Dimension) splitOperator(ticks []chunk.ScheduledBlockUpdate) (rest, operator []chunk.ScheduledBlockUpdate) {
+	isOperator := func(t chunk.ScheduledBlockUpdate) bool {
+		return t.Backlog == nil && d.flagged(t.Block, d.conf.OperatorTicks)
+	}
+	if !slices.ContainsFunc(ticks, isOperator) {
+		return ticks, nil
+	}
+	rest = make([]chunk.ScheduledBlockUpdate, 0, len(ticks))
+	for _, t := range ticks {
+		if isOperator(t) {
+			operator = append(operator, t)
+		} else {
+			rest = append(rest, t)
+		}
+	}
+	return rest, operator
+}
+
+// pending is the ticking queue of c that block's ticks wait on: the operator queue or the rest's.
+func (r *Region) pending(c *Chunk, block uint32) *tickQueue {
+	if r.d.flagged(block, r.d.conf.OperatorTicks) {
+		return &c.operatorTicks
+	}
+	return &c.ticks
 }
 
 // ScheduleTick asks for a queued tick of block at pos in delay ticks, as
@@ -130,7 +164,7 @@ func (r *Region) ScheduleRandomTick(pos cube.Pos, block uint32, delay, priority 
 // waiting at pos, on either queue. Runs: owner.
 func (r *Region) HasScheduledTick(pos cube.Pos, block uint32) bool {
 	c, ok := r.chunkAt(pos)
-	return ok && (c.ticks.has(r, pos, block) || c.randomTicks.has(r, pos, block))
+	return ok && (r.pending(c, block).has(r, pos, block) || c.randomTicks.has(r, pos, block))
 }
 
 // AppendTickDelays appends to dst how many ticks from now each tick waiting at pos on the
@@ -146,8 +180,9 @@ func (r *Region) AppendTickDelays(dst []int32, pos cube.Pos) []int32 {
 		if !ok || (layer == 1 && b == r.d.conf.Blocks.Air()) {
 			continue
 		}
-		if at, ok := c.ticks.earliest(pos, r.blockType(b)); ok {
-			dst = append(dst, int32(max(at-c.ticks.clock, 0))) //nolint:gosec // a tick delay fits int32
+		q := r.pending(c, b)
+		if at, ok := q.earliest(pos, r.blockType(b)); ok {
+			dst = append(dst, int32(max(at-q.clock, 0))) //nolint:gosec // a tick delay fits int32
 		}
 	}
 	return dst
@@ -169,7 +204,7 @@ func (r *Region) CancelTick(pos cube.Pos, block uint32) {
 	if !ok {
 		return
 	}
-	if c.ticks.cancel(pos, r.blockType(block)) {
+	if r.pending(c, block).cancel(pos, r.blockType(block)) {
 		c.ticksDirty = true
 	}
 }
@@ -181,7 +216,8 @@ func (r *Region) ScheduledTickAt(pos cube.Pos, block uint32, delay int32) bool {
 	if !ok {
 		return false
 	}
-	return c.ticks.waitsAt(pos, r.blockType(block), c.ticks.clock+int64(delay))
+	q := r.pending(c, block)
+	return q.waitsAt(pos, r.blockType(block), q.clock+int64(delay))
 }
 
 func (r *Region) schedule(pos cube.Pos, block uint32, delay, priority int32, random bool) bool {
@@ -193,7 +229,7 @@ func (r *Region) schedule(pos cube.Pos, block uint32, delay, priority int32, ran
 		r.queuedTick(pos, block)
 		return true
 	}
-	q := &c.ticks
+	q := r.pending(c, block)
 	if random {
 		q = &c.randomTicks
 	}
@@ -290,6 +326,7 @@ func (r *Region) shiftTicks(n int64) {
 	}
 	for _, c := range r.chunks {
 		c.ticks.shift(n)
+		c.operatorTicks.shift(n)
 	}
 }
 
@@ -410,7 +447,10 @@ func (r *Region) tickChunk(pos mcdb.ChunkPos, now, pass int64, speed int32) {
 	if !r.runPlannedTicks(c, pass, speed) {
 		r.randomTicks(c, speed)
 	}
-	c.countFirstPass(r.runQueue(c, &c.ticks, now))
+	ran := r.runQueue(c, &c.ticks, now)
+	// Operator blocks run after the rest, with a limit of their own.
+	ran = r.runQueue(c, &c.operatorTicks, now) || ran
+	c.countFirstPass(ran)
 	r.runQueue(c, &c.randomTicks, c.randomTicks.clock+int64(speed))
 	r.takeAdds(pos, false)
 	r.markActors(pos)
@@ -433,7 +473,7 @@ const maxFirstPasses = 200
 func (c *Chunk) countFirstPass(ran bool) {
 	switch {
 	case c.firstPasses == 0:
-	case c.ticks.size() == 0:
+	case c.ticks.size() == 0 && c.operatorTicks.size() == 0:
 		c.firstPasses = 0
 	case ran:
 		c.firstPasses--
@@ -521,7 +561,7 @@ func (r *Region) EachTickIn(lo, hi cube.Pos, fn func(pos cube.Pos, block uint32,
 			if !ok {
 				continue
 			}
-			for _, q := range [...]*tickQueue{&c.ticks, &c.randomTicks} {
+			for _, q := range [...]*tickQueue{&c.ticks, &c.operatorTicks, &c.randomTicks} {
 				q.each(func(p cube.Pos, block uint32, time int64) {
 					if p[0] >= lo[0] && p[0] <= hi[0] && p[1] >= lo[1] && p[1] <= hi[1] && p[2] >= lo[2] && p[2] <= hi[2] {
 						fn(p, block, max(time-q.clock, 0))

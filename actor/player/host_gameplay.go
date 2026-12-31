@@ -6,6 +6,7 @@ import (
 
 	"github.com/helix-bedrock/helix-data/data"
 	"github.com/helix-bedrock/helix/actor/mob/spear"
+	"github.com/helix-bedrock/helix/block/sign"
 	"github.com/helix-bedrock/helix/block/spawner"
 )
 
@@ -62,15 +63,11 @@ func (t *gameTables) load() error {
 	if err != nil {
 		return err
 	}
-	signs, err := newSignTable()
+	signs, err := sign.Load()
 	if err != nil {
 		return err
 	}
 	trials, err := spawner.LoadConfigs()
-	if err != nil {
-		return err
-	}
-	placement, err := data.PlacementData()
 	if err != nil {
 		return err
 	}
@@ -98,7 +95,6 @@ func (t *gameTables) load() error {
 		handEquipped:   set(flags.HandEquipped),
 		replaceables:   set(bp.Replaceable),
 		notReplacedBy:  map[string]map[string]bool{},
-		placement:      placement,
 		explorers:      explorers,
 		signs:          signs,
 		trials:         trials,

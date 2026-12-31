@@ -2,7 +2,7 @@ package player
 
 import (
 	"github.com/go-gl/mathgl/mgl32"
-	"github.com/helix-bedrock/helix/server/registry"
+	"github.com/helix-bedrock/helix/game/respawn"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
@@ -95,8 +95,9 @@ func (p *Player) spawnSet(next spawnPointState) bool {
 	return true
 }
 
-// spawnUnsetDimension is the dimension BDS sends with no respawn point set.
-const spawnUnsetDimension int32 = -1
+// spawnUnsetDimension is the dimension BDS sends with no respawn point set: the one after the last,
+// which is no dimension.
+const spawnUnsetDimension = spawnEnd + 1
 
 // noSpawnBlock is the block of a respawn point that has none, as BDS saves it.
 var noSpawnBlock = cube.Pos{int(unsetSpawn), int(unsetSpawn), int(unsetSpawn)}
@@ -104,13 +105,19 @@ var noSpawnBlock = cube.Pos{int(unsetSpawn), int(unsetSpawn), int(unsetSpawn)}
 // forced reports whether the point has no block behind it.
 func (st spawnPointState) forced() bool { return st.set && st.pos == noSpawnBlock }
 
-// respawnDimension is the dimension a dead player comes back in, unless its anchor keeps it in
-// the Nether: a forced point's own, else the overworld.
+// anchored reports whether the point is a respawn anchor's.
+func (st spawnPointState) anchored() bool { return st.set && !st.forced() && st.dim == spawnNether }
+
+// respawnDimension is the dimension a dead player comes back in, wherever it died: a forced
+// point's own, an anchor's Nether, else the overworld.
 func (p *Player) respawnDimension() *world.Dimension {
 	if p.spawn.forced() {
 		if d := p.s.dimension(mcdb.Dimension(p.spawn.dim)); d != nil {
 			return d
 		}
+	}
+	if p.spawn.anchored() && p.s.nether != nil {
+		return p.s.nether
 	}
 	return p.s.overworld
 }
@@ -128,17 +135,50 @@ func (p *Player) forcedRespawn(r *world.Region) mgl32.Vec3 {
 	if r == nil {
 		return positionIn(at)
 	}
-	q := respawnSearch{s: p.s, r: r, spawn: at, onTop: at[1] > r.Dimension().Range().Max()}
+	q := p.s.respawnSearch(r, at)
+	q.OnTop = at[1] > r.Dimension().Range().Max()
 	if r.Dimension() == p.s.overworld {
-		if pos, ok := q.fallback(); ok {
+		if pos, ok := q.Fallback(); ok {
 			at = pos
 		}
 		return positionIn(at)
 	}
-	if pos, ok := q.start(at[0], at[2]); ok {
+	if pos, ok := q.Start(at[0], at[2]); ok {
 		at = pos
 	}
 	return positionIn(at)
+}
+
+// respawnSearch is a search for a place to respawn in r around at.
+func (s *Host) respawnSearch(r *world.Region, at cube.Pos) respawn.Search {
+	return respawn.Search{Blocks: s.reg.Blocks, Region: r, Spawn: at, Roof: r.Dimension() == s.nether,
+		Box: func(feet cube.Pos) (lo, hi mgl32.Vec3) { return uprightBox(floorCenter(feet)) }}
+}
+
+// worldRespawn is where a player without a bed or anchor respawns: a safe place within the
+// spawn radius around the world spawn, as BDS looks for one. Eye position, as worldSpawn.
+func (p *Player) worldRespawn(r *world.Region) mgl32.Vec3 {
+	eyes, _ := p.worldSpawn()
+	if r == nil {
+		return eyes
+	}
+	rng := r.Dimension().Range()
+	q := p.s.respawnSearch(r, p.s.WorldSpawn())
+	q.OnTop = q.Spawn[1] < rng.Min() || q.Spawn[1] > rng.Max()
+	q.Radius = min(max(p.s.rules().SpawnRadius, 0), respawn.RadiusCap)
+	q.Raise = p.GameMode() == GameModeSurvival && !p.Flying()
+	q.RaiseCells = q.Raise
+	pos, ok := cube.Pos{}, false
+	if q.Radius > 0 && !p.Flying() {
+		pos, ok = q.Find()
+	}
+	if !ok {
+		pos, ok = q.Fallback()
+	}
+	if ok {
+		return positionIn(pos)
+	}
+	return eyes
 }
 
 // WorldSpawn is the world's spawn, where players with no respawn point of their own come back.
@@ -173,28 +213,7 @@ func (s *Host) SetWorldSpawn(pos cube.Pos) cube.Pos {
 // world for an empty one. In the Nether it is looked for under the roof. False if the column is
 // not loaded in r. Runs: owner of r.
 func (s *Host) AboveTopSolid(r *world.Region, x, z int) (int, bool) {
-	return s.columnTop(r, x, z, false)
-}
-
-// columnTop is AboveTopSolid, with water and leaves counted as solid when wet is set.
-func (s *Host) columnTop(r *world.Region, x, z int, wet bool) (int, bool) {
-	rng := r.Dimension().Range()
-	roof := r.Dimension() == s.nether
-	for y := rng.Max(); y >= rng.Min(); y-- {
-		b, ok := r.Block(cube.Pos{x, y, z}, 0)
-		if !ok {
-			return 0, false
-		}
-		props := s.reg.Blocks.Properties(b)
-		solid := props.SolidMaterial || wet && (props.Material == registry.MaterialWater || props.Material == materialLeaves)
-		switch {
-		case !solid:
-			roof = false
-		case !roof:
-			return y + 1, true
-		}
-	}
-	return rng.Min(), true
+	return respawn.ColumnTop(s.reg.Blocks, r, x, z, r.Dimension() == s.nether, false)
 }
 
 // unsetSpawnPos is the position BDS sends for no respawn point, or no block behind it.

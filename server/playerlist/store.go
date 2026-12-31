@@ -49,11 +49,11 @@ type Store[E any] struct {
 	// file is not overwritten until it reads again.
 	broken bool
 	// stamp is the file as it was last read or written, to see it change.
-	stamp fileStamp
+	stamp Stamp
 }
 
-// fileStamp is what tells a file changed: its size and modification time.
-type fileStamp struct {
+// Stamp is what tells a file changed: its size and modification time.
+type Stamp struct {
 	// size is the file's length in bytes.
 	size int64
 	// mod is when it was last written.
@@ -62,13 +62,13 @@ type fileStamp struct {
 	ok bool
 }
 
-// stampOf is a file's stamp, the zero one when it is not there.
-func stampOf(path string) fileStamp {
+// StampOf is a file's stamp, the zero one when it is not there.
+func StampOf(path string) Stamp {
 	fi, err := os.Stat(path)
 	if err != nil {
-		return fileStamp{}
+		return Stamp{}
 	}
-	return fileStamp{size: fi.Size(), mod: fi.ModTime(), ok: true}
+	return Stamp{size: fi.Size(), mod: fi.ModTime(), ok: true}
 }
 
 // Open reads the file for the first time. A missing one is an empty list, written at once so there
@@ -91,14 +91,14 @@ func (s *Store[E]) Open() {
 
 // Changed reports whether the file's size or time changed since it was last read or written: one
 // stat, cheap to ask every few seconds.
-func (s *Store[E]) Changed() bool { return s.Path != "" && stampOf(s.Path) != s.stamp }
+func (s *Store[E]) Changed() bool { return s.Path != "" && StampOf(s.Path) != s.stamp }
 
 // Load reads the file. When it cannot be read the last good entries stay.
 func (s *Store[E]) Load() error {
 	if s.Path == "" {
 		return nil
 	}
-	s.stamp = stampOf(s.Path) // The zero stamp when the file is gone, so a gone file is reloaded once.
+	s.stamp = StampOf(s.Path) // The zero stamp when the file is gone, so a gone file is reloaded once.
 	data, err := readFile(s.Path)
 	if err != nil {
 		s.broken = !errors.Is(err, fs.ErrNotExist)
@@ -167,9 +167,8 @@ func (s *Store[E]) SaveLogged() {
 // errBroken is Save's error while the file does not read.
 var errBroken = errors.New("the file does not read as a list; fix it and reload before it is saved")
 
-// Save writes the list to its file atomically: a temporary file in the same folder, synced,
-// then renamed over the file, so a crash leaves the old file or the new one. A file that does
-// not read is not overwritten.
+// Save writes the list to its file atomically (WriteAtomic). A file that does not read is not
+// overwritten.
 func (s *Store[E]) Save() error {
 	if s.Path == "" {
 		return nil
@@ -181,7 +180,17 @@ func (s *Store[E]) Save() error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(s.Path), "."+filepath.Base(s.Path)+".*.tmp")
+	if err := WriteAtomic(s.Path, data); err != nil {
+		return err
+	}
+	s.stamp = StampOf(s.Path)
+	return nil
+}
+
+// WriteAtomic writes a settings file atomically: a temporary file in the same folder, synced,
+// then renamed over the file, so a crash leaves the old file or the new one.
+func WriteAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
 	}
@@ -201,11 +210,7 @@ func (s *Store[E]) Save() error {
 	if err := os.Chmod(name, 0o644); err != nil { //nolint:gosec // a settings file others may read, as server.properties
 		return err
 	}
-	if err := os.Rename(name, s.Path); err != nil {
-		return err
-	}
-	s.stamp = stampOf(s.Path)
-	return nil
+	return os.Rename(name, path)
 }
 
 // encode is the file's JSON: the entries, then the invalid ones kept as they were.

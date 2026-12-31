@@ -21,6 +21,9 @@ type Spec struct {
 	Group string
 	// Width and Height are its collision box.
 	Width, Height float32
+	// NoCollision is set when its minecraft:physics turns collision off (a shulker's bullet), NoGravity
+	// when it turns gravity off. Both only take the flag of that name off what clients see.
+	NoCollision, NoGravity bool
 	// PushableByBlock is set when it has minecraft:pushable_by_block: pistons push it.
 	PushableByBlock bool
 	// PushableByEntity is its minecraft:pushable_by_entity, nil without one: mobs push it as
@@ -55,6 +58,9 @@ type Spec struct {
 	ShakeTicks int32
 	// TeleportOwner moves who threw it to where it lands.
 	TeleportOwner bool
+	// DimensionBound is minecraft:dimension_bound: no end or nether portal takes it (BDS 1.26.70
+	// lets every other projectile through, as any actor).
+	DimensionBound bool
 	// Bounce turns it back when it hits what it cannot damage.
 	Bounce bool
 	// HitSound is the sound it makes on hitting something, empty for none.

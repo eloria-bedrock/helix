@@ -8,6 +8,8 @@ import (
 	"github.com/helix-bedrock/helix-data/blockname"
 	"github.com/helix-bedrock/helix-data/data"
 	"github.com/helix-bedrock/helix/block/blockuse"
+	"github.com/helix-bedrock/helix/block/commandblock"
+	"github.com/helix-bedrock/helix/block/sign"
 	"github.com/helix-bedrock/helix/game/direction"
 	"github.com/helix-bedrock/helix/game/item"
 	"github.com/helix-bedrock/helix/game/vibration"
@@ -69,7 +71,7 @@ func chestKindOf(name string) int8 {
 		return chestEnder
 	case machineSpecs[name] != nil:
 		return chestMachine
-	case isShulkerBox(name):
+	case item.ShulkerBox(name):
 		return chestShulker
 	}
 	return chestNone
@@ -138,7 +140,7 @@ func (e chestEntities) New(block uint32) world.BlockEntity {
 	case blockname.StructureBlock:
 		return e.s.newStructureBlock()
 	case blockname.CommandBlock, blockname.RepeatingCommandBlock, blockname.ChainCommandBlock:
-		return e.s.newCommandBlock()
+		return e.s.commandBlocks.New()
 	case blockname.DecoratedPot:
 		return e.s.newDecoratedPot()
 	case blockname.SculkSensor, blockname.CalibratedSculkSensor:
@@ -177,8 +179,8 @@ func (e chestEntities) New(block uint32) world.BlockEntity {
 		return &bannerEntity{}
 	case isFrameBlock(name):
 		return e.s.newFrame(name == blockname.GlowFrame)
-	case isSignBlock(name):
-		return newSignEntity(blockfamily.HangingSign.Has(name))
+	case sign.IsBlock(name):
+		return &signEntity{Entity: sign.New(blockfamily.HangingSign.Has(name))}
 	}
 	t := e.s.chests
 	if int(block) >= len(t.kind) || t.kind[block] == chestNone {
@@ -233,8 +235,8 @@ func (e chestEntities) Load(pos cube.Pos, saved map[string]any) (world.BlockEnti
 		return e.s.loadFlowerPot(saved), true
 	case nbtkey.BlockEntityStructureBlock:
 		return e.s.loadStructureBlock(saved), true
-	case blockEntityCommandBlock:
-		return e.s.loadCommandBlock(saved), true
+	case commandblock.EntityID:
+		return e.s.commandBlocks.Load(saved), true
 	case nbtkey.BlockEntityCopperGolemStatue:
 		return e.s.loadGolemStatue(saved), true
 	case nbtkey.BlockEntityDecoratedPot:
@@ -252,7 +254,7 @@ func (e chestEntities) Load(pos cube.Pos, saved map[string]any) (world.BlockEnti
 	case nbtkey.BlockEntityItemFrame, nbtkey.BlockEntityGlowItemFrame:
 		return e.s.loadFrame(saved, id == nbtkey.BlockEntityGlowItemFrame), true
 	case nbtkey.BlockEntitySign, nbtkey.BlockEntityHangingSign:
-		return loadSign(saved), true
+		return &signEntity{Entity: sign.LoadEntity(saved)}, true
 	case nbtkey.BlockEntityEnchantTable:
 		return &enchantTableEntity{saved: maps.Clone(saved)}, true
 	}
@@ -293,7 +295,7 @@ func (e chestEntities) Load(pos cube.Pos, saved map[string]any) (world.BlockEnti
 }
 
 // nextStackID numbers an item stack for the network.
-func (s *Host) nextStackID() int32 { return s.stackIDs.Add(1) }
+func (s *Host) nextStackID() int32 { return s.stackIDs.Next() }
 
 // NetworkData is what the client gets of a chest: where it is and its partner.
 func (c *Chest) NetworkData(pos cube.Pos) map[string]any {
@@ -354,7 +356,7 @@ func (c *Chest) SaveData(pos cube.Pos) map[string]any {
 			c.furnace.Save(m)
 		}
 		if c.brewing != nil {
-			c.brewing.save(m)
+			c.brewing.Save(m)
 		}
 	}
 	return m

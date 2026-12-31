@@ -43,7 +43,7 @@ const (
 	// maxWaiting is how many chunk loads a player may have outstanding.
 	maxWaiting = 64
 	// longestTurn is how many chunks a player's view may ask for before the others have their
-	// turn (Viewer.nextTurn): some two views of 8 chunks. A view of 32 chunks takes several
+	// turn (viewTurn): some two views of 8 chunks. A view of 32 chunks takes several
 	// turns, or it would hold up everyone who joins for as long as 3,200 new chunks take to make.
 	longestTurn = 512
 	// maxSectionShift keeps sections within a sane size.
@@ -65,6 +65,8 @@ type Dimension struct {
 	areas declaredAreas
 	// tickingAreas are the boxes of the ticking areas, whose rings the views hold (edge.go).
 	tickingAreas tickingBoxes
+	// simulation is SimulationDistance, which may change while the dimension runs.
+	simulation atomic.Int32 `image:"-"`
 
 	// mu guards the layout of the regions (which region owns each section)
 	// and every region's state. It is held between ticks, or for a moment
@@ -75,20 +77,27 @@ type Dimension struct {
 	regions   []*Region
 	parked    []*Region
 	nextID    uint64
-	viewerSeq uint64
+	viewerSeq uint64 `image:"-"`
 	// viewers are every player's zones in the dimension, so a block change
 	// reaches the players in other regions who were sent its chunk.
 	viewers   map[*Viewer]struct{}
 	ticketSeq uint64
 	ticking   int
-	closing   bool
+	closing   bool `image:"-"`
 	// settled is set once closing saves the chunks: what is asked for from then on is not done.
 	settled bool
-	// held keeps regions from starting a tick (Hold); heldBack are those that were due.
-	held     bool
-	heldBack []*Region `image:"-"`
+	// held keeps regions from starting a tick (Hold).
+	held bool
+	// asking counts the Holds waiting; lent is set while the one that holds lets one of them in (Held.Yield).
+	asking int `image:"-"`
+	lent   bool
+	// guestLeft is set when the one let in released its hold.
+	guestLeft bool
 	// ticked are the chunks that ticked since the dimension opened (edge.go).
-	ticked     tickedChunks
+	ticked chunkBits
+	// made are the chunks read or made and kept since the dimension opened: getting one again is
+	// only reading it (Viewer.priority).
+	made       chunkBits
 	pairLeases int
 
 	// parallelMin and parallelHelpers are SetParallel's settings.
@@ -99,7 +108,7 @@ type Dimension struct {
 	loadMu  sync.Mutex
 	pending map[mcdb.ChunkPos]bool
 	waiters map[mcdb.ChunkPos][]*Viewer
-	// viewTurns counts the turns given to views (Viewer.nextTurn).
+	// viewTurns counts the turns given to views (viewTurn).
 	viewTurns atomic.Int64
 
 	// entityView is the live EntityViewRadius2.
@@ -138,7 +147,7 @@ type Dimension struct {
 	unsavedWait  time.Duration
 
 	// saves are Config.PlayerSaves, or the dimension's own.
-	saves    *PlayerSaves `image:"-"`
+	saves    *PlayerSaves
 	ownSaves bool
 
 	closeOnce sync.Once
@@ -211,11 +220,13 @@ type Chunk struct {
 	// ticks are drawn. Written by the region's planner, one job per chunk.
 	randomLayers  []uint8
 	randomVersion uint64
-	// ticks and randomTicks are the chunk's tick queues; ticksDirty means
+	// ticks and randomTicks are the chunk's tick queues, and operatorTicks the scheduled ticks of
+	// its operator blocks (Config.OperatorTicks), kept apart on ticks' clock with a limit of
+	// maxQueuedTicks a tick of their own so that no flood of ticks starves them; ticksDirty means
 	// they changed since the chunk was last saved, saved with its next
 	// save or when it unloads.
-	ticks, randomTicks tickQueue
-	ticksDirty         bool
+	ticks, randomTicks, operatorTicks tickQueue
+	ticksDirty                        bool
 	// savedLive means the store holds live entities for this chunk, so it
 	// must be saved when it unloads even if none are left in it.
 	savedLive bool
@@ -287,6 +298,7 @@ func New(conf Config) (*Dimension, error) {
 		ps, _ := conf.Store.(mcdb.PlayerStore)
 		d.saves, d.ownSaves = NewPlayerSaves(ps, d.log), true
 	}
+	d.simulation.Store(conf.SimulationDistance)
 	d.light = newLightTable(conf)
 	if err := d.SetEntityViewRadius2(conf.EntityViewRadius2); err != nil {
 		return nil, err
@@ -350,7 +362,11 @@ func (d *Dimension) Range() cube.Range { return d.r }
 
 // SimulationDistance is the radius in chunks of each player's simulation zone (BDS's
 // tick-distance). Safe from any goroutine.
-func (d *Dimension) SimulationDistance() int32 { return d.conf.SimulationDistance }
+func (d *Dimension) SimulationDistance() int32 { return d.simulation.Load() }
+
+// SetSimulationDistance changes the radius in chunks of the players' simulation zones: each
+// player's zone grows or shrinks to it on its region's next tick. Safe from any goroutine.
+func (d *Dimension) SetSimulationDistance(chunks int32) { d.simulation.Store(chunks) }
 
 // RunAt runs fn on the region that owns the chunk at pos, on its next tick
 // once the chunk is loaded, loading it if needed. After Close it does
@@ -456,7 +472,7 @@ func (d *Dimension) postViewer(v *Viewer, fn func(*Region)) {
 // want registers v as waiting for the encoded chunk at pos and starts
 // making it if nobody has.
 func (d *Dimension) want(pos mcdb.ChunkPos, v *Viewer) {
-	prio := viewPriority(v.nextTurn(), v.loadDist(pos))
+	prio := v.nextPriority(pos)
 	d.loadMu.Lock()
 	d.waiters[pos] = append(d.waiters[pos], v)
 	start := !d.pending[pos]
@@ -616,6 +632,9 @@ func (d *Dimension) load(pos mcdb.ChunkPos, l *chunkLoad) {
 		}
 	} else if unsaved == nil {
 		col.Chunk.ReplaceBiomes(d.resolveBiome)
+	}
+	if !discard {
+		d.made.add(pos)
 	}
 	settle := d.settleChunk(pos, col)
 	entities := make([]chunk.BlockEntity, 0, len(col.BlockEntities))

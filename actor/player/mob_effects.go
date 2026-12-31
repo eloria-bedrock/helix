@@ -2,7 +2,6 @@ package player
 
 import (
 	"math"
-	"math/rand/v2"
 	"slices"
 
 	"github.com/helix-bedrock/entity/attribute"
@@ -30,6 +29,9 @@ func (o *Mob) effectDef(id int32) (*Effect, bool) {
 	def, ok := o.s.game.effects.Get()[id]
 	return def, ok
 }
+
+// Effect implements Living.
+func (o *Mob) Effect(id int32) (int32, bool) { return o.m.Effects().Amplifier(id) }
 
 // EffectID implements mob.EffectHooks.
 func (o *Mob) EffectID(name string) (int32, bool) {
@@ -501,12 +503,6 @@ func (o *Mob) effectsDied() {
 	}
 }
 
-// mobRand is the random a mob's death and hurt effects roll with.
-type mobRand struct{}
-
-func (mobRand) Float32() float32 { return rand.Float32() } //nolint:gosec // gameplay randomness
-func (mobRand) IntN(n int) int   { return rand.IntN(n) }   //nolint:gosec // gameplay randomness
-
 // siteOf is the mob's effectSite: its feet, its height and the way its body faces.
 func (o *Mob) siteOf() (effectSite, bool) {
 	if o.entity == nil || o.entity.Region() == nil {
@@ -514,7 +510,7 @@ func (o *Mob) siteOf() (effectSite, bool) {
 	}
 	_, h := o.m.Size()
 	pitch, yaw, _, _ := o.m.Rotation()
-	return effectSite{s: o.s, r: o.entity.Region(), feet: o.entity.Position(), height: h, view: world.LookVector(yaw, pitch), rng: mobRand{}, source: o.entity}, true
+	return effectSite{s: o.s, r: o.entity.Region(), feet: o.entity.Position(), height: h, view: world.LookVector(yaw, pitch), rng: rolls{o.entity.Region().Rand()}, source: o.entity}, true
 }
 
 // mobDied runs a death effect's work at a dying mob.
@@ -682,6 +678,8 @@ type effectTaker interface {
 	takeEffect(e ActiveEffect)
 	// takeInstant does an instant effect's work at scale; by is who is behind it.
 	takeInstant(id, amplifier int32, scale float32, by DamageSource)
+	// takeWater puts a water bottle's water on it: it touches water for one tick.
+	takeWater()
 	BlastBox() (lo, hi mgl32.Vec3, ok bool)
 }
 
@@ -692,9 +690,11 @@ func (p *Player) takeInstant(id, amplifier int32, scale float32, by DamageSource
 	p.ApplyInstantEffect(id, amplifier, scale)
 	p.effectBy = DamageSource{}
 }
+func (p *Player) takeWater() { p.burn.splashed = true }
 
 func (o *Mob) canTakeEffects() bool      { return !o.m.Dead() && o.stand == nil && !o.gone }
 func (o *Mob) takeEffect(e ActiveEffect) { o.giveEffect(e) }
+func (o *Mob) takeWater()                { o.m.Splash() }
 func (o *Mob) takeInstant(id, amplifier int32, scale float32, by DamageSource) {
 	if def, ok := o.effectDef(id); ok && def.Instant && def.MobApply != nil && o.canBeAffected(id) {
 		o.effectBy = by

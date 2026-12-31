@@ -1,7 +1,7 @@
 package player
 
 import (
-	"slices"
+	"github.com/helix-bedrock/helix/game/container"
 
 	"github.com/helix-bedrock/helix/game/item"
 	"github.com/helix-bedrock/protocol"
@@ -632,9 +632,9 @@ func (p *Player) mayPlace(r slotRef, s ItemStack) bool {
 	case protocol.ContainerBeaconPayment:
 		// BeaconPaymentContainerValidation: one item, and only an iron
 		// ingot, gold ingot, diamond, emerald or netherite ingot (isPaymentItem).
-		return s.Count == 1 && slices.Contains(beaconPayments, s.Name)
+		return s.Count == 1 && container.IsBeaconPayment(s.Name)
 	case protocol.ContainerEnchantingMaterial:
-		material := p.s.game.rules().material
+		material := p.s.game.rules().Material
 		return material == "" || s.Name == material
 	case protocol.ContainerGrindstoneInput, protocol.ContainerGrindstoneAdditional:
 		// Only what a grindstone can work on: an enchanted item or one with durability.

@@ -16,6 +16,7 @@ import (
 
 	"github.com/helix-bedrock/helix-data/itemname"
 	"github.com/helix-bedrock/helix/actor/player"
+	"github.com/helix-bedrock/helix/block/attach"
 	"github.com/helix-bedrock/helix/block/circuit"
 	"github.com/helix-bedrock/helix/block/fall"
 	"github.com/helix-bedrock/helix/block/farm"
@@ -107,6 +108,9 @@ type Config struct {
 	// OverrunLogInterval and SubChunkRate are world.Config's.
 	OverrunLogInterval time.Duration
 	SubChunkRate       int
+	// OverwriteOperatorBlocks is helix.Config's: off, every dimension keeps the blocks only an
+	// operator may break (world.Config.Kept).
+	OverwriteOperatorBlocks bool
 }
 
 // World is a server's open world. Its fields are set by Open and only read after it; before
@@ -223,11 +227,14 @@ func (w *World) Open() error {
 	if ldat.WorldStartCount == 0 {
 		ldat.WorldStartCount = -1
 	}
+	// Achievements may change level.dat (a new world starts in survival), so they are decided
+	// before this run takes its values from it.
+	achievements := w.openAchievements(ldat, dir, isNew)
 	w.Level = levelOf(ldat)
+	w.Level.Achievements = achievements
 	// As BDS: this run's entity IDs take the count read, and the next run takes one less.
 	ldat.WorldStartCount--
 	w.Level.NoMobSpawning = !w.conf.MobSpawning
-	w.openAchievements(ldat, dir, isNew)
 	w.Level.NoCheats = !w.conf.AllowCheats || w.Level.Achievements
 	w.Scheduler = w.newScheduler()
 	w.Scheduler.SetPanicHandler(w.conf.OnPanic)
@@ -298,19 +305,20 @@ func levelOf(ldat *leveldat.Data) player.Level {
 }
 
 // openAchievements decides whether the world gives achievements ([level.OpenAchievements]). With
-// the achievements setting off nothing is looked at and nothing is written.
-func (w *World) openAchievements(ldat *leveldat.Data, dir string, isNew bool) {
+// the achievements setting off nothing is looked at and nothing is written. It reports whether the
+// world gives them.
+func (w *World) openAchievements(ldat *leveldat.Data, dir string, isNew bool) bool {
 	if !w.conf.Achievements {
-		return
+		return false
 	}
 	if !level.OpenAchievements(ldat, dir, isNew) {
 		w.conf.Log.Warn("This world gives no achievements: it has had cheats on or was creative. Only a world that never was can give them", "world", ldat.LevelName)
-		return
+		return false
 	}
-	w.Level.Achievements = true
 	if w.conf.AllowCheats {
 		w.conf.Log.Info("Players cannot run cheat commands, because achievements are on")
 	}
+	return true
 }
 
 // worldType picks the world type: the configured one, else the one level.dat
@@ -350,6 +358,11 @@ func (w *World) openOverworld(typeName string, gt generator.Type, seed int64, fl
 	conf.Blocks, conf.Biomes, conf.SimulationDistance = w.conf.Registry.Blocks, w.conf.Registry.Biomes, w.conf.TickDistance
 	conf.EntityViewRadius2 = w.conf.EntityViewRadius2
 	conf.OverrunLogInterval, conf.SubChunkRate = w.conf.OverrunLogInterval, w.conf.SubChunkRate
+	// Command and structure blocks run whatever else floods their chunk with ticks.
+	conf.OperatorTicks = uint64(attach.Operator)
+	if !w.conf.OverwriteOperatorBlocks {
+		conf.Kept = uint64(attach.OperatorOnly)
+	}
 	conf.Scheduler, conf.RandomTickSpeed = w.Scheduler, randomTickSpeed
 	if shield, ok := w.conf.Registry.Items.ByName(itemname.Shield); ok {
 		conf.ShieldID = int32(shield.ID)

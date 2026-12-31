@@ -8,6 +8,7 @@ import (
 	"github.com/helix-bedrock/entity/physics"
 	"github.com/helix-bedrock/helix-data/itemname"
 	"github.com/helix-bedrock/helix-data/statename"
+	"github.com/helix-bedrock/helix/actor/loose"
 	"github.com/helix-bedrock/helix/block/shape"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
@@ -148,7 +149,7 @@ func (t *PrimedTNT) tick(e *world.Entity) {
 	}
 	t.start = e.Position()
 	t.move(r, e)
-	lo, hi := cubeBox(e.Position(), TNTHalfSize)
+	lo, hi := loose.Box(e.Position(), TNTHalfSize)
 	t.water.look(t.s, e, t.s.bodyInWater(r, lo, hi), e.Position(), t.vel)
 	t.s.vehiclePortal(r, e, lo, hi, &t.stay)
 }
@@ -190,9 +191,9 @@ func (t *PrimedTNT) think(e *world.Entity) {
 	if r == nil || t.gone {
 		return
 	}
-	t.vel[1] -= LooseGravity
+	t.vel[1] -= loose.Gravity
 	var stops bool
-	t.vel, stops = t.s.slowedMove(r, e.Position(), TNTHalfSize, t.vel)
+	t.vel, stops = loose.Slowed(t.s.shapes(), r, e.Position(), TNTHalfSize, t.vel)
 	pos, hitY := t.s.shapes().Steps(r, e.Position(), TNTHalfSize, &t.vel, &t.mover)
 	t.next = thought{pos: pos, hitY: hitY, ok: true, stops: stops}
 }
@@ -211,11 +212,11 @@ func (t *PrimedTNT) move(_ *world.Region, e *world.Entity) {
 		t.vel = mgl32.Vec3{}
 		return
 	}
-	t.vel = t.vel.Mul(looseDrag)
+	t.vel = t.vel.Mul(loose.Drag)
 	if t.onGround {
-		lo, _ := cubeBox(pos, TNTHalfSize)
+		lo, _ := loose.Box(pos, TNTHalfSize)
 		t.s.restOnOre(e.Region(), pos, lo[1])
-		t.vel = mgl32.Vec3{t.vel[0] * blockGroundDrag, t.vel[1] * blockBounce, t.vel[2] * blockGroundDrag}
+		t.vel = loose.Rebound(t.vel)
 	}
 }
 
@@ -224,7 +225,7 @@ func (t *PrimedTNT) BlastBox() (lo, hi mgl32.Vec3, ok bool) {
 	if t.gone || t.entity == nil {
 		return lo, hi, false
 	}
-	lo, hi = cubeBox(t.entity.Position(), TNTHalfSize)
+	lo, hi = loose.Box(t.entity.Position(), TNTHalfSize)
 	return lo, hi, true
 }
 
@@ -371,22 +372,30 @@ func (s *Host) PrimeBlock(r *world.Region, pos cube.Pos, owner *Player) bool {
 	return true
 }
 
-// lightTNT is BDS's TNT block lighting: the entity, and the fuse sound where it is.
+// lightTNT is BDS's TNT block lighting: the entity, and the fuse sound at the bottom of
+// the block.
 func (s *Host) lightTNT(r *world.Region, pos cube.Pos, block uint32, owner *Player) {
 	t := s.SpawnTNT(r, tntFeet(pos), s.redstone.Get().TNT.Fuse, owner)
 	t.litFrom(pos, block)
-	levelEvent(r, pos, t.entity.Position(), packet.LevelEventSoundFuse, 0)
+	levelEvent(r, pos, tntFeet(pos), packet.LevelEventSoundFuse, 0)
 }
 
 // PowerTNT is redstone reaching a TNT block. Runs: owner of the region.
 func (s *Host) PowerTNT(r *world.Region, pos cube.Pos) { s.PrimeBlock(r, pos, nil) }
 
-// dispenseTNT lights TNT dispensed into the block front.
-func (s *Host) dispenseTNT(r *world.Region, front cube.Pos) {
-	feet := tntFeet(front)
+// dispenseTNT is TNT in a dispenser: lit in front, unless the tntexplodes game rule is off. False
+// then, and for any other item.
+func (s *Host) dispenseTNT(d dispense) bool {
+	if d.c.items[d.slot].Name != nameTNT || !s.rules().TNTExplodes {
+		return false
+	}
+	feet := tntFeet(d.front)
 	feet[1] += tntDispenseUp
-	t := s.SpawnTNT(r, feet, s.redstone.Get().TNT.Fuse, nil)
-	levelEvent(r, front, t.entity.Position(), packet.LevelEventSoundFuse, 0)
+	s.SpawnTNT(d.r, feet, s.redstone.Get().TNT.Fuse, nil)
+	levelEvent(d.r, d.pos, d.at, packet.LevelEventSoundFuse, 0)
+	d.sound(packet.SoundEventBlockClick, -1)
+	d.takeOne()
+	return true
 }
 
 // brokenTNT lights TNT carrying the explode bit as a player breaks it.

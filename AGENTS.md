@@ -49,11 +49,11 @@ file you touch before changing it, and update its entry when behaviour changes.
 - `actor/`, below `actor/player`: `mob` (mob brains), `vehicle` (cart and boat movement),
   `projectile` (what a projectile's definition says, its aim, start and damage).
 - `block/`: each block family's own behaviour: `liquid`, `fall`, `fire`, `farm`,
-  `drip`, `connect`, `attach`, `blockuse`, `copper`, `egg`
+  `drip`, `connect`, `attach`, `blockuse`, `copper`, `place` (the state a block is placed in), `sign`, `egg`
   (turtle egg, sniffer egg, dried ghast), `sculk` (sculk spread), `shape` (collision boxes,
   moving a box or a ray through blocks, bounce, bubble columns).
 - `game/`: game-wide systems: `daytime`, `weather`, `village`, `loot`,
-  `crafting`, `item` (item stacks), `portal`, `direction`, `effect` (mob effects), `gamerule`,
+  `crafting`, `item` (item stacks), `portal`, `direction`, `effect` (mob effects), `enchant` (enchanting rules), `gamerule`,
   `particle`, `ride` (seats and riders), `scoreboard`, `tickingarea`, `function`, `structure`
   (how a placed structure turns, mirrors and keeps cells),
   `worldmap` (maps: their data, drawing and the players on them),
@@ -97,8 +97,8 @@ removed, never grow or be added. Fix what you touch.
 - **Imports only go down.** A package imports its own layer or a lower one. Layers, top down:
   9 `cmd/*`, `debug/sim`, `test`; 8 root; 7 `command/vanilla`, `server/chat`, `game/endfight`, `world/open`; 6 `actor/player`;
   5 `actor/mob`, `debug/view`; 4 `block/*`, `game/{portal,ride,village,weather,worldmap,structure}`,
-  `actor/{vehicle,projectile}`; 3 `world`, `world/generator`, `world/level`; 2 `server/registry`, `game/item`; 1 the rest of `game/*`,
-  `command`, `server/*`, `debug/memwatch`, `debug/playback/image`, `internal/inside`, `internal/nbtnum`, `internal/alloctest` (these never import `world` or the registry). A new
+  `actor/{vehicle,projectile}`; 3 `world`, `world/generator`, `world/level`; 2 `server/registry`, `game/{container,enchant,item,trade}`; 1 the rest of `game/*`,
+  `command`, `server/*`, `debug/memwatch`, `debug/playback/image`, `debug/playback/film`, `internal/inside`, `internal/nbtnum`, `internal/alloctest` (these never import `world` or the registry). A new
   package goes into the table in `test/layout/layout_test.go` on purpose.
 - **Rules below, actors above.** Code that needs only blocks, numbers and `world` does not go
   into `player`: it goes into (or becomes) a small package below and `player` holds its state as

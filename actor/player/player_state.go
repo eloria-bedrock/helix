@@ -112,14 +112,16 @@ type runQueue struct {
 	mu  sync.Mutex
 	in  []func(*Player)
 	run []func(*Player)
+	// closed is set when the player leaves the server: what was queued has run, and later calls are refused.
+	closed bool
 }
 
 // Run runs fn with the player on the player's own region, at its next tick, where fn may
 // read and change everything about it: inventory, health, effects, game mode, position.
 // It is how code on one region reaches a player on another; fn should hand any answer
 // back the same way (Run on another player) rather than wait. It reports false if the
-// queue is full. Nothing runs for a player that left before its next tick. Runs:
-// anywhere.
+// queue is full or the player has left. What was queued before the player left runs as
+// it leaves, before it is saved. Runs: anywhere.
 func (p *Player) Run(fn func(p *Player)) bool {
 	if fn == nil {
 		return false
@@ -127,7 +129,7 @@ func (p *Player) Run(fn func(p *Player)) bool {
 	q := &p.runs
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if len(q.in) >= maxQueuedRuns {
+	if q.closed || len(q.in) >= maxQueuedRuns {
 		return false
 	}
 	q.in = append(q.in, fn)
@@ -231,6 +233,16 @@ func (p *Player) runQueued() {
 	}
 }
 
+// runLast runs what Run queued and refuses every later Run: the player is leaving the server, and what was
+// asked of it before, a /give, must reach its save. Runs: the region tick that takes its entity out.
+func (p *Player) runLast() {
+	q := &p.runs
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
+	p.runQueued()
+}
+
 // safeRun runs a queued call, keeping the server up if it panics.
 func (g *gameplay) safeRun(p *Player, fn func(*Player)) {
 	defer func() {
@@ -297,7 +309,7 @@ func (s *Host) MaxStack(name string) int { return int(ItemStack{Name: name}.MaxS
 
 // Drop throws a stack out of the player as dropping it would, or gives it back if it
 // cannot be dropped, so nothing is lost. Runs: the player's region.
-func (p *Player) Drop(s ItemStack) { p.dropOrGiveBack(s, false) }
+func (p *Player) Drop(s ItemStack) { p.dropOrGiveBack(s, DropLooking) }
 
 // Message shows the player a line of chat text. Runs: the player's region.
 func (p *Player) Message(text string) {

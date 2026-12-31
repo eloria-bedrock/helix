@@ -6,7 +6,6 @@ import (
 	"slices"
 
 	"github.com/go-gl/mathgl/mgl32"
-	"github.com/helix-bedrock/helix-data/blockname"
 	"github.com/helix-bedrock/helix-data/data"
 	"github.com/helix-bedrock/helix-data/statename"
 	"github.com/helix-bedrock/helix/internal/nbtnum"
@@ -24,6 +23,8 @@ const (
 	pistonCarryHeight = 0.05
 	// pistonChainDepth is how many blocks on an arm's push is passed along.
 	pistonChainDepth = 12
+	// pistonAtRest is the arm's last progress up to which a piston counts as not out (holds).
+	pistonAtRest = 0.0001
 	// nameSlime is the block that throws what it pushes.
 	nameSlime = "minecraft:slime"
 )
@@ -118,6 +119,14 @@ type pistonEntity struct {
 	state, newState  uint8
 	lastState        uint8
 	attached, breaks []cube.Pos
+	// kept is the blocks taken out of the move about to start because they would go where a
+	// block only an operator may break stays; kept to reuse its room.
+	kept []cube.Pos
+	// movable is if other pistons may carry this one, and so whether it may carry itself
+	// (BDS's isMovable): true from the start and again once a move ends drawn in, false
+	// from the moment it starts to push out by itself. A piston set down already out (a
+	// picked one) keeps it, so slime round to it can pull the piston along with its load.
+	movable bool
 	// pushed is if this sticky piston was last moved by a plain one that faces it, pulled if a
 	// piston this plain one pushed has pulled it back. Neither is saved, as BDS.
 	pushed, pulled bool
@@ -133,7 +142,7 @@ func (e *pistonEntity) SaveData(pos cube.Pos) map[string]any {
 	}
 	m[nbtkey.ID] = nbtkey.BlockEntityPistonArm
 	m[nbtkey.X], m[nbtkey.Y], m[nbtkey.Z] = int32(pos[0]), int32(pos[1]), int32(pos[2]) //nolint:gosec // block coordinates fit int32
-	m[nbtkey.IsMovable] = flag(e.state == pistonRetracted)
+	m[nbtkey.IsMovable] = flag(e.movable)
 	m[tagProgress], m[tagLastProgress] = e.progress, e.last
 	m[tagState], m[tagNewState] = e.state, e.newState
 	m[tagSticky] = flag(e.sticky)
@@ -165,7 +174,10 @@ func listPos(v any) []cube.Pos {
 
 // loadPiston brings back a saved piston.
 func (t *Ticker) loadPiston(saved map[string]any) *pistonEntity {
-	e := &pistonEntity{t: t, saved: maps.Clone(saved)}
+	e := &pistonEntity{t: t, saved: maps.Clone(saved), movable: true}
+	if movable, ok := saved[nbtkey.IsMovable].(uint8); ok {
+		e.movable = movable != 0
+	}
 	e.progress, _ = saved[tagProgress].(float32)
 	e.last, _ = saved[tagLastProgress].(float32)
 	e.state, _ = saved[tagState].(uint8)
@@ -457,9 +469,9 @@ func (e *pistonEntity) change(r *world.Region, pos cube.Pos, block uint32, dir p
 	front := pos.Side(pistonFaces[dir])
 	switch e.newState {
 	case pistonExpanding:
-		e.state = pistonExpanding
-		if !e.collect(r, pos, front, dir, dir) || !e.ask(r, pos, Extend, dir) {
-			e.state = pistonRetracted
+		e.state, e.movable = pistonExpanding, false
+		if !e.collect(r, pos, front, dir, dir) || !e.keepOperatorBlocks(r, pos, front, true) || !e.ask(r, pos, Extend, dir) {
+			e.state, e.movable = pistonRetracted, true
 			e.attached, e.breaks = e.attached[:0], e.breaks[:0]
 			return false
 		}
@@ -468,7 +480,7 @@ func (e *pistonEntity) change(r *world.Region, pos cube.Pos, block uint32, dir p
 		// is set where the first block stood. BDS's block changes reach the client
 		// after the piston; Helix's go at once, so the piston goes first here.
 		r.SendBlockEntity(pos)
-		e.spawnMoving(r, pos, dir, true)
+		e.spawnMoving(r, pos, true)
 		// BDS tells the piston's own neighbours as it starts to move, then the arm's as
 		// the arm is set, and the arm takes the place of water in its block.
 		r.UpdateNeighbours(pos)
@@ -492,19 +504,23 @@ func (e *pistonEntity) change(r *world.Region, pos cube.Pos, block uint32, dir p
 		if !pull {
 			e.attached, e.breaks = e.attached[:0], e.breaks[:0]
 		}
+		e.keepOperatorBlocks(r, pos, front, false)
 		if !e.ask(r, pos, Retract, dir) {
 			e.stayOut()
 			return false
 		}
 		r.UpdateNeighbours(pos)
-		if b, ok := r.Block(front, 0); ok && t.IsArm(b) && r.SetBlock(front, 0, t.blocks.Air()) {
+		// As BDS, the arm's place is emptied whatever stands there, without drops, and a liquid
+		// in the cell stays. A piston whose arm was replaced while out goes a tick after that (holds).
+		// A block only an operator may break stays there (Helix's rule).
+		if t.mayOverwrite(r, front) && r.SetBlock(front, 0, t.blocks.Air()) {
 			r.UpdateNeighbours(front)
 		}
 		// As BDS, after the arm is gone, stuck projectiles in the arm's block fly for a
 		// tick: one lying in a mob hits it.
 		e.groundProjectiles(r, pos, dir, false)
 		if pull {
-			e.spawnMoving(r, pos, back, false)
+			e.spawnMoving(r, pos, false)
 		}
 		r.SendBlockEntity(pos)
 	case pistonExpanded, pistonRetracted:
@@ -514,6 +530,7 @@ func (e *pistonEntity) change(r *world.Region, pos cube.Pos, block uint32, dir p
 		}
 		e.finish(r, move)
 		e.state = e.newState
+		e.movable = e.movable || e.state == pistonRetracted
 		r.SendBlockEntity(pos)
 	}
 	return true
@@ -578,10 +595,12 @@ func (e *pistonEntity) walk(r *world.Region, pos, at cube.Pos, reached, move pis
 	case rules.noPull[name] && reached != move:
 		// These only move when pushed straight on: nothing sticks to them.
 		return true
-	case t.kind(block) == kindPiston && at != pos:
-		// A piston that is out does not move, and one to the side is simply left.
+	case t.kind(block) == kindPiston:
+		// A piston that may not be carried stops a push in line and is left when reached from
+		// the side. The moving piston is one too once it has pushed out by itself; one set
+		// down already out may be carried, by itself as well.
 		if be, ok := r.BlockEntity(at); ok {
-			if o, ok := be.(*pistonEntity); ok && o.state != pistonRetracted {
+			if o, ok := be.(*pistonEntity); ok && !o.movable {
 				return reached != move
 			}
 		}
@@ -615,30 +634,19 @@ func (e *pistonEntity) walk(r *world.Region, pos, at cube.Pos, reached, move pis
 // farthest along the move first, so each goes into a place already emptied: the
 // moving block is set where it goes and the old place emptied, both telling their
 // neighbours (BDS's flag 3), so observers, wire and falling blocks next to either
-// place react.
-func (e *pistonEntity) spawnMoving(r *world.Region, pos cube.Pos, move pistonFacing, expanding bool) {
+// place react. As BDS, the way each block goes is read again from the block where the
+// piston stands now: once a piston has carried itself, that is the moving block it
+// went into, which points down, so what follows it goes the other way from down.
+func (e *pistonEntity) spawnMoving(r *world.Region, pos cube.Pos, expanding bool) {
 	t := e.t
 	for _, at := range e.breaks {
 		if b, ok := r.Block(at, 0); ok && b != t.blocks.Air() {
 			t.fall(r, at, b)
 		}
 	}
-	sortAlong(e.attached, pos, move)
-	for _, at := range e.attached {
-		e.moveOne(r, pos, at, move, expanding)
+	for s := range e.moves(r, pos, expanding) {
+		e.moveOne(r, s.home, s.at, s.move, expanding)
 	}
-}
-
-// sortAlong puts the blocks farthest along move first (BDS's sort), which is
-// also the order BDS sets them down in.
-func sortAlong(l []cube.Pos, pos cube.Pos, move pistonFacing) {
-	step := pos.Side(pistonFaces[move])
-	dx, dy, dz := step[0]-pos[0], step[1]-pos[1], step[2]-pos[2]
-	slices.SortStableFunc(l, func(a, b cube.Pos) int {
-		da := (a[0]-pos[0])*dx + (a[1]-pos[1])*dy + (a[2]-pos[2])*dz
-		db := (b[0]-pos[0])*dx + (b[1]-pos[1])*dy + (b[2]-pos[2])*dz
-		return db - da
-	})
 }
 
 // moveOne turns the block at at into a moving block one on along move. A piston's arm
@@ -665,10 +673,21 @@ func (e *pistonEntity) moveOne(r *world.Region, pos, at cube.Pos, move pistonFac
 		r.UpdateNeighbours(at)
 	}
 	to := at.Side(pistonFaces[move])
+	// The piston carrying itself stands where it goes.
+	home := pos
+	if at == pos {
+		home = to
+	}
 	if r.SetBlock(to, 0, t.moving) {
 		if be, ok := r.BlockEntity(to); ok {
 			if m, ok := be.(*movingEntity); ok {
-				m.block, m.liquid, m.carried, m.piston, m.expanding = block, liquid, carried, pos, expanding
+				m.block, m.liquid, m.carried = block, liquid, carried
+				// As BDS, a moving block knows its piston only while a piston stands at the
+				// piston's place; without one it names itself and sets down on its next tick.
+				m.piston, m.expanding = to, false
+				if b, ok := r.Block(home, 0); ok && t.kind(b) == kindPiston {
+					m.piston, m.expanding = home, expanding
+				}
 				r.SendBlockEntity(to)
 			}
 		}
@@ -717,57 +736,4 @@ func (e *pistonEntity) moveSound(r *world.Region, pos cube.Pos) {
 		SoundType: sound, Position: mgl32.Vec3{float32(pos[0]) + 0.5, float32(pos[1]) + 0.5, float32(pos[2]) + 0.5},
 		ExtraData: -1,
 	}, nil)
-}
-
-// armOf is the arm of a piston block, facing as it does.
-func (t *Ticker) armOf(piston uint32) uint32 {
-	name := blockname.PistonArmCollision
-	if t.blocks.Name(piston) == blockname.StickyPiston {
-		name = blockname.StickyPistonArmCollision
-	}
-	return t.named(name, piston)
-}
-
-// IsArm reports whether block is a piston's arm.
-func (t *Ticker) IsArm(block uint32) bool {
-	return int(block) < len(t.arms) && t.arms[block]
-}
-
-// ArmAlone reports whether block at pos is a piston's arm with no piston behind it. A piston in a
-// chunk that is not loaded counts as there. Runs: owner of the chunk.
-func (t *Ticker) ArmAlone(r *world.Region, pos cube.Pos, block uint32) bool {
-	if !t.IsArm(block) {
-		return false
-	}
-	b, ok := r.Block(pos.Side(pistonFaces[t.facingOf(block)].Opposite()), 0)
-	return ok && t.kind(b) != kindPiston
-}
-
-// armNeighbour removes an arm whose piston is gone and breaks a piston whose arm is
-// gone while it is out, as one breaks with the other in BDS.
-func (t *Ticker) armNeighbour(r *world.Region, pos cube.Pos, block uint32) {
-	dir := pistonFaces[t.facingOf(block)]
-	if t.IsArm(block) {
-		behind := pos.Side(dir.Opposite())
-		if b, ok := r.Block(behind, 0); ok && t.kind(b) != kindPiston && r.SetBlock(pos, 0, t.blocks.Air()) {
-			r.UpdateNeighbours(pos)
-		}
-		return
-	}
-	be, ok := r.BlockEntity(pos)
-	if !ok {
-		return
-	}
-	e, ok := be.(*pistonEntity)
-	if !ok || e.state != pistonExpanded {
-		return
-	}
-	if b, ok := r.Block(pos.Side(dir), 0); ok && !t.IsArm(b) {
-		t.fall(r, pos, block)
-	}
-}
-
-// pistonFront is the way a piston or arm block points, as a circuit face.
-func (t *Ticker) pistonFront(block uint32) redstone.Face {
-	return redstone.Face(pistonFaces[t.facingOf(block)]) //nolint:gosec // faces fit
 }

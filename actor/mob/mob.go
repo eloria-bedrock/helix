@@ -314,6 +314,8 @@ type Mob struct {
 	// standTime is the horse's HorseStandCounterComponent: 1 when it rears up, counted
 	// on until the stand ends.
 	standTime int32
+	// standFalls is a standing horse going down, moved by its rider's client.
+	standFalls bool
 	// savedInts are a loaded or newborn mob's colour, variant and mark variant, each used
 	// once when its component is first applied (RestoreIntData).
 	savedInts []DataValue
@@ -343,6 +345,8 @@ type Mob struct {
 	// fireTicks is how long the mob still burns (the engine counts it down and burns it, as
 	// it does a player); air and maxAir its air supply.
 	fireTicks int32
+	// splash is the water of a thrown water bottle on the mob (Splash).
+	splash splashState
 	// freeze is the freeze strength, 0 to 1 (freeze.go).
 	freeze      float32
 	air, maxAir int16
@@ -429,6 +433,8 @@ type Mob struct {
 	// initOther is the "other" of the mob's init event, such as the mob it transformed from;
 	// nil after the first refresh.
 	initOther behavior.Actor
+	// heldScratch is heldItems' list of the items a player holds, kept for the next call.
+	heldScratch []string
 	// tickAI is set by TickPhysics when Publish and Tick should run this tick; noAITick and
 	// stillTick are what TickPhysics found for Tick (no_ai set, and not moving by itself).
 	tickAI, noAITick, stillTick bool
@@ -472,7 +478,7 @@ func (rt *Runtime) NewWithEvent(typ string, uniqueID int64, runtimeID uint64, po
 	m.rnd = NewRandom(uint64(uniqueID)) //nolint:gosec // the bits of the ID seed the random
 	m.v = view{blocks: rt.Blocks, env: rt.Env, rnd: m.rnd, m: m}
 	m.navigate.m = m
-	m.body = physics.Body{Pos: pos, PrevPos: pos, Yaw: yaw, SwimSpeed: 1, MaxAutoStep: m.class.maxAutoStep(), AirSpeed: defaultAirSpeed, HasPhysics: true, Vex: m.class.vex, JumpBoost: -1, Levitation: -1, WingFlapDrag: m.class.wingFlapDrag}
+	m.body = physics.Body{Pos: pos, PrevPos: pos, Yaw: yaw, SwimSpeed: 1, MaxAutoStep: m.class.maxAutoStep(), AirSpeed: defaultAirSpeed, HasPhysics: true, Vex: m.class.vex, JumpBoost: noEffect, Levitation: noEffect, WingFlapDrag: m.class.wingFlapDrag}
 	m.flags.Set(FlagHasGravity, true)
 	m.flags.Set(FlagCollision, true)
 	if v := m.class.ambientInterval; v > 0 {
@@ -665,30 +671,25 @@ func (m *Mob) Goals() {
 }
 
 // Tick runs the rest of the thinking half after every mob's Goals: navigation, the move
-// control, the jump and look controls and the body control. It may run at the same time as
-// other mobs' Tick (see think.go); call Apply after it.
-func (m *Mob) Tick() {
+// control, the jump and look controls and the body control, then the state components and the
+// sensors. It may run at the same time as other mobs' Tick (see think.go); call Apply after it.
+// It reports whether the mob despawned and should be removed after that Apply.
+func (m *Mob) Tick() (remove bool) {
 	if !m.tickAI {
-		return
+		return false
 	}
 	m.tickAI = false
 	m.thinking = true
-	m.angryTick()
-	m.think()
-	m.thinking = false
-}
-
-// angryTick runs minecraft:angry after the goals, where BDS 1.26.60's angry system runs: a
-// target a goal just picked (on_target_acquired adding the angry group) that angry's filters
-// reject is dropped in the same tick, so the clients never see it. The group a goal's event
-// added is built first.
-func (m *Mob) angryTick() {
+	m.splash.on = m.splash.on && !m.splash.seen
 	if m.inst.Changed() {
+		// What a goal's event added is built first.
 		m.refresh()
 	}
-	if m.states != nil {
-		m.states.TickAngry(&m.stateEnv)
-	}
+	m.think()
+	remove = m.systemTick()
+	m.splash.seen = true
+	m.thinking = false
+	return remove
 }
 
 // think is Tick's work: the AI systems after the goals, which read only the mob itself and

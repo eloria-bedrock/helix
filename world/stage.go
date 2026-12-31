@@ -58,7 +58,7 @@ func (d *Dimension) loadView(pos mcdb.ChunkPos) {
 		defer func() { returnTickList(lent, col.ScheduledBlocks) }()
 		if genErr := d.generate(pos, col); genErr != nil {
 			d.log.Error("generate chunk", "pos", pos, "err", genErr)
-		} else if errors.Is(err, mcdb.ErrNotFound) && !d.conf.DiscardGenerated {
+		} else if errors.Is(err, mcdb.ErrNotFound) && !d.conf.DiscardGenerated && !d.saves.paused.Load() {
 			// Saved as made, as BDS saves every chunk it generates: coming back reads it
 			// instead of generating it again, and it stays as it was first seen.
 			stored, err := made.store(func() error { return d.conf.Store.StoreColumn(pos, d.conf.Dim, col) })
@@ -67,18 +67,17 @@ func (d *Dimension) loadView(pos mcdb.ChunkPos) {
 			}
 			if !stored {
 				// A region had it, and what it is there is what the players must see.
-				d.dropMobs(pos)
 				if !d.postAt(pos, func(o *Region) { o.produce(pos, prioView) }) {
 					d.poolLoad(pos, prioView, nil)
 				}
 				return
 			}
 		}
-		// Its structure mobs are left to the chunk's first tick, which works them out
-		// again (MobRestorer), so a chunk only seen keeps nothing in the generator.
-		d.dropMobs(pos)
 	} else {
 		col.Chunk.ReplaceBiomes(d.resolveBiome)
+	}
+	if err == nil || !d.conf.DiscardGenerated {
+		d.made.add(pos)
 	}
 	d.chunkSeen(pos, col.Chunk)
 	entities := make([]chunk.BlockEntity, 0, len(col.BlockEntities))

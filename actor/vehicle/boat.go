@@ -67,9 +67,33 @@ const (
 	boatFrictions = 2
 )
 
+// The legacy_boat preset of entities/boat.json's pushable_by_entity. A player has no
+// pushable_by_entity, so push_scale_other never pushes it back.
+const (
+	// boatPush is its strength_multiplier times its push_scale_self.
+	boatPush = 0.1 * 0.5
+	// boatPushMin is its min_distance.
+	boatPushMin = 0.55
+	// BoatPushReach is how far the box of who pushes grows on x and z.
+	BoatPushReach = 0.2
+)
+
+// PushedByWalker is the push of someone at the point at walking into the boat at pos: away along the
+// line between them, min(1, 1/distance) of the push, and none from nearer than the least distance.
+func (b *Boat) PushedByWalker(pos, at mgl32.Vec3) {
+	dx, dz := at[0]-pos[0], at[2]-pos[2]
+	d := float32(math.Sqrt(float64(dx*dx + dz*dz)))
+	if d < boatPushMin {
+		return
+	}
+	g := min(1, 1/d) * boatPush / d
+	b.Vel[0] -= dx * g
+	b.Vel[2] -= dz * g
+}
+
 // bigWave is big_wave_speed when BDS's draw falls under big_wave_probability, else 1.
-func bigWave() float32 {
-	if rand.Float32() <= boatBigWaveOdds { //nolint:gosec // gameplay odds
+func bigWave(rnd *rand.Rand) float32 {
+	if rnd.Float32() <= boatBigWaveOdds {
 		return boatBigWaveSpeed
 	}
 	return 1
@@ -214,8 +238,8 @@ func (b *Boat) sunk() bool {
 // float is the end of an empty boat's tick, at pos after its move: gravity and the lift of the water,
 // for the next tick's move. A sunk boat has neither, as BDS: its gravity is the buoyant component's.
 // It keeps whatever up or down speed it has (the drag down kick of a live sink) until it hits something.
-func (b *Boat) float(w World, r *world.Region, pos mgl32.Vec3) {
-	b.timer += float64((float32(math.Sqrt(float64(b.Vel[0]*b.Vel[0]+b.Vel[2]*b.Vel[2])))*boatTimerSpeed + 1) * bigWave() * boatTimerStep)
+func (b *Boat) float(w World, r *world.Region, rnd *rand.Rand, pos mgl32.Vec3) {
+	b.timer += float64((float32(math.Sqrt(float64(b.Vel[0]*b.Vel[0]+b.Vel[2]*b.Vel[2])))*boatTimerSpeed + 1) * bigWave(rnd) * boatTimerStep)
 	if b.sunk() {
 		return
 	}
@@ -239,8 +263,8 @@ func (b *Boat) float(w World, r *world.Region, pos mgl32.Vec3) {
 }
 
 // Move is the boat's move from pos through the blocks and solids, the other boats and carts
-// near it. It returns where it ends and whether it stands on something there.
-func (b *Boat) Move(w World, r *world.Region, pos mgl32.Vec3, ground bool, solids []Solid) (mgl32.Vec3, bool) {
+// near it, its waves rolled with rnd. It returns where it ends and whether it stands on something there.
+func (b *Boat) Move(w World, r *world.Region, rnd *rand.Rand, pos mgl32.Vec3, ground bool, solids []Solid) (mgl32.Vec3, bool) {
 	lo, hi := BoatBox(pos)
 	hitY := false
 	for _, axis := range [...]int{1, 0, 2} {
@@ -267,7 +291,7 @@ func (b *Boat) Move(w World, r *world.Region, pos mgl32.Vec3, ground bool, solid
 	// The entity inside system after the move: every bubble column cell pushes the boat, the
 	// one at the column's top no more than the ones under it.
 	b.Vel[1], _ = w.Shapes.BubblePushCells(r, lo, hi, b.Vel[1], true)
-	b.float(w, r, pos)
+	b.float(w, r, rnd, pos)
 	return pos, onGround
 }
 

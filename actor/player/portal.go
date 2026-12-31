@@ -160,7 +160,8 @@ func (p *Player) tickPortal() {
 	if r == nil {
 		return
 	}
-	inNether, inEnd := p.portalBlocks(r)
+	boxLo, boxHi := p.bodyBox()
+	inNether, inEnd := p.s.portalsAt(r, boxLo, boxHi)
 	if inEnd && st.cooldown == 0 {
 		p.enterEndPortal()
 		st.cooldown = playerPortalCooldown
@@ -183,26 +184,6 @@ func (p *Player) tickPortal() {
 		st.time, st.cooldown = limit, portalTravelCooldown
 		p.enterNetherPortal()
 	}
-}
-
-// portalBlocks reports whether the player's box is in a nether portal or end portal
-// block.
-func (p *Player) portalBlocks(r *world.Region) (nether, end bool) {
-	boxLo, boxHi := p.bodyBox()
-	lo, hi := world.BlockAt(boxLo), world.BlockAt(boxHi)
-	for x := lo[0]; x <= hi[0]; x++ {
-		for y := lo[1]; y <= hi[1]; y++ {
-			for z := lo[2]; z <= hi[2]; z++ {
-				b, ok := r.Block(cube.Pos{x, y, z}, 0)
-				if !ok {
-					continue
-				}
-				nether = nether || p.s.portals.IsPortal(b)
-				end = end || p.s.portals.IsEndPortal(b)
-			}
-		}
-	}
-	return nether, end
 }
 
 // enterNetherPortal sends the player through a nether portal: from the overworld to
@@ -286,7 +267,7 @@ func (p *Player) areaLoaded(r *world.Region, at cube.Pos) bool { return portalAr
 // portalRand is the player's random source for building portals.
 func (p *Player) portalRand() *rand.Rand {
 	if p.portal.rng == nil {
-		p.portal.rng = rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())) //nolint:gosec // gameplay randomness
+		p.portal.rng = rand.New(rand.NewPCG(p.s.Rand().Uint64(), p.s.Rand().Uint64())) //nolint:gosec // gameplay randomness
 	}
 	return p.portal.rng
 }
@@ -296,7 +277,7 @@ func (p *Player) portalRand() *rand.Rand {
 // BDS shows the credits on the way out; Helix does not yet.
 func (p *Player) enterEndPortal() {
 	if p.dim == p.s.end {
-		if to := p.respawnDimension(); to == nil || !p.portalAllowed(PortalEnd, to) {
+		if to := p.endExit(); to == nil || !p.portalAllowed(PortalEnd, to) {
 			return
 		}
 		p.leaveEnd()
@@ -319,46 +300,52 @@ func (p *Player) enterEndPortal() {
 	}})
 }
 
+// endExit is the dimension the End's exit portal leads to: a forced point's own, else the overworld.
+func (p *Player) endExit() *world.Dimension {
+	if p.spawn.forced() {
+		return p.respawnDimension()
+	}
+	return p.s.overworld
+}
+
 // leaveEnd sends the player out of the End to its respawn point: it lands at the bed (or
 // world spawn), and once the bed's chunk is loaded it moves to the spot beside the bed BDS's
 // respawn picks. A forced point is gone to in its own dimension, even back in the End.
 func (p *Player) leaveEnd() {
 	if p.spawn.forced() && p.respawnDimension() == p.dim {
-		p.teleportFeet(p.forcedFeet(p.entity.Region(), false), p.entity.Rotation())
+		p.teleportFeet(p.forcedFeet(p.entity.Region()), p.entity.Rotation())
 		return
 	}
-	p.toSpawn(false)
+	p.toSpawn()
 }
 
-// forcedFeet is where the player's feet go at its forced point in r. As measured on BDS, leaving
-// the End by its portal puts them on the block's corner, a respawn in its middle.
-func (p *Player) forcedFeet(r *world.Region, respawn bool) mgl32.Vec3 {
+// forcedFeet is where the End's exit portal puts the player's feet at its forced point in r. As
+// measured on BDS that is the block's corner, while a respawn is in its middle.
+func (p *Player) forcedFeet(r *world.Region) mgl32.Vec3 {
 	feet := feetOf(p.forcedRespawn(r))
-	if !respawn {
-		feet[0], feet[2] = feet[0]-0.5, feet[2]-0.5
-	}
+	feet[0], feet[2] = feet[0]-0.5, feet[2]-0.5
 	return feet
 }
 
 // toForcedPoint moves the player to its forced respawn point in another dimension.
-func (p *Player) toForcedPoint(to *world.Dimension, respawn bool) {
+func (p *Player) toForcedPoint(to *world.Dimension) {
 	point := p.spawn.stand
-	p.changeDimension(&dimMove{to: to, eyes: p.forcedEyes(), rot: p.entity.Rotation(), respawn: respawn, arrive: func(r *world.Region) bool {
+	p.changeDimension(&dimMove{to: to, eyes: p.forcedEyes(), rot: p.entity.Rotation(), arrive: func(r *world.Region) bool {
 		if !p.areaLoaded(r, point) && p.portal.waited < arrivalWaitTicks {
 			return false
 		}
 		if p.spawn.forced() {
-			p.teleportFeet(p.forcedFeet(r, respawn), p.entity.Rotation())
+			p.teleportFeet(p.forcedFeet(r), p.entity.Rotation())
 		}
 		return true
 	}})
 }
 
-// toSpawn moves the player to its respawn point in another dimension, by a respawn or a portal:
+// toSpawn moves the player to its respawn point in another dimension, by the End's exit portal:
 // its forced point, else its bed or the world's spawn in the overworld.
-func (p *Player) toSpawn(respawn bool) {
+func (p *Player) toSpawn() {
 	if p.spawn.forced() {
-		p.toForcedPoint(p.respawnDimension(), respawn)
+		p.toForcedPoint(p.respawnDimension())
 		return
 	}
 	spawn, _ := p.worldSpawn()
@@ -366,11 +353,8 @@ func (p *Player) toSpawn(respawn bool) {
 	if bedSpawn {
 		spawn = positionIn(p.spawn.pos.Side(cube.FaceUp))
 	}
-	p.changeDimension(&dimMove{to: p.s.overworld, eyes: spawn, rot: p.entity.Rotation(), respawn: respawn, arrive: func(r *world.Region) bool {
+	p.changeDimension(&dimMove{to: p.s.overworld, eyes: spawn, rot: p.entity.Rotation(), arrive: func(r *world.Region) bool {
 		if !bedSpawn {
-			if respawn {
-				p.teleportFeet(feetOf(p.worldRespawn(r)), p.entity.Rotation())
-			}
 			return true
 		}
 		if !p.areaLoaded(r, p.spawn.pos) && p.portal.waited < arrivalWaitTicks {
@@ -433,9 +417,13 @@ func (p *Player) arrive(mv *dimMove) bool {
 		p.send(&packet.Event{EntityRuntimeID: p.entity.UniqueID(), UsePlayerID: true, Event: &protocol.PortalUsedEvent{
 			FromDimensionID: p.s.dimensionID(p.portal.from), ToDimensionID: p.s.dimensionID(mv.to),
 		}})
-		p.portal.loadingScreen++
+		var screen protocol.Optional[uint32]
+		if !p.dead() {
+			p.portal.loadingScreen++
+			screen = protocol.Option(p.portal.loadingScreen)
+		}
 
-		p.send(&packet.ChangeDimension{Dimension: p.s.dimensionID(mv.to), Position: mv.eyes, Respawn: mv.respawn, LoadingScreenID: protocol.Option(p.portal.loadingScreen)})
+		p.send(&packet.ChangeDimension{Dimension: p.s.dimensionID(mv.to), Position: mv.eyes, Respawn: mv.respawn, LoadingScreenID: screen})
 		p.portal.changing, p.portal.changingTicks = true, 0
 	}
 	for _, id := range was.Forgotten() {
@@ -487,20 +475,15 @@ func (p *Player) teleportFeetCause(feet mgl32.Vec3, rot world.Rotation, cause in
 		// A teleport always carries its cause: the client rejects one
 		// without and disconnects with BadPacket. BDS's dimension transfer builds it with
 		// cause and source 0 (into).
-		TeleportData: protocol.Option(protocol.TeleportData{TeleportCause: cause}),
+		TeleportData: teleportCause(cause),
 	})
 	p.flush()
 	return true
 }
 
-// lightPortal is flint and steel's portal lighting (BDS tries it before setting fire):
-// true if the fire at pos made a
-// portal instead.
-func (p *Player) lightPortal(r *world.Region, pos cube.Pos) bool {
-	if p.s.portals == nil {
-		return false
-	}
-	return p.s.portals.Light(r, mcdb.Dimension(p.s.dimensionID(r.Dimension())), pos)
+// teleportCause is what a teleport packet says of its cause.
+func teleportCause(cause int32) protocol.Optional[protocol.TeleportData] {
+	return protocol.Option(protocol.TeleportData{TeleportCause: cause})
 }
 
 // useEnderEye puts an eye of ender into the end portal frame at pos, if it has none:

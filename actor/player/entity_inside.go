@@ -5,6 +5,7 @@ import (
 	"github.com/helix-bedrock/entity/behavior"
 	"github.com/helix-bedrock/entity/definition"
 	"github.com/helix-bedrock/helix/actor/mob"
+	"github.com/helix-bedrock/helix/block/commandblock"
 	"github.com/helix-bedrock/helix/internal/inside"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
@@ -71,7 +72,7 @@ func InsideMob(k inside.Key, m *Mob) *MobInside {
 			return mob.InsideTesterOf(k, m.m, actorOf(other))
 		},
 		Touch: func(r *world.Region, lo, hi mgl32.Vec3) {
-			m.s.tickHazardsFrom(r, m, lo, hi, mgl32.Vec3{}, m.s.touching(r, lo, hi))
+			m.s.tickHazardsFrom(r, m, mgl32.Vec3{}, m.s.touching(r, lo, hi))
 		},
 	}
 }
@@ -113,7 +114,7 @@ func InsideItem(k inside.Key, i *ItemActor) *ItemInside {
 		return nil
 	}
 	return &ItemInside{
-		NoClip: func() bool { return i.noClip }, Resting: func() bool { return i.onGround },
+		NoClip: func() bool { return i.body.NoClip }, Resting: func() bool { return i.body.OnGround },
 		Step: func() { i.next = thought{}; i.tick(i.entity) }, Thrower: &i.thrower, Fished: &i.fished,
 		Save: func() (chunk.Entity, bool) { return i.saveEntity(i.entity) },
 		Shown: func() (*packet.AddItemActor, bool) {
@@ -123,18 +124,12 @@ func InsideItem(k inside.Key, i *ItemActor) *ItemInside {
 	}
 }
 
-// CommandBlockInside is the private state of a command block, for tests in test/. Runs: its region.
-type CommandBlockInside struct {
-	// Auto lets it run without power, and ConditionMet is what a conditional one last found of the block behind it.
-	Auto, ConditionMet *bool
-}
+// CommandBlockInside is the private state of a command block; see commandblock.Private.
+type CommandBlockInside = commandblock.Private
 
 // InsideCommandBlock returns the private state of cb, or nil for a key that opens nothing.
 func InsideCommandBlock(k inside.Key, cb *CommandBlock) *CommandBlockInside {
-	if !k.Valid() {
-		return nil
-	}
-	return &CommandBlockInside{Auto: &cb.auto, ConditionMet: &cb.conditionMet}
+	return commandblock.Inside(k, cb)
 }
 
 // LooseInside is the private state and steps of a thing that is no mob and falls or hangs: lit TNT, a falling block, a
@@ -159,9 +154,9 @@ func InsideLoose(k inside.Key, v any) *LooseInside {
 	case *FallingBlock:
 		return &LooseInside{Gone: func() bool { return v.gone }, Velocity: &v.vel, Step: func(r *world.Region) { v.think(v.entity); v.move(r, v.entity) }}
 	case *ItemActor:
-		return &LooseInside{Gone: func() bool { return v.taken }, Velocity: &v.vel, Step: func(*world.Region) { v.tick(v.entity) }}
+		return &LooseInside{Gone: func() bool { return v.taken }, Velocity: &v.body.Vel, Step: func(*world.Region) { v.tick(v.entity) }}
 	case *XPOrb:
-		return &LooseInside{Gone: func() bool { return v.taken }, Velocity: &v.body.vel, Step: func(*world.Region) { v.tick(v.entity) }}
+		return &LooseInside{Gone: func() bool { return v.taken }, Velocity: &v.body.Vel, Step: func(*world.Region) { v.tick(v.entity) }}
 	case *LeashKnot:
 		return &LooseInside{Gone: func() bool { return v.gone }, Step: func(*world.Region) { v.tick(v.entity) }}
 	}
@@ -195,6 +190,8 @@ func InsideJukebox(k inside.Key, r *world.Region, pos cube.Pos) *JukeboxInside {
 type ProjectileInside struct {
 	// FireTicks is how long it burns.
 	FireTicks *int32
+	// Potion is the potion ID a thrown potion carries.
+	Potion *int16
 	// Start is where it was shot from.
 	Start func() mgl32.Vec3
 	// Power, Punch and Pierce are what its bow's enchantments of these names give it: Power's level, the push in
@@ -221,7 +218,7 @@ func InsideProjectile(k inside.Key, t *Projectile) *ProjectileInside {
 		return nil
 	}
 	return &ProjectileInside{
-		FireTicks: &t.fireTicks, Start: func() mgl32.Vec3 { return t.start }, Power: &t.power, Pierce: &t.pierce, Punch: &t.punch, Gone: func() bool { return t.gone }, Add: t.add, TeleportOwner: t.teleportOwner,
+		FireTicks: &t.fireTicks, Potion: &t.potion, Start: func() mgl32.Vec3 { return t.start }, Power: &t.power, Pierce: &t.pierce, Punch: &t.punch, Gone: func() bool { return t.gone }, Add: t.add, TeleportOwner: t.teleportOwner,
 		Deflect: func(dir mgl32.Vec3, by *Player) { t.deflect(dir, by) }, HitMob: t.hitMob, Fly: func(r *world.Region) { t.fly(r, t.entity) },
 	}
 }

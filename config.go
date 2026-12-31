@@ -7,7 +7,9 @@ import (
 
 	"github.com/helix-bedrock/helix/actor/player"
 	"github.com/helix-bedrock/helix/block/circuit"
+	"github.com/helix-bedrock/helix/debug/playback"
 	"github.com/helix-bedrock/helix/server/allowlist"
+	"github.com/helix-bedrock/helix/server/banlist"
 	"github.com/helix-bedrock/helix/server/config"
 	"github.com/helix-bedrock/helix/server/network"
 	"github.com/helix-bedrock/helix/server/ops"
@@ -71,10 +73,11 @@ type Config struct {
 	// (package liquid).
 	BlockTicker world.BlockTicker
 	// ViewDistance is the largest view radius in chunks a player gets,
-	// BDS's view-distance.
+	// BDS's view-distance: at least [config.MinViewDistance], less is raised to it.
 	ViewDistance int32
 	// TickDistance is the radius in chunks kept loaded and ticked around
-	// each player, BDS's tick-distance.
+	// each player, BDS's tick-distance: held between [config.MinTickDistance] and
+	// [config.MaxTickDistance].
 	TickDistance int32
 	// EntityViewRadius2 is the square of the radius in chunks within which
 	// players see other players and entities, whatever the view and tick
@@ -119,9 +122,14 @@ type Config struct {
 	// OverrunLogInterval is the least time between two warnings of one region that its ticks take
 	// too long. 0 means world.DefaultOverrunLogInterval.
 	OverrunLogInterval time.Duration
+	// Playback limits what /playback records.
+	Playback playback.Config
 	// SubChunkRate is how many sub chunks a second a client may ask for; what it asks for beyond
 	// that is not answered. 0 means world.DefaultSubChunkRate.
 	SubChunkRate int
+	// Commands is how fast players who are no operators may send commands; operators and the
+	// console have no limit.
+	Commands player.CommandBudget
 	// Setup runs at boot after vanilla is registered, before everything is
 	// frozen: plugins register, replace and delete blocks, items, biomes
 	// and entity types, and replace or wrap packet handlers here. Nil means
@@ -140,6 +148,12 @@ type Config struct {
 	// the rest. Its zero value means [circuit.DefaultConfig], BDS's numbers. Change it
 	// while running with [Server.SetRedstone].
 	Redstone circuit.Config
+	// OverwriteOperatorBlocks lets everything besides operators, commands and structures write
+	// over the blocks only an operator may break (command, structure and world builder blocks),
+	// as BDS does: pistons, growing trees and mushrooms, portals and their platforms, the End's
+	// podium and gateways and the rest. Off, Helix's default, such a block stays and the rest
+	// of what wrote goes on without it.
+	OverwriteOperatorBlocks bool
 	// MaxPlayers is how many players may be online at once.
 	MaxPlayers int
 	// OnlineMode requires every player to be signed in to Xbox Live. With it off, the
@@ -155,6 +169,9 @@ type Config struct {
 	// AllowlistFile is the allowlist, BDS's allowlist.json (package allowlist). It is read again on
 	// /allowlist reload. Empty keeps the list in memory only.
 	AllowlistFile string
+	// Bans are Helix's own bans of players and addresses, and the owner's VPN list (package
+	// banlist). BDS has none.
+	Bans BansConfig
 	// PacketLimitsFile is BDS's packetlimitconfig.json: limits shared by kinds of packets, in
 	// place of the groups of Network.PacketLimits. It is read again on /reloadpacketlimitconfig.
 	// Without the file, or with an empty name, those stay.
@@ -170,6 +187,34 @@ type Config struct {
 	Network network.Config
 	// Auth configures the Xbox Live token checks used in online mode.
 	Auth auth.Config
+}
+
+// BansConfig configures the bans (package banlist). The files are read again when they change,
+// and on /banlist reload.
+type BansConfig struct {
+	// PlayersFile is the list of banned players, banned-players.json. Empty keeps it in memory
+	// only.
+	PlayersFile string
+	// AddressesFile is the list of banned addresses, banned-ips.json. Empty keeps it in memory
+	// only.
+	AddressesFile string
+	// VPNFile is the owner's list of VPN and proxy address ranges: a text file, one address or
+	// CIDR range a line. Connections from them are turned away. Empty, the default, is none.
+	VPNFile string
+	// VPNAllowlisted lets the players the allowlist names join through a VPN.
+	VPNAllowlisted bool
+	// VPNURLs are lists of VPN ranges on the web, https only, in the format of VPNFile. Empty, the
+	// default, fetches nothing; else the server fetches them in the background every VPNRefresh
+	// and keeps them in VPNDownloadedFile, which it reads at the next start without the network.
+	VPNURLs []string
+	// VPNRefresh is how often VPNURLs are fetched again.
+	VPNRefresh time.Duration
+	// VPNDownloadMB is the most MB the lists of VPNURLs may have together.
+	VPNDownloadMB int
+	// VPNDownloadedFile keeps the lists of VPNURLs.
+	VPNDownloadedFile string
+	// Messages are what players kept out are shown.
+	Messages banlist.Messages
 }
 
 // StorageConfig replaces where the world and its players are kept. Every
@@ -208,7 +253,11 @@ func DefaultConfig() Config {
 		OnlineMode:        true,
 		OperatorsFile:     ops.FileName,
 		AllowlistFile:     allowlist.FileName,
-		PacketLimitsFile:  network.PacketLimitsFileName,
+		Bans: BansConfig{
+			PlayersFile: banlist.PlayersFileName, AddressesFile: banlist.AddressesFileName, Messages: banlist.DefaultMessages(),
+			VPNRefresh: banlist.DefaultDownloadEvery, VPNDownloadMB: banlist.DefaultDownloadMB, VPNDownloadedFile: banlist.DownloadedFileName,
+		},
+		PacketLimitsFile: network.PacketLimitsFileName,
 		NetherNet: NetherNetConfig{
 			Enabled:         true,
 			Address:         ":19132",
@@ -225,9 +274,10 @@ func DefaultConfig() Config {
 		LevelSaveInterval:  DefaultLevelSaveInterval,
 		SaveAllTimeout:     open.DefaultSaveAllTimeout,
 		SprintTimeout:      world.DefaultSprintTimeout,
-		OverrunLogInterval: world.DefaultOverrunLogInterval,
-		SubChunkRate:       world.DefaultSubChunkRate,
-		PluginStopWait:     manager.DefaultStopWait,
+		OverrunLogInterval: world.DefaultOverrunLogInterval, Playback: playback.DefaultConfig(),
+		SubChunkRate:   world.DefaultSubChunkRate,
+		Commands:       player.CommandBudget{Burst: player.DefaultCommandBurst, Every: player.DefaultCommandEvery},
+		PluginStopWait: manager.DefaultStopWait,
 	}
 }
 
@@ -243,7 +293,15 @@ func (c *Config) LoadProperties(path string) error {
 		RakNetAddress: &c.RakNet.Address, NetherNetAddress: &c.NetherNet.Address,
 		LevelSaveInterval: &c.LevelSaveInterval, SaveAllTimeout: &c.SaveAllTimeout, SprintTimeout: &c.SprintTimeout, PluginStopWait: &c.PluginStopWait,
 		ConnectTimeout: &c.NetherNet.ConnectTimeout, SignInTimeout: &c.NetherNet.SignInTimeout, SubChunkRate: &c.SubChunkRate,
-		OverrunLogInterval: &c.OverrunLogInterval, PacketLimitLogInterval: &c.Network.PacketLimits.LogInterval,
+		DisableCustomSkins: &c.Network.Skins.TrustedOnly,
+		SkinKilobytes:      &c.Network.Skins.Limits.Kilobytes, SkinRate: &c.Network.Skins.Pace.KilobytesPerSecond, SkinInterval: &c.Network.Skins.Pace.Interval,
+		PlaybackLength: &c.Playback.Length, PlaybackDistance: &c.Playback.Distance, PlaybackMemoryMB: &c.Playback.MemoryMB,
+		PlaybackSide: &c.Playback.Side, PlaybackSavedMB: &c.Playback.SavedMB, OverrunLogInterval: &c.OverrunLogInterval, PacketLimitLogInterval: &c.Network.PacketLimits.LogInterval,
+		OverwriteOperatorBlocks: &c.OverwriteOperatorBlocks,
+		VPNFile:                 &c.Bans.VPNFile, VPNAllowlisted: &c.Bans.VPNAllowlisted, VPNURLs: &c.Bans.VPNURLs,
+		VPNRefresh: &c.Bans.VPNRefresh, VPNDownloadMB: &c.Bans.VPNDownloadMB,
+		BanMessage: &c.Bans.Messages.Player, AddressBanMessage: &c.Bans.Messages.Address, VPNMessage: &c.Bans.Messages.VPN,
+		CommandBurst: &c.Commands.Burst, CommandEvery: &c.Commands.Every, Log: c.Log,
 	}.Load(path)
 }
 

@@ -12,8 +12,10 @@ import (
 // Dimension.Hold makes one; nothing of the dimension ticks until Release.
 type Held struct {
 	d *Dimension
-	// regions are the dimension's regions when the hold began.
+	// regions are the dimension's regions when the hold began, or after the last tick run in it (renew).
 	regions []*Region
+	// guest is set on a hold let in by another one, which holds on after it (Yield).
+	guest bool
 }
 
 // Hold waits for the regions ticking now to end their tick, keeps every region of the dimension
@@ -24,12 +26,21 @@ type Held struct {
 // its own; never on a region, which would wait for itself.
 func (d *Dimension) Hold() (*Held, bool) {
 	d.mu.Lock()
-	for d.held && !d.closing {
+	d.asking++
+	for d.held && !d.lent && !d.closing {
 		d.idle.Wait()
 	}
+	d.asking--
 	if d.closing {
 		d.mu.Unlock()
 		return nil, false
+	}
+	if d.lent {
+		d.lent = false
+		h := &Held{d: d, regions: slices.Clone(d.regions), guest: true}
+		d.mu.Unlock()
+		h.Settle()
+		return h, true
 	}
 	// From here on no region starts a tick, so the count only falls.
 	d.held = true
@@ -62,6 +73,13 @@ func (h *Held) Settle() {
 // Release lets the regions tick again, those that were due meanwhile at once. The Held and what
 // it gave out are not to be used after it.
 func (h *Held) Release() {
+	if h.guest {
+		h.d.mu.Lock()
+		h.d.guestLeft = true
+		h.d.idle.Broadcast()
+		h.d.mu.Unlock()
+		return
+	}
 	for _, r := range h.regions {
 		r.ticking.Store(false)
 	}
@@ -69,14 +87,55 @@ func (h *Held) Release() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.held = false
-	for _, r := range d.heldBack {
-		if r.state == stateReady {
+	for _, r := range d.regions {
+		if r.state == stateReady && !r.queued {
 			d.schedule(r)
 		}
 	}
-	clear(d.heldBack)
-	d.heldBack = d.heldBack[:0]
 	d.idle.Broadcast()
+}
+
+// Yield lets every other Hold waiting for the dimension in, such as a console command's, and returns when they are
+// done: a long hold calls it between two ticks. came reports whether there was one, and ok is false once the dimension
+// closes: then Release it. The regions stay held all the while.
+func (h *Held) Yield() (came, ok bool) {
+	defer h.renew()
+	d := h.d
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for d.asking > 0 && !d.closing {
+		d.lent, d.guestLeft = true, false
+		d.idle.Broadcast()
+		for !d.guestLeft && (!d.lent || !d.closing) {
+			d.idle.Wait()
+		}
+		d.lent, came = false, true
+	}
+	return came, !d.closing
+}
+
+// renew holds the regions the dimension has now: work and ticks run meanwhile make new ones and join others.
+func (h *Held) renew() {
+	h.d.mu.Lock()
+	if !slices.Equal(h.regions, h.d.regions) {
+		h.regions = slices.Clone(h.d.regions)
+	}
+	h.d.mu.Unlock()
+	for _, r := range h.regions {
+		r.ticking.Store(true)
+	}
+}
+
+// arrange joins and splits the regions as they do between two ticks (Dimension.maintain), in the order they were made.
+func (h *Held) arrange() {
+	h.d.mu.Lock()
+	for _, r := range h.regions {
+		if r.state == stateReady {
+			h.d.maintain(r)
+		}
+	}
+	h.d.mu.Unlock()
+	h.renew()
 }
 
 // Regions are the dimension's regions, in the order they were made. Do not change the slice.
@@ -101,7 +160,7 @@ func (h *Held) Holds(r *Region) bool { return slices.Contains(h.regions, r) }
 // dimension and then in the order they were made, so that the same world runs the same way every time, which regions
 // ticking side by side do not promise. It is how /playback records and runs a recording again. The world stays held
 // and its clock stands at the tick run; it is frozen when it is released, and Unfreeze lets it go on by itself. A
-// region whose tick panics is reported to the panic handler. Regions keep their borders until the release.
+// region whose tick panics is reported to the panic handler. Regions join and split once all of them have ticked.
 func Tick(held ...*Held) {
 	if len(held) == 0 {
 		return
@@ -111,6 +170,7 @@ func Tick(held ...*Held) {
 		for _, r := range h.regions {
 			h.d.guarded(r.tick)
 		}
+		h.arrange()
 	}
 }
 

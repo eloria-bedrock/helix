@@ -10,8 +10,10 @@ import (
 	"github.com/helix-bedrock/helix-data/itemname"
 	"github.com/helix-bedrock/helix/block/attach"
 	"github.com/helix-bedrock/helix/block/circuit"
+	"github.com/helix-bedrock/helix/block/commandblock"
 	"github.com/helix-bedrock/helix/block/copper"
 	"github.com/helix-bedrock/helix/block/fire"
+	"github.com/helix-bedrock/helix/block/place"
 	"github.com/helix-bedrock/helix/game/aimassist"
 	"github.com/helix-bedrock/helix/game/container"
 	"github.com/helix-bedrock/helix/game/gamerule"
@@ -74,7 +76,7 @@ func InsidePlayer(k inside.Key, st Start) (*Player, error) {
 		startEmeraldSlot: {Name: itemname.Emerald, Count: startEmeralds},
 		startHelmetSlot:  {Name: itemname.DiamondHelmet, Count: 1},
 	} {
-		it.NetID = s.stackIDs.Add(1)
+		it.NetID = s.nextStackID()
 		p.inventory.main[slot] = it
 	}
 	if st.Dimension == nil && st.Register == nil {
@@ -131,6 +133,11 @@ func InsidePlayer(k inside.Key, st Start) (*Player, error) {
 		if s.furnaces, err = container.LoadFurnaceFacts(); err != nil {
 			return nil, err
 		}
+	}
+	s.structures = newStructureStore(nil)
+	s.commandBlocks = commandblock.NewTable(st.Registry.Blocks)
+	if s.place, err = place.New(st.Registry.Blocks, s.attach); err != nil {
+		return nil, err
 	}
 	st.Dimension.SetBlockEntities(chestEntities{s: s})
 	c := world.EntityConfig{UniqueID: s.newUniqueID(), RuntimeID: 1, Pos: mgl32.Vec3{4, 0, 5}}

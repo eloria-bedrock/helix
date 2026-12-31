@@ -14,17 +14,13 @@ import (
 
 // activatorShake is BDS's wobble of a rideable cart on a powered activator rail, after its
 // riders are let off: when it is not shaking already it shakes the other way for
-// cartHurtTime ticks, so it shakes again about every 10 ticks while the rail stays powered.
+// some ticks, so it shakes again about every 10 ticks while the rail stays powered.
 // Its integrity is left alone (BDS writes a value there whose effect was not confirmed).
 func (m *Minecart) activatorShake() {
-	if m.hurtTime > 0 {
+	if ticks, _ := m.hull.Shaking(); ticks > 0 {
 		return
 	}
-	m.hurtSide = -m.hurtSide
-	if m.hurtSide == 0 {
-		m.hurtSide = 1
-	}
-	m.hurtTime = cartHurtTime
+	m.hull.Shake()
 	m.sendHurt(m.entity)
 }
 
@@ -79,10 +75,15 @@ func (m *Minecart) burnFuse(e *world.Entity) {
 	m.remove(r)
 }
 
-func (m *Minecart) sendHurt(e *world.Entity) {
+// sendHurt shows how it shakes and what is left of it.
+func (m *Minecart) sendHurt(e *world.Entity) { sendHull(e, &m.hull) }
+
+// sendHull tells who sees the boat or cart e how it shakes and what is left of it.
+func sendHull(e *world.Entity, h *vehicle.Hull) {
+	ticks, side := h.Shaking()
 	e.Send(actorData(e.RuntimeID(), protocol.EntityMetadata{
-		protocol.EntityDataKeyHurt: m.hurtTime, protocol.EntityDataKeyHurtDirection: m.hurtSide,
-		protocol.EntityDataKeyStructuralIntegrity: m.integrity,
+		protocol.EntityDataKeyHurt: ticks, protocol.EntityDataKeyHurtDirection: side,
+		protocol.EntityDataKeyStructuralIntegrity: h.Integrity(),
 	}))
 }
 
@@ -98,15 +99,10 @@ func (m *Minecart) Hurt(r *world.Region, damage float32, by *Player) bool {
 		return false
 	}
 	m.s.postEntityGameEvent(r, gameevent.EntityDamage, m.entity.Position(), m)
-	m.hurtSide = -m.hurtSide
-	if m.hurtSide == 0 {
-		m.hurtSide = 1
-	}
-	m.hurtTime = cartHurtTime
-	m.integrity = int32(float32(m.integrity) - damage*cartHitScale)
+	m.hull.Hit(damage)
 	m.sendHurt(m.entity)
 	creative := by != nil && by.creative()
-	if (!creative && m.integrity > 0) || !m.s.vehicleDestroyAllowed(r, m, m.entity.Position(), by) {
+	if (!creative && !m.hull.Broken()) || !m.s.vehicleDestroyAllowed(r, m, m.entity.Position(), by) {
 		return false
 	}
 	m.Break(r, !creative && m.s.rules().DoEntityDrops)
@@ -114,7 +110,7 @@ func (m *Minecart) Hurt(r *world.Region, damage float32, by *Player) bool {
 }
 
 // Break is BDS's destroy: what is inside spills, and with drops the cart leaves
-// its own item, a chest minecart one chest minecart. A TNT cart in a fire is another matter: see [Minecart.Burn].
+// its own item, a chest minecart one chest minecart, a command block minecart a plain one. A TNT cart in a fire is another matter: see [Minecart.Burn].
 func (m *Minecart) Break(r *world.Region, drops bool) {
 	if m.gone {
 		return
@@ -128,12 +124,25 @@ func (m *Minecart) Break(r *world.Region, drops bool) {
 		clear(m.chest.items[:size])
 	}
 	if drops {
-		m.s.spawnItemFor(r, ItemStack{Name: m.spec.id, Count: 1}, pos, mgl32.Vec3{}, cartDropDelay, 0)
+		m.s.spawnItemFor(r, m.dropped(), pos, mgl32.Vec3{}, cartDropDelay, 0)
 	}
 	if m.spec.id == nameChestMinecart {
 		m.s.importantBlockDestroyed(r, pos)
 	}
 	m.remove(r)
+}
+
+// dropped is the item a broken cart leaves: its own, but a command block minecart loses its command block
+// and names the item as it was named.
+func (m *Minecart) dropped() ItemStack {
+	if m.command == nil {
+		return ItemStack{Name: m.spec.id, Count: 1}
+	}
+	it := ItemStack{Name: nameMinecart, Count: 1}
+	if name := m.command.CustomName; name != "" {
+		it = it.WithName(name)
+	}
+	return it
 }
 
 // Burn is a TNT cart taken by fire or lava: BDS lights it instead of breaking it.

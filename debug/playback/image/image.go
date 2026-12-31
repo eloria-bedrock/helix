@@ -3,23 +3,25 @@
 // the objects by following pointers from the roots it is given, so it needs no list of what each entity,
 // block entity or circuit holds. It is what /playback goes back in time with.
 //
-// Nothing may change the memory while Take or Restore runs: the caller holds the world still.
+// The caller holds the world still while Take or Restore runs. Other goroutines may go on reading what is behind a mutex,
+// atomic or never changed (lock.go).
 //
 // Not copied: variables a function captured and changes itself (nothing can see them; make them fields),
-// what the Rules leave out, and struct fields tagged image:"-".
+// what the Rules leave out, struct fields tagged image:"-", and structs with a field _ tagged so. Goroutines that belong
+// to nothing else may go on using those.
 //
 // API: internal (it writes the memory of a world that must stand still; /playback is its use).
 package image
 
 import (
-	"bytes"
 	"cmp"
 	"errors"
 	"reflect"
 	"slices"
-	"sync"
 	"unsafe"
 
+	"github.com/helix-bedrock/entity/definition"
+	"github.com/helix-bedrock/protocol/packet"
 	"github.com/helix-bedrock/world/mcdb"
 )
 
@@ -37,81 +39,55 @@ type Rules struct {
 }
 
 // WorldRules are what an image of a world leaves out beside what its owners tagged: the stores, whose memory belongs to
-// the files they have open. maxBytes is Rules.MaxBytes.
+// the files they have open, and what types of other modules hold that never changes once it was read: what the game's
+// files say of an entity, and the recipes and creative items as the clients are sent them. maxBytes is Rules.MaxBytes.
 func WorldRules(maxBytes int64) Rules {
-	return Rules{Skip: []reflect.Type{reflect.TypeFor[mcdb.WorldStore](), reflect.TypeFor[mcdb.PlayerStore]()}, MaxBytes: maxBytes}
-}
-
-// key names one piece of memory: the same address holds a struct and its first field.
-type key struct {
-	// ptr is where the memory starts.
-	ptr unsafe.Pointer
-	// typ is the type of one element of it.
-	typ reflect.Type
-	// n is how many elements it has, 1 for what a pointer points at.
-	n int
-}
-
-// block is the copy of one piece of memory.
-type block struct {
-	key
-	// saved is a slice of n elements with what the memory held.
-	saved reflect.Value
-}
-
-// mapCopy is the copy of one map.
-type mapCopy struct {
-	// m is the map itself.
-	m reflect.Value
-	// keys and values are slices with its entries, in one order.
-	keys, values reflect.Value
-}
-
-// syncMapCopy is the copy of one sync.Map.
-type syncMapCopy struct {
-	// m is the map itself.
-	m *sync.Map
-	// entries are its keys and values in turn.
-	entries []any
+	return Rules{Skip: []reflect.Type{
+		reflect.TypeFor[mcdb.WorldStore](),
+		reflect.TypeFor[definition.Definition](), reflect.TypeFor[definition.Group](), reflect.TypeFor[definition.Event](),
+		reflect.TypeFor[definition.Trigger](), reflect.TypeFor[definition.Filter](), reflect.TypeFor[definition.Test](),
+		reflect.TypeFor[packet.CraftingData](), reflect.TypeFor[packet.CreativeContent](),
+	}, MaxBytes: maxBytes}
 }
 
 // Image is the memory of a world at one moment.
 type Image struct {
-	// rules are what Take left out, and layouts how the types it met are written back.
-	rules *walker
-	// blocks, maps and syncMaps are the copies.
-	blocks   []block
-	maps     []mapCopy
+	// walker is what took it, which knows how its types are written back, and number its place among the images of it.
+	walker *walker
+	number uint64
+	// blocks and syncMaps are the copies.
+	blocks   []*block
 	syncMaps []syncMapCopy
-	// index finds a block for the image after this one, which takes it over (Take).
-	index map[key]int
 	// size and own are the bytes copied, with and without what is shared with the image before.
 	size, own int64
+	// locks are the mutexes in what was copied, taken to write it back.
+	locks []locker
 }
 
 // Take copies everything reachable from the roots, which must be pointers. Memory that is the same as in prev,
-// the image taken before with the same rules, is shared with it; prev may be nil and stays usable.
+// an image taken before with the same rules, is shared with it; prev may be nil and stays usable. Images that share are
+// taken and restored one at a time.
 func Take(rules Rules, prev *Image, roots ...any) (*Image, error) {
-	w := &walker{rules: rules, layouts: map[reflect.Type]layout{}, seen: map[key]struct{}{}, seenMaps: map[unsafe.Pointer]struct{}{}}
+	w := &walker{plans: plans{rules: rules, byType: map[reflect.Type]*plan{}, byWord: map[unsafe.Pointer]*plan{}}}
 	if prev != nil {
-		w.layouts, w.prev, w.prevIndex = prev.rules.layouts, prev, prev.index
-		prev.index = nil
+		w = prev.walker
+		w.plans.rules.MaxBytes, w.before = rules.MaxBytes, prev.number
 	}
-	w.img = &Image{rules: w, index: map[key]int{}}
-	for _, root := range roots {
-		w.scan(reflect.ValueOf(root))
-	}
-	for len(w.todo) > 0 {
-		last := len(w.todo) - 1
-		b := w.todo[last]
-		w.todo = w.todo[:last]
-		w.scanAll(b)
-		if rules.MaxBytes > 0 && w.img.size > rules.MaxBytes {
-			return nil, ErrTooLarge
-		}
-	}
+	w.last++
+	err := retry(func() bool { return w.walk(roots) })
 	img := w.img
-	w.img, w.prev, w.prevIndex, w.seen, w.seenMaps, w.todo = nil, nil, nil, nil, nil, nil
+	img.locks = slices.Clone(w.locks)
+	w.locks.release()
+	w.img = nil
+	if err == nil && rules.MaxBytes > 0 && img.size > rules.MaxBytes {
+		err = ErrTooLarge
+	}
+	if err != nil {
+		return nil, err
+	}
+	if w.blocks.used > 2*(len(img.blocks)+len(img.locks)) { // most of it is gone from the world
+		w.blocks.move(len(w.blocks.slots), func(b *block) bool { return b.seen == w.round })
+	}
 	return img, nil
 }
 
@@ -122,39 +98,30 @@ func (m *Image) Size() int64 { return m.size }
 func (m *Image) Own() int64 { return m.own }
 
 // Restore writes the copy back to where it came from. What was made since is no longer pointed at. The image can be
-// restored any number of times.
-func (m *Image) Restore() {
-	for i := range m.blocks {
-		b := &m.blocks[i]
-		if bytes.Equal(raw(b.ptr, b.typ, b.n), raw(b.saved.UnsafePointer(), b.typ, b.n)) {
-			continue
-		}
-		live := reflect.SliceAt(b.typ, b.ptr, b.n)
-		if m.rules.layout(b.typ).whole {
-			reflect.Copy(live, b.saved)
-			continue
-		}
-		for j := range b.n {
-			m.rules.write(live.Index(j), b.saved.Index(j))
-		}
+// restored any number of times. With ErrBusy nothing was written.
+func (m *Image) Restore() error {
+	held, err := takeAll(m.locks)
+	if err != nil {
+		return err
 	}
-	for _, c := range m.maps {
-		c.m.Clear()
-		for i := range c.keys.Len() {
-			c.m.SetMapIndex(c.keys.Index(i), c.values.Index(i))
+	defer held.release()
+	for _, b := range m.blocks {
+		switch {
+		case b.entries != nil:
+			b.entries.restore(b.ptr, b.plan)
+		case !b.plan.same(b.ptr, b.saved, b.n):
+			b.plan.write(b.ptr, b.saved, b.n)
 		}
 	}
 	for _, c := range m.syncMaps {
-		c.m.Clear()
-		for i := 0; i < len(c.entries); i += 2 {
-			c.m.Store(c.entries[i], c.entries[i+1])
-		}
+		c.restore()
 	}
+	return nil
 }
 
 // TypeSize is how much of an image one type takes.
 type TypeSize struct {
-	// Type is the type, Count how many of it the image holds and Bytes their size.
+	// Type is the type, Count how many pieces of memory of it the image holds and Bytes their size.
 	Type  reflect.Type
 	Count int
 	Bytes int64
@@ -163,15 +130,14 @@ type TypeSize struct {
 // Types lists what the image is made of, the largest first: to find what should be left out.
 func (m *Image) Types() []TypeSize {
 	byType := map[reflect.Type]*TypeSize{}
-	for i := range m.blocks {
-		b := &m.blocks[i]
-		t := byType[b.typ]
+	for _, b := range m.blocks {
+		t := byType[b.plan.typ]
 		if t == nil {
-			t = &TypeSize{Type: b.typ}
-			byType[b.typ] = t
+			t = &TypeSize{Type: b.plan.typ}
+			byType[b.plan.typ] = t
 		}
-		t.Count += b.n
-		t.Bytes += int64(b.typ.Size()) * int64(b.n) //nolint:gosec // sizes of memory that exists
+		t.Count++
+		t.Bytes += b.size()
 	}
 	out := make([]TypeSize, 0, len(byType))
 	for _, t := range byType {
@@ -181,9 +147,4 @@ func (m *Image) Types() []TypeSize {
 		return cmp.Or(cmp.Compare(b.Bytes, a.Bytes), cmp.Compare(a.Type.String(), b.Type.String()))
 	})
 	return out
-}
-
-// raw is the memory of n elements of typ at ptr.
-func raw(ptr unsafe.Pointer, typ reflect.Type, n int) []byte {
-	return unsafe.Slice((*byte)(ptr), int(typ.Size())*n) //nolint:gosec // the size of memory that exists
 }

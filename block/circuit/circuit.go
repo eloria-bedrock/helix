@@ -102,9 +102,9 @@ type Ticker struct {
 	water uint32
 	// wireStates holds, for each block state, the state wireState gives for each of
 	// its 81 sets of connections, filled the first time the state is asked about.
-	wireStates []atomic.Pointer[[WireCombos]uint32]
+	wireStates []atomic.Pointer[[WireCombos]uint32] `image:"-"`
 	// withs holds, for each block state, the answers with gave for it so far.
-	withs []atomic.Pointer[[]withEntry]
+	withs []atomic.Pointer[[]withEntry] `image:"-"`
 	// dispense fires dispensers and droppers. Set before any player joins.
 	dispense DispenseFunc
 	// sculk is what the player package does for sculk blocks.
@@ -254,6 +254,10 @@ func NewTicker(reg *registry.Registry, attached *attach.Table, fall FallFunc, ne
 // SetSettings shares the numbers in use with whoever holds s. Call it before any player
 // joins.
 func (t *Ticker) SetSettings(s *Settings) { t.settings = s }
+
+// Settings returns the settings in use. Setting a new Config through them is safe while the
+// regions tick, unlike SetSettings, which is for before the world starts.
+func (t *Ticker) Settings() *Settings { return t.settings }
 
 // SetDispense sets what fires dispensers and droppers. Call it before any player
 // joins.
@@ -499,7 +503,7 @@ func (t *Ticker) NeighbourChanged(r *world.Region, pos, from cube.Pos, block uin
 				r.ScheduleTick(pos, block, 1, 0)
 			}
 		case kindPiston:
-			t.armNeighbour(r, pos, block)
+			t.armNeighbour(r, pos, from, block)
 		case kindPoweredRail, kindPlainRail, kindDetectorRail:
 			if !t.railSurvives(r, pos, block) {
 				r.ScheduleTick(pos, block, 1, 0)
@@ -529,7 +533,7 @@ func (t *Ticker) NeighbourChanged(r *world.Region, pos, from cube.Pos, block uin
 			t.hopperChanged(r, pos)
 		default:
 			if t.IsArm(block) {
-				t.armNeighbour(r, pos, block)
+				t.armNeighbour(r, pos, from, block)
 			}
 		}
 	}
@@ -537,9 +541,11 @@ func (t *Ticker) NeighbourChanged(r *world.Region, pos, from cube.Pos, block uin
 }
 
 // QueuedTick breaks wire, a repeater or a comparator that lost its support, joins
-// wire up, and turns a lit lamp with no power off.
+// wire up, turns a lit lamp with no power off, and takes away a piston that lost its arm.
 func (t *Ticker) QueuedTick(r *world.Region, pos cube.Pos, block uint32) {
 	switch t.kind(block) {
+	case kindPiston:
+		t.removeLoose(r, pos, block)
 	case kindWire:
 		if !t.attach.WireSurvives(r, pos) {
 			t.fall(r, pos, block)

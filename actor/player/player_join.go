@@ -137,7 +137,7 @@ func (p *Player) startGame(spawn mgl32.Vec3, worldSpawn protocol.BlockPos, rot w
 		WorldName: lv.Name, PlayerMovementSettings: protocol.PlayerMovementSettings{RewindHistorySize: 40, ServerAuthoritativeBlockBreaking: true},
 		MultiPlayerCorrelationID: uuid.NewString(), ServerAuthoritativeInventory: true, GameVersion: protocol.CurrentVersion,
 		UseBlockNetworkIDHashes: true, ChatRestrictionLevel: 0, Blocks: s.reg.Blocks.Definitions(),
-		RainLevel: s.Rain(nil), LightningLevel: s.Thunder(nil),
+		RainLevel: s.Rain(nil), LightningLevel: s.Thunder(nil), ServerChunkTickRadius: p.dim.SimulationDistance(),
 	}
 }
 
@@ -166,11 +166,25 @@ func (p *Player) sendSessionData() {
 	adventure := &packet.UpdateAdventureSettings{AutoJump: true, ShowNameTags: true}
 	abilities := &packet.UpdateAbilities{AbilityData: p.abilities.Data(p.uniqueID)}
 	p.broadcast(adventure, abilities)
-	p.send(adventure, abilities, &packet.GameRulesChanged{GameRules: s.rules().Packet()}, s.global.listPacket(), abilities)
+	p.send(adventure, abilities, &packet.GameRulesChanged{GameRules: s.rules().Packet()})
+	p.sendList()
+	p.send(abilities)
 	p.sendShared(s.reg.Biomes.DefinitionPacket(), s.reg.EntityTypes.IdentifiersPacket())
 	p.sendShared(s.reg.CameraPresets, s.reg.CameraAimAssist, s.reg.CameraSplines)
 	p.send(&packet.UpdateAttributes{EntityRuntimeID: p.runtimeID, Attributes: p.attributes.list()})
 	p.sendShared(s.reg.Creative.Packet(), s.reg.Trims.Packet())
+}
+
+// sendList sends the joining player the player list. What is sent together arrives as one piece, and
+// a client takes only so much in one, so each packet of the list goes by itself.
+func (p *Player) sendList() {
+	if p.conn == nil {
+		return
+	}
+	p.sendNow()
+	for _, pk := range p.s.global.listPackets(p.conn.Skins().Limits.Bytes()) {
+		p.sendNow(pk)
+	}
 }
 
 // sendJoinActorData sends the player its own synched data, as BDS does on its first
@@ -313,7 +327,7 @@ type lastPlace struct {
 func (p *Player) entityConfig(pos mgl32.Vec3, rot world.Rotation) world.EntityConfig {
 	return world.EntityConfig{
 		UniqueID: p.uniqueID, RuntimeID: p.runtimeID, Pos: pos, Rot: rot, Viewer: p.viewer, Owner: p, Target: targetKind(p), Actor: true,
-		Spawn: p.spawnPackets, Move: p.movePacket, Think: p.think, Input: p.handleInput,
+		Spawn: p.spawnPackets, Move: p.movePacket, Think: p.think, Input: p.handleInput, Late: p.burnDown,
 		Removed: p.entityRemoved, SavePlayer: p.savedWith,
 	}
 }
@@ -322,6 +336,9 @@ func (p *Player) entityConfig(pos mgl32.Vec3, rot world.Rotation) world.EntityCo
 // what the player held there, then finishes a move to another dimension or, when the
 // player leaves, hands back where it was.
 func (p *Player) entityRemoved(e *world.Entity) {
+	if p.isLeaving() {
+		p.runLast()
+	}
 	p.leaveEntity(e)
 	if mv := p.moving; mv != nil {
 		p.moving = nil
@@ -383,6 +400,9 @@ func (p *Player) readLoop(done <-chan struct{}) {
 		}
 		p.traceIn(pk)
 		if s.handlers.handler(pk.ID()) != nil {
+			if tap := s.inputTap.Load(); tap != nil && (*tap)(p, pk) {
+				continue
+			}
 			if !p.input.push(pk) {
 				s.log.Debug("input queue full, packet dropped", "name", p.name, "packet", fmt.Sprintf("%T", pk))
 			}

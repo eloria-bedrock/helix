@@ -56,7 +56,7 @@ type Player struct {
 	// aimAssist is the aim assist the player has.
 	aimAssist aimAssistState
 	s         *Host
-	conn      *network.Conn
+	conn      *network.Conn `image:"-"`
 
 	// recipeMu keeps recipe rule edits and sends in order. recipeRules and
 	// recipeCache are this player's recipes. Runs: anywhere.
@@ -74,12 +74,12 @@ type Player struct {
 	// initialised is set once the client says it finished joining
 	// (SetLocalPlayerAsInitialised). Portals wait for it: a dimension change
 	// in the middle of the join disconnects the client. Runs: anywhere.
-	initialised atomic.Bool
+	initialised atomic.Bool `image:"-"`
 	// traceSends counts down the packets logged at debug level after a
 	// dimension change, to see what the client gets around it. Runs: anywhere.
-	traceSends atomic.Int32
+	traceSends atomic.Int32 `image:"-"`
 	// traceFlags is the last PlayerAuthInput input flags the packet trace logged.
-	traceFlags string
+	traceFlags string `image:"-"`
 	// hurts are the mob the player last hurt and the one that last hurt it (combat_health.go).
 	hurts hurtRecord
 
@@ -88,10 +88,10 @@ type Player struct {
 	name string
 	xuid string
 	// skin is what others see; it changes on the global owner (player_skin.go). pendingSkin is one waiting.
-	skin        atomic.Pointer[protocol.Skin]
-	pendingSkin skinChange
+	skin        atomic.Pointer[protocol.Skin] `image:"-"`
+	pendingSkin skinChange                    `image:"-"`
 	// broken is set once something of the player's panicked: it is being disconnected.
-	broken           atomic.Bool
+	broken           atomic.Bool `image:"-"`
 	ids              mcdb.PlayerIDs
 	durableSaveEpoch durableOwnerEpoch
 	deferredAutoSave bool
@@ -105,7 +105,7 @@ type Player struct {
 	runtimeID  uint64
 	// sendErrLogged is set by the first failed send, so a dead connection
 	// is logged once.
-	sendErrLogged atomic.Bool
+	sendErrLogged atomic.Bool `image:"-"`
 
 	// Entity: the player's body in the world.
 	entity *world.Entity
@@ -132,13 +132,13 @@ type Player struct {
 	// leaving is set once the player leaves the server: a move to another dimension that has
 	// not begun by then is not made, or nothing would take the entity out there. Guarded by
 	// zone.mu, as is changing entity for the one in another dimension.
-	leaving        bool
+	leaving        bool `image:"-"`
 	leaveRequested atomic.Bool
 	// input carries world packets from the network goroutine to the
 	// region's tick.
-	input inputQueue
+	input inputQueue `image:"-"`
 	// clientTicks times the client's PlayerAuthInput packets for TPS.
-	clientTicks clientTicks
+	clientTicks clientTicks `image:"-"`
 	// teleportWait holds movement back until the client took a teleport (player_teleport.go).
 	teleportWait teleportWait
 	// batch is the packets think took for this tick's handleInput; thought is set when it
@@ -148,9 +148,9 @@ type Player struct {
 	locals  map[any]any
 	hook    hookState
 	// left says the player is gone: what Run queues never runs.
-	left atomic.Bool
+	left atomic.Bool `image:"-"`
 	// announced says the player has its unique ID and join sent its entry to the others.
-	announced atomic.Bool
+	announced atomic.Bool `image:"-"`
 	// flush sends what was queued for the client. Runs: anywhere.
 	flush func()
 	// unsent, when set, is given what a player with no client would have been sent (tests).
@@ -270,6 +270,9 @@ type Player struct {
 	// where a RespawnEvent listener brings the player back (combat_lifeevents.go).
 	dying     deathChoice
 	respawnAt world.Location
+	// anchorAsked asks the Nether about the anchor the dead player would come back at, nil when nothing
+	// is asked (combat_respawncross.go).
+	anchorAsked *anchorAsk
 	// respawnPos is the eye position the respawn sequence found and sent in ReadyToSpawn: as
 	// BDS, the respawn action brings the player back exactly there, where the client already
 	// put itself. Set while respawn is respawnWaitAction.

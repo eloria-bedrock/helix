@@ -4,6 +4,8 @@ import (
 	"math/rand/v2"
 	"testing"
 
+	"github.com/helix-bedrock/helix/game/container"
+
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/world/cube"
@@ -20,15 +22,15 @@ type stationScene struct {
 
 // stationScenes are the screens that keep their items in the player's UI slots.
 var stationScenes = []stationScene{
-	{ContainerAnvil, "minecraft:anvil", protocol.ContainerTypeAnvil, protocol.ContainerAnvilInput, anvilFirstSlot},
-	{ContainerGrindstone, "minecraft:grindstone", protocol.ContainerTypeGrindstone, protocol.ContainerGrindstoneInput, grindstoneFirstSlot},
+	{ContainerAnvil, "minecraft:anvil", protocol.ContainerTypeAnvil, protocol.ContainerAnvilInput, container.AnvilFirst},
+	{ContainerGrindstone, "minecraft:grindstone", protocol.ContainerTypeGrindstone, protocol.ContainerGrindstoneInput, container.GrindstoneFirst},
 	{ContainerEnchantingTable, "minecraft:enchanting_table", protocol.ContainerTypeEnchantment, protocol.ContainerEnchantingInput, enchantInputSlot},
 	{ContainerCraftingTable, "minecraft:crafting_table", protocol.ContainerTypeWorkbench, protocol.ContainerCraftingInput, largeGridStart},
 	{ContainerSmithingTable, "minecraft:smithing_table", protocol.ContainerTypeSmithingTable, protocol.ContainerSmithingTableInput, smithBaseSlot},
 	{ContainerLoom, "minecraft:loom", protocol.ContainerTypeLoom, protocol.ContainerLoomInput, loomBannerSlot},
 	{ContainerStonecutter, "minecraft:stonecutter_block", protocol.ContainerTypeStonecutter, protocol.ContainerStonecutterInput, stonecutterSlot},
 	{ContainerCartography, "minecraft:cartography_table", protocol.ContainerTypeCartography, protocol.ContainerCartographyInput, cartographyInputSlot},
-	{ContainerBeacon, "minecraft:beacon", protocol.ContainerTypeBeacon, protocol.ContainerBeaconPayment, beaconPaymentSlot},
+	{ContainerBeacon, "minecraft:beacon", protocol.ContainerTypeBeacon, protocol.ContainerBeaconPayment, container.BeaconPayment},
 }
 
 // open places the block at at and opens its screen with a diamond in the slot.

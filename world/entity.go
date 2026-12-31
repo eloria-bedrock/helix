@@ -217,6 +217,10 @@ type EntityConfig struct {
 	// Primed gives it a place in the world's list of fuses when it is added, as a primed TNT has
 	// one from the start.
 	Primed bool
+	// Late runs after every entity of the tick has had its Input, Fuse and Flight, players' included, for what
+	// BDS does in a system over all the actors that ticked: a hit of this tick counts already, whichever of the
+	// two ticks first.
+	Late func(e *Entity)
 	// TickAnywhere runs Physics, Publish, Serial, Think, Input and Flight even while the entity's chunk is not ticking. Without
 	// it an entity that is not a player's stands still where no simulation zone or ticking
 	// ticket reaches, as BDS ticks actors only in ticking chunks; a player's always ticks.
@@ -748,7 +752,13 @@ func LookVector(yaw, pitch float32) mgl32.Vec3 {
 	return mgl32.Vec3{float32(-math.Sin(y) * math.Cos(p)), float32(-math.Sin(p)), float32(math.Cos(y) * math.Cos(p))}
 }
 
-// BlockAt is the block a position is in.
+// BlockAt is the block a position is in, by cube.PosAt: a coordinate past the world's 32-bit
+// block coordinates names a block no chunk holds, never one near 0.
 func BlockAt(v mgl32.Vec3) cube.Pos {
-	return cube.Pos{int(math.Floor(float64(v[0]))), int(math.Floor(float64(v[1]))), int(math.Floor(float64(v[2])))}
+	return cube.PosAt(float64(v[0]), float64(v[1]), float64(v[2]))
+}
+
+// BlockCorner is the lowest corner of a block, as a position.
+func BlockCorner(pos cube.Pos) mgl32.Vec3 {
+	return mgl32.Vec3{float32(pos[0]), float32(pos[1]), float32(pos[2])}
 }

@@ -6,15 +6,15 @@ require (
 	github.com/THEBOSS9345/bedrock-skin-go v0.2.7
 	github.com/go-gl/mathgl v1.2.0
 	github.com/google/uuid v1.6.0
-	github.com/helix-bedrock/entity v0.0.0-20261228194106-b2a364ed25b5
+	github.com/helix-bedrock/entity v0.0.0-20261230060459-f16bbdacc499
 	github.com/helix-bedrock/helix-data v0.0.0-20261228192254-8cdc9ff48237
 	github.com/helix-bedrock/helix-data/namecheck v0.0.0-20261223132705-e816604485bc
 	github.com/helix-bedrock/nethernet v0.0.0-20261205175001-b6f1fcd9e047
-	github.com/helix-bedrock/protocol v0.0.0-20261223191302-281965f87110
+	github.com/helix-bedrock/protocol v0.0.0-20261229222257-3f57f16e1b8f
 	github.com/helix-bedrock/raknet v0.0.0-20261203184535-bc6f52a13018
 	github.com/helix-bedrock/redstone v0.0.0-20261226193521-236d3544029a
-	github.com/helix-bedrock/world v0.0.0-20261228010102-0a54a65a0975
-	github.com/helix-bedrock/worldgen v0.0.0-20261228040316-5d03323bb980
+	github.com/helix-bedrock/world v0.0.0-20261229182914-7d3d17f2afea
+	github.com/helix-bedrock/worldgen v0.0.0-20261230072455-2be8265daf8d
 	github.com/pion/ice/v4 v4.4.10
 	github.com/pion/webrtc/v4 v4.2.30
 	golang.org/x/net v0.65.0
@@ -50,8 +50,8 @@ require (
 	golang.org/x/time v0.14.0 // indirect
 )
 
-replace github.com/helix-bedrock/protocol => github.com/eloria-bedrock/helix-protocol v0.0.0-20261228205557-5dfcb2751ce6
+replace github.com/helix-bedrock/protocol => github.com/eloria-bedrock/helix-protocol v0.0.0-20261231122441-069cc0b18607
 
-replace github.com/helix-bedrock/worldgen => github.com/eloria-bedrock/helix-worldgen v0.0.0-20261228210010-66000f1a7e67
+replace github.com/helix-bedrock/worldgen => github.com/eloria-bedrock/helix-worldgen v0.0.0-20261231122445-f0278cbd74d0
 
-replace github.com/helix-bedrock/world => github.com/eloria-bedrock/helix-world v0.0.0-20261228211253-0ef484df0985
+replace github.com/helix-bedrock/world => github.com/eloria-bedrock/helix-world v0.0.0-20261231122943-c19aaaaf96bb

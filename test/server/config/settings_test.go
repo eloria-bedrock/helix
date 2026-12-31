@@ -19,6 +19,9 @@ var limitedSettings = map[config.Key]struct{ standard, lowest, highest, below, a
 	config.KeyConnectTimeout:         {"45s", "30s", "5m", "29s", "301s"},
 	config.KeySignInTimeout:          {"1m", "5s", "10m", "4s", "11m"},
 	config.KeySubChunkRate:           {"16384", "1024", "1048576", "1023", "1048577"},
+	config.KeySkinKilobytes:          {"2048", "128", "10240", "127", "10241"},
+	config.KeySkinInterval:           {"1s", "100ms", "1h", "99ms", "61m"},
+	config.KeySkinRate:               {"512", "32", "1048576", "31", "1048577"},
 	config.KeyPluginStopWait:         {"5s", "0s", "5m", "-1s", "6m"},
 	config.KeySprintTimeout:          {"2m", "1s", "1h", "0s", "2h"},
 	config.KeyOverrunLogInterval:     {"5s", "1s", "1h", "0s", "2h"},
@@ -36,8 +39,8 @@ func load(t *testing.T, key config.Key, value string) (helix.Config, error) {
 	return c, c.LoadProperties(path)
 }
 
-// TestLimits checks each setting's default in a new file and that values outside its limits stop
-// the start.
+// TestLimits checks each setting's default in a new file, that an empty value keeps it and that
+// values outside its limits stop the start.
 func TestLimits(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "server.properties")
 	c := helix.DefaultConfig()
@@ -52,12 +55,12 @@ func TestLimits(t *testing.T) {
 		if !strings.Contains(string(written), "\n"+string(key)+"="+s.standard+"\n") {
 			t.Errorf("a new file has no %s=%s", key, s.standard)
 		}
-		for _, value := range []string{s.lowest, s.standard, s.highest} {
+		for _, value := range []string{s.lowest, s.standard, s.highest, ""} {
 			if _, err := load(t, key, value); err != nil {
 				t.Errorf("%s=%s: %v", key, value, err)
 			}
 		}
-		for _, value := range []string{s.below, s.above, "", "soon"} {
+		for _, value := range []string{s.below, s.above, "soon"} {
 			if _, err := load(t, key, value); err == nil {
 				t.Errorf("%s=%s was accepted", key, value)
 			}

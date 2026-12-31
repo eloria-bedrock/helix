@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"net"
 	"os"
@@ -19,6 +20,17 @@ import (
 	"unicode/utf8"
 
 	"github.com/helix-bedrock/helix/server/ops"
+)
+
+// The limits of the distances around a player, in chunks, as BDS has them: a value outside is moved
+// to the nearest one inside.
+const (
+	// MinViewDistance is the smallest KeyViewDistance.
+	MinViewDistance int32 = 5
+	// MinTickDistance is the smallest KeyTickDistance.
+	MinTickDistance int32 = 4
+	// MaxTickDistance is the largest KeyTickDistance.
+	MaxTickDistance int32 = 12
 )
 
 // Properties are the settings the file can change, each a pointer to where the server keeps it.
@@ -49,9 +61,48 @@ type Properties struct {
 	ConnectTimeout, SignInTimeout *time.Duration
 	// SubChunkRate is sub-chunk-requests-per-second.
 	SubChunkRate *int
+	// DisableCustomSkins is disable-custom-skins.
+	DisableCustomSkins *bool
+	// OverwriteOperatorBlocks is overwrite-operator-blocks.
+	OverwriteOperatorBlocks *bool
+	// VPNFile is vpn-ranges-file, VPNAllowlisted vpn-allowlisted.
+	VPNFile        *string
+	VPNAllowlisted *bool
+	// VPNURLs is vpn-list-urls, VPNRefresh vpn-list-refresh and VPNDownloadMB vpn-list-max-mb.
+	VPNURLs       *[]string
+	VPNRefresh    *time.Duration
+	VPNDownloadMB *int
+	// BanMessage is ban-message, AddressBanMessage ip-ban-message and VPNMessage vpn-message.
+	BanMessage, AddressBanMessage, VPNMessage *string
+	// SkinKilobytes is skin-max-kilobytes, SkinRate skin-change-kilobytes-per-second and
+	// SkinInterval skin-change-interval.
+	SkinKilobytes, SkinRate *int
+	SkinInterval            *time.Duration
 	// OverrunLogInterval is log-overrun-interval, PacketLimitLogInterval log-packet-limit-interval.
 	OverrunLogInterval, PacketLimitLogInterval *time.Duration
+	// PlaybackLength, PlaybackDistance and PlaybackMemoryMB are playback-length, playback-copy-distance and
+	// playback-memory; PlaybackSide and PlaybackSavedMB are playback-area and playback-save-size.
+	PlaybackLength, PlaybackDistance *time.Duration
+	PlaybackMemoryMB                 *int
+	PlaybackSide, PlaybackSavedMB    *int
+	// CommandBurst and CommandEvery are command-burst and command-interval.
+	CommandBurst *int
+	CommandEvery *time.Duration
+	// Log is told of values the settings take otherwise than written, such as a number too
+	// large brought into range. Nil is slog.Default().
+	Log *slog.Logger
 }
+
+// log is where the settings warn.
+func (p Properties) log() *slog.Logger {
+	if p.Log == nil {
+		return slog.Default()
+	}
+	return p.Log
+}
+
+// utf8BOM is the byte order mark an editor may write at the start of a UTF-8 file.
+const utf8BOM = "\xef\xbb\xbf"
 
 // Load reads the server settings file at path (server.properties) into the settings. A missing
 // file is written with the values they have first, as BDS ships its own. Keys the file leaves
@@ -66,6 +117,8 @@ func (p Properties) Load(path string) error {
 	} else if err != nil {
 		return fmt.Errorf("helix: read %s: %w", path, err)
 	}
+	// A file saved as UTF-8 with a byte order mark is read as the text it holds.
+	data = bytes.TrimPrefix(data, []byte(utf8BOM))
 	sc := bufio.NewScanner(bytes.NewReader(data))
 	for n := 1; sc.Scan(); n++ {
 		line := strings.TrimSpace(sc.Text())

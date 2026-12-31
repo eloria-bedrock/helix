@@ -11,6 +11,7 @@ import (
 	"github.com/helix-bedrock/helix-data/entityname"
 	"github.com/helix-bedrock/helix-data/itemname"
 	"github.com/helix-bedrock/helix-data/statename"
+	"github.com/helix-bedrock/helix/actor/mob"
 	"github.com/helix-bedrock/helix/actor/player"
 	"github.com/helix-bedrock/helix/command"
 	"github.com/helix-bedrock/helix/internal/playertest"
@@ -363,6 +364,98 @@ func TestSummonJohnny(t *testing.T) {
 		}
 		if len(targets) != 2 || targets["Johnny"] == targets["Jonny"] {
 			t.Errorf("Johnny and Jonny look for the same targets: %v", targets)
+		}
+	})
+}
+
+// withRiderEvent is the event a camel husk of the desert spawns with: a husk and a parched ride it.
+const withRiderEvent = "minecraft:spawn_with_rider"
+
+// TestSummonBringsRiders has the riders of a camel husk in the world as soon as it is, before its
+// first think finds it without riders and takes them away.
+func TestSummonBringsRiders(t *testing.T) {
+	t.Parallel()
+	w := summonWorld(t, nil)
+	want := []string{entityname.CamelHusk, entityname.Husk, entityname.Parched}
+	w.Run(func(r *world.Region) {
+		if !w.Host.Summon(r, entityname.CamelHusk, mgl32.Vec3{3.5, 100, 8.5}, 0, withRiderEvent, "") {
+			t.Error("no camel husk")
+		}
+		if got := foundTypes(w, r); !slices.Equal(got, want) {
+			t.Errorf("came with %v, want %v", got, want)
+		}
+	})
+}
+
+// mediumEvent is the event a sulfur cube big enough to hold a block spawns with.
+const mediumEvent = "minecraft:spawn_medium"
+
+// sulfurCube is a medium sulfur cube on solid ground, that has thought.
+func sulfurCube(t *testing.T, w *playertest.World) *player.Mob {
+	t.Helper()
+	var cube *player.Mob
+	w.Run(func(r *world.Region) {
+		if !w.Host.Summon(r, entityname.SulfurCube, mgl32.Vec3{3.5, 100, 8.5}, 0, mediumEvent, "") {
+			t.Error("no sulfur cube")
+		}
+		for _, e := range r.AppendEntitiesIn(nil, -64, -64, 64, 64) {
+			if m, ok := e.Owner().(*player.Mob); ok {
+				cube = m
+			}
+		}
+	})
+	if cube == nil {
+		t.Fatal("the sulfur cube is not there")
+	}
+	w.WaitTicks(t, 2)
+	return cube
+}
+
+// TestSulfurCubeSplits has a dead sulfur cube leave two small ones, and those nothing.
+func TestSulfurCubeSplits(t *testing.T) {
+	t.Parallel()
+	w := summonWorld(t, nil)
+	cube := sulfurCube(t, w)
+	w.Run(func(*world.Region) { cube.Kill() })
+	two := []string{entityname.SulfurCube, entityname.SulfurCube}
+	w.Wait(t, func(r *world.Region) bool {
+		return cube.Entity().Region() == nil && slices.Equal(foundTypes(w, r), two)
+	})
+	w.Run(func(r *world.Region) {
+		for _, e := range r.AppendEntitiesIn(nil, -64, -64, 64, 64) {
+			if m, ok := e.Owner().(*player.Mob); ok {
+				m.Kill()
+			}
+		}
+	})
+	w.Wait(t, func(r *world.Region) bool { return len(foundTypes(w, r)) == 0 })
+}
+
+// TestSulfurCubePicksUp has a sulfur cube take one block off a stack on the ground: its definition names the blocks
+// it wants by tags. A stick is none of them.
+func TestSulfurCubePicksUp(t *testing.T) {
+	t.Parallel()
+	w := playertest.OpenFloor(t)
+	at := w.Player.Entity().Position()
+	var cube *player.Mob
+	var stick, mud *player.ItemActor
+	w.Run(func(*world.Region) {
+		w.HostIn.Rules().MobGriefing = true
+		cube, _ = w.Host.SpawnMobEvent(w.Dim, entityname.SulfurCube, at.Add(mgl32.Vec3{1.5, 0, 0}), 0, mediumEvent)
+		drop := func(name string, x float32) *player.ItemActor {
+			return w.Host.SpawnItem(w.Dim, player.ItemStack{Name: name, Count: 5}, at.Add(mgl32.Vec3{x, 0, 0}), mgl32.Vec3{})
+		}
+		stick, mud = drop(itemname.Stick, 2.5), drop(blockname.Mud, 4)
+	})
+	if cube == nil {
+		t.Fatal("no sulfur cube")
+	}
+	w.Wait(t, func(*world.Region) bool {
+		return playertest.Mob(cube).Brain.Equipment(mob.EquipMainhand).Name == blockname.Mud
+	})
+	w.Run(func(*world.Region) {
+		if held := playertest.Mob(cube).Brain.Equipment(mob.EquipMainhand).Count; held != 1 || mud.Stack().Count != 4 || stick.Stack().Count != 5 {
+			t.Errorf("holds %d, left %d of the mud and %d sticks", held, mud.Stack().Count, stick.Stack().Count)
 		}
 	})
 }

@@ -113,25 +113,27 @@ func (m *Mob) showSlimeJump() {
 
 // queueSlimeSplit queues the split of a dead slime being removed. Runs: move.
 func (m *Mob) queueSlimeSplit() {
-	if m.class.slime && m.Dead() && slime.Splits(m.Variant()) {
+	if m.class.litter.Least > 0 && m.Dead() && slime.Splits(m.Variant()) {
 		m.do(op{kind: opSlimeSplit})
 	}
 }
 
-// slimeSplit spawns the dead slime's children, born slimes of its type named as it was. A child
+// slimeSplit spawns the dead slime's children, born ones of its type named as it was. A child
 // that cannot spawn is skipped, as in BDS. Runs: Apply.
 func (m *Mob) slimeSplit() {
 	h, ok := m.hooks.(SpawnHooks)
 	if !ok {
 		return
 	}
-	n, group := slime.Split(m.Variant(), m.v.rnd)
+	n, group := m.class.litter.Split(m.Variant(), m.v.rnd)
 	for range n {
 		c := h.SpawnEntity(m, m.typ, "", SpawnBorn)
 		if c == nil {
 			continue
 		}
-		c.AddGroup(group)
+		if group != "" {
+			c.AddGroup(group)
+		}
 		if m.nameTag != "" {
 			c.SetNameTag(m.nameTag)
 		}
@@ -281,9 +283,9 @@ func (m *Mob) imitateNearby() bool {
 }
 
 // parrotShielded reports that a riding parrot takes no damage of the cause: all but the
-// void's.
+// void's and that of /kill.
 func (m *Mob) parrotShielded(cause int) bool {
-	return m.isParrot() && m.ride.vehicle != behavior.NoID && cause != CauseVoid
+	return m.isParrot() && m.ride.vehicle != behavior.NoID && cause != CauseVoid && cause != CauseSelfDestruct
 }
 
 // SetSitting implements state.Sitter: a parrot sits down only on the ground; standing up
@@ -332,7 +334,7 @@ func (m *Mob) endermanTick() {
 			m.aggroedByPlayer = false
 		}
 	}
-	if m.Wet() {
+	if m.TouchesWater() {
 		m.do(op{kind: opHurt, n: CauseDrowning, amount: enderman.WaterHurt})
 	}
 	if m.actor(m.target) == nil {
@@ -486,6 +488,15 @@ func (m *Mob) pigmanTick() {
 	if m.growlIn--; m.growlIn == 0 {
 		m.PlaySoundAt(SoundMad, m.AttachPos(attachHead))
 	}
+}
+
+// squidHurt is a squid's ink, which every hit by an entity lets out, on land as well. Runs: whoever
+// hurts the mob.
+func (m *Mob) squidHurt(_ int, _ float32, attacker behavior.Actor) (stop bool) {
+	if attacker != nil {
+		m.do(op{kind: opActorEvent, n: packet.ActorEventSquidFleeing})
+	}
+	return false
 }
 
 // squidPreStep clears a squid's strafe and up input before its AI runs, so only the swim direction

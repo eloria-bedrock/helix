@@ -36,8 +36,6 @@ const (
 const (
 	// maxDepth is the highest liquid_depth; 8 and above is falling liquid.
 	maxDepth = 15
-	// falling is added to a depth for liquid that falls.
-	falling = 8
 	// noCost is a direction's spread cost when the liquid cannot go there.
 	noCost = 1000
 	// waterSlopeReach and lavaSlopeReach are how many blocks out the
@@ -72,7 +70,7 @@ type blockInfo struct {
 // ticks.
 type Liquids struct {
 	blocks                                                         *registry.Blocks
-	info                                                           []blockInfo
+	info                                                           []blockInfo `image:"-"`
 	liq                                                            [kindCount]liquid
 	stone, cobble, obsidian, basalt, blueIce, soulSoil, brittleIce uint32
 	// drops throws out the drops of a block a liquid pops; nil for none.

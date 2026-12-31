@@ -7,6 +7,7 @@ import (
 	"github.com/helix-bedrock/helix-data/identifier"
 	"github.com/helix-bedrock/helix-data/messagekey"
 	"github.com/helix-bedrock/helix/actor/mob"
+	"github.com/helix-bedrock/helix/internal/nbtnum"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
@@ -262,35 +263,43 @@ func (m *Mob) displayName() string {
 	return actorLocName(m.m.Type())
 }
 
+// noSlot is no slot of a container.
+const noSlot = -1
+
 // dropAllOnDeath empties the player's containers in BDS's order and sends
-// the client the result.
+// the client the result. The held item falls from the hand, the rest is thrown any way.
 func (p *Player) dropAllOnDeath() {
 	inv := &p.inventory
-	p.dropSlots(inv.armor[:])
-	p.dropSlots(inv.offhand[:])
-	p.dropSlots(inv.ui[cursorSlot : cursorSlot+1])
-	p.dropSlots(inv.main[:])
+	p.dropSlots(inv.armor[:], noSlot)
+	p.dropSlots(inv.offhand[:], noSlot)
+	p.dropSlots(inv.ui[cursorSlot:cursorSlot+1], noSlot)
+	p.dropSlots(inv.main[:], p.HeldSlot())
 	p.sendOwnItems()
 	p.sendEquipment()
 }
 
-// dropSlots throws out the stacks in slots. Those kept on death stay, whatever else they are, and
-// those with the curse of vanishing are gone, worn or held in the off hand too: measured on
-// BDS 1.26.70.
-func (p *Player) dropSlots(slots []ItemStack) {
+// dropSlots throws out the stacks in slots, the one at held from the hand. Those kept on death
+// stay, whatever else they are, and those with the curse of vanishing are gone, worn or held in
+// the off hand too: measured on BDS 1.26.70.
+func (p *Player) dropSlots(slots []ItemStack, held int) {
 	for i := range slots {
 		s := slots[i]
 		if s.Empty() || s.KeptOnDeath() {
 			continue
 		}
+		way := DropAnyWay
+		if i == held {
+			way = DropFromHand
+		}
 		// A drop that was refused stays in its slot, so no item is lost.
-		if p.s.game.itemHas(s, func(e *Enchantment) bool { return e.VanishesOnDeath }) || p.s.game.sys.DropItem(p, s, true) {
+		if p.s.game.itemHas(s, func(e *Enchantment) bool { return e.VanishesOnDeath }) || p.s.game.sys.DropItem(p, s, way) {
 			slots[i] = ItemStack{}
 		}
 	}
 }
 
-// tickRespawn moves the respawn sequence on, once a tick. With a bed or anchor in the player's
+// tickRespawn moves the respawn sequence on, once a tick. A player who comes back in another
+// dimension goes there first (combat_respawncross.go). With a bed or anchor in the player's
 // dimension it first waits, as BDS does, until that point's chunks are loaded in the player's
 // region (see spawnChunkWait); else it picks a safe place around the world spawn.
 func (p *Player) tickRespawn() {
@@ -299,14 +308,33 @@ func (p *Player) tickRespawn() {
 		p.send(&packet.Respawn{Position: p.entity.Position(), State: packet.RespawnStateSearchingForSpawn})
 		p.respawn = respawnWaitClient
 	case respawnFind:
+		if p.moving != nil || p.portal.arrival != nil {
+			return
+		}
+		if p.respawnAt.Dimension == nil {
+			to, known := p.respawnTarget()
+			if !known {
+				return
+			}
+			if to != p.dim {
+				p.crossDead(to)
+				return
+			}
+		}
 		if at, wait := p.spawnChunkWait(); wait {
 			p.moveZones(at)
+			return
+		}
+		if _, ok := p.anchorSpot(); !ok && p.spawn.anchored() && p.respawnAt.Dimension == nil {
+			// It broke since it was looked at: the player comes back without it.
+			p.forgetAnchor()
+			p.flush()
 			return
 		}
 		// As BDS: the search runs now, before ReadyToSpawn, and that packet carries its
 		// result. The client puts itself there and the respawn action keeps it there; BDS
 		// sends no move after it. The column top is only the Searching packet's area.
-		spawn := p.decideRespawn(p.respawnPoint())
+		spawn := p.setRespawn(p.respawnPoint())
 		shown := spawn
 		if p.respawnAt.Dimension == nil {
 			shown = p.respawnShown(spawn)
@@ -375,6 +403,7 @@ func (p *Player) spawnChunkWait() (mgl32.Vec3, bool) {
 // lets the sequence go on, as BDS checks the runtime ID.
 func handleRespawn(p *Player, pk *packet.Respawn) {
 	if pk.State == packet.RespawnStateClientReadyToSpawn && pk.EntityRuntimeID == p.runtimeID && p.respawn == respawnWaitClient {
+		p.decideRespawn()
 		p.respawn = respawnFind
 	}
 }
@@ -393,16 +422,10 @@ func handlePlayerAction(p *Player, pk *packet.PlayerAction) {
 	if pk.ActionType != protocol.PlayerActionRespawn || pk.EntityRuntimeID != p.runtimeID || p.respawn != respawnWaitAction || !p.dead() {
 		return
 	}
-	if p.respawnSet() || p.respawnAtAnchor() {
+	if p.respawnSet() {
 		return
 	}
-	if to := p.respawnDimension(); p.dim != to && to != nil {
-		// Death outside the dimension of the respawn point: the body resets where it is,
-		// then the player moves across.
-		p.respawnBeforeTransfer()
-		p.toSpawn(true)
-		return
-	}
+	p.useAnchorCharge()
 	p.s.game.sys.Respawn(p, p.respawnPos)
 }
 
@@ -412,10 +435,8 @@ func (p *Player) respawnPoint() mgl32.Vec3 {
 	if p.spawn.forced() && p.respawnDimension() == p.dim {
 		return p.forcedRespawn(p.entity.Region())
 	}
-	if p.dim == p.s.nether {
-		if at, ok := p.anchorSpot(p.entity.Region(), false); ok {
-			return at
-		}
+	if at, ok := p.anchorSpot(); ok {
+		return at
 	}
 	if at, ok := p.bedRespawn(p.entity.Region()); ok {
 		return at
@@ -426,20 +447,19 @@ func (p *Player) respawnPoint() mgl32.Vec3 {
 // respawnShown is the area BDS's respawn sequence sends in its Searching packet for a bed
 // spawn, before the ReadyToSpawn one with the place found: the saved spawn position
 // (SpawnX/Z) raised to the top of its column, solid blocks, water and leaves counted. For a
-// forced point it is the point's own coordinates, as measured on BDS 1.26.70.
+// forced point and an anchor it is the point's own coordinates, as measured on BDS 1.26.70.
 // Without a bed spawn, or with the column not loaded here, it is found, the place found.
 func (p *Player) respawnShown(found mgl32.Vec3) mgl32.Vec3 {
 	r := p.entity.Region()
-	if p.spawn.forced() && p.respawnDimension() == p.dim {
-		at := p.spawn.stand
-		return mgl32.Vec3{float32(at[0]), float32(at[1]), float32(at[2])}
+	if (p.spawn.forced() || p.spawn.anchored()) && p.respawnDimension() == p.dim {
+		return cornerOf(p.spawn.stand)
 	}
 	if !p.spawn.set || p.spawn.dim != spawnOverworld || p.dim != p.s.overworld || r == nil {
 		return found
 	}
-	q := respawnSearch{s: p.s, r: r}
 	stand := p.spawn.stand
-	top, ok := q.surface(stand[0], stand[2])
+	q := p.s.respawnSearch(r, stand)
+	top, ok := q.Surface(stand[0], stand[2])
 	if !ok {
 		return found
 	}
@@ -586,7 +606,7 @@ func (p *Player) deathMetadata() protocol.EntityMetadata {
 	return protocol.EntityMetadata{
 		protocol.EntityDataKeyPlayerLastDeathPosition:  protocol.BlockPos{int32(d.pos[0]), int32(d.pos[1]), int32(d.pos[2])}, //nolint:gosec // block coordinates fit int32
 		protocol.EntityDataKeyPlayerLastDeathDimension: d.dimension,
-		protocol.EntityDataKeyPlayerHasDied:            flagByte(d.died),
+		protocol.EntityDataKeyPlayerHasDied:            nbtnum.Bool(d.died),
 	}
 }
 

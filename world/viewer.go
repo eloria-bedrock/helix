@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/helix-bedrock/protocol"
@@ -51,10 +52,10 @@ type Viewer struct {
 	// nets are the chunks the client has been told about, for its sub
 	// chunk requests; read on the player's network goroutine.
 	netMu sync.Mutex
-	nets  map[mcdb.ChunkPos]toldChunk
+	nets  map[mcdb.ChunkPos]toldChunk `image:"-"`
 	// late are the sub chunk requests for chunks that changed since the client was told of them,
 	// answered once the chunk is encoded again (promise); under netMu.
-	late map[mcdb.ChunkPos][]*packet.SubChunkRequest
+	late map[mcdb.ChunkPos][]*packet.SubChunkRequest `image:"-"`
 	// subAsks is how many more sub chunks the client may ask for, earned at Config.SubChunkRate up to
 	// subAskBank since subAsksAt; under netMu (SubChunks).
 	subAsks   float64
@@ -64,15 +65,16 @@ type Viewer struct {
 	// was seen.
 	lastCentre mcdb.ChunkPos
 	lastRadius int32
+	// lastSim is the radius of the simulation zone it was last given.
+	lastSim int32
 	// across is how many chunks wide the view is, 0 before the first Move; set by the viewer's
 	// region under d.mu.
 	across  int
 	known   map[mcdb.ChunkPos]bool // sent, or asked for (waiting)
 	waiting map[mcdb.ChunkPos]bool
-	// turn is its place among the players whose chunks are made, and turnLeft how many more
-	// chunks it may ask for in it (nextTurn).
-	turn, turnLeft int64
-	queue          []mcdb.ChunkPos
+	// turn is its turn among the players whose views are made.
+	turn  viewTurn
+	queue []mcdb.ChunkPos
 	// held are the chunks it keeps loaded: true in the simulation zone, false beside it
 	// (edge.go).
 	held      map[mcdb.ChunkPos]bool
@@ -92,10 +94,10 @@ type Viewer struct {
 	// out for: a new turn has it work the edge out again.
 	areasSeen uint64
 	// nextQueue and nextScratch are the zones planViewer worked out on an idle core for
-	// planCentre and planRadius, when planned; updateViewer takes them.
+	// planCentre, planRadius and planSim, when planned; updateViewer takes them.
 	nextQueue, nextScratch []mcdb.ChunkPos
 	planCentre             mcdb.ChunkPos
-	planRadius             int32
+	planRadius, planSim    int32
 	planned                bool
 }
 
@@ -326,12 +328,13 @@ func (r *Region) planViewer(i int) {
 	v.mu.Lock()
 	centre, radius, placed, removed := v.centre, v.radius, v.placed, v.removed
 	v.mu.Unlock()
-	if removed || !placed || centre == v.lastCentre && radius == v.lastRadius && v.queue != nil {
+	sim := min(r.d.SimulationDistance(), radius)
+	if removed || !placed || centre == v.lastCentre && radius == v.lastRadius && sim == v.lastSim && v.queue != nil {
 		return
 	}
 	v.nextQueue = chunksInRadius(v.nextQueue, centre, radius)
-	v.nextScratch = chunksSimulated(v.nextScratch, centre, min(r.d.conf.SimulationDistance, radius))
-	v.planCentre, v.planRadius, v.planned = centre, radius, true
+	v.nextScratch = chunksSimulated(v.nextScratch, centre, sim)
+	v.planCentre, v.planRadius, v.planSim, v.planned = centre, radius, sim, true
 }
 
 // updateViewer brings the viewer's zones up to date on its region's tick: a removed one
@@ -352,8 +355,8 @@ func (r *Region) updateViewer(v *Viewer) bool {
 		r.moveViewer(v, centre)
 		return false
 	}
-	sim := min(r.d.conf.SimulationDistance, radius)
-	if centre != v.lastCentre || radius != v.lastRadius || v.queue == nil || v.areasSeen != r.d.tickingAreas.turn.Load() {
+	sim := min(r.d.SimulationDistance(), radius)
+	if centre != v.lastCentre || radius != v.lastRadius || sim != v.lastSim || v.queue == nil || v.areasSeen != r.d.tickingAreas.turn.Load() {
 		r.rezone(v, centre, radius, sim)
 	}
 	v.planned = false
@@ -397,6 +400,14 @@ func (r *Region) rezone(v *Viewer, centre mcdb.ChunkPos, radius, sim int32) {
 	v.heading = mcdb.ChunkPos{}
 	if v.lastRadius >= 0 && dist2(centre, v.lastCentre) <= int64(radius)*int64(radius) {
 		v.heading = mcdb.ChunkPos{centre[0] - v.lastCentre[0], centre[1] - v.lastCentre[1]}
+	} else {
+		// In a new place it starts a new turn: with what is left of the last one it would get a part of
+		// what it sees there now and the rest after everyone else, with the terrain between made twice.
+		v.turn = viewTurn{}
+	}
+	if len(v.queue) == 0 && len(v.waiting) == 0 {
+		// It has all it saw: what is new to it comes after the views of those who wait already.
+		v.turn = viewTurn{}
 	}
 	if side := viewSide(radius); side != v.across {
 		r.d.mu.Lock()
@@ -404,7 +415,7 @@ func (r *Region) rezone(v *Viewer, centre mcdb.ChunkPos, radius, sim int32) {
 		r.d.countPlayers()
 		r.d.mu.Unlock()
 	}
-	v.lastCentre, v.lastRadius = centre, radius
+	v.lastCentre, v.lastRadius, v.lastSim = centre, radius, sim
 	v.netMu.Lock()
 	for pos := range v.known {
 		if dist2(pos, centre) > int64(radius)*int64(radius) {
@@ -421,7 +432,7 @@ func (r *Region) rezone(v *Viewer, centre mcdb.ChunkPos, radius, sim int32) {
 		}
 	}
 	v.netMu.Unlock()
-	if v.planned && v.planCentre == centre && v.planRadius == radius {
+	if v.planned && v.planCentre == centre && v.planRadius == radius && v.planSim == sim {
 		v.queue, v.nextQueue = v.nextQueue, v.queue
 		v.scratch, v.nextScratch = v.nextScratch, v.scratch
 	} else {
@@ -432,7 +443,7 @@ func (r *Region) rezone(v *Viewer, centre mcdb.ChunkPos, radius, sim int32) {
 	for _, pos := range v.scratch {
 		inSim[pos] = true
 		if _, ok := v.held[pos]; !ok {
-			r.holdAs(pos, v.zonePriority(pos))
+			r.holdAs(pos, v.nextPriority(pos))
 		}
 		v.held[pos] = true
 		r.wakeEntities(pos)
@@ -457,15 +468,31 @@ func (v *Viewer) loadDist(pos mcdb.ChunkPos) int64 {
 	return d
 }
 
-// zonePriority is how urgent v needs the chunk at pos, which it holds loaded. The chunks a player
-// who joins waits for to be spawned come first, one player's after another's so that the first
-// need not wait for the last; then the nearest to any player.
-func (v *Viewer) zonePriority(pos mcdb.ChunkPos) priority {
-	turn := int64(maxTurn)
-	if !v.readyDone && inSimulation(pos, v.lastCentre, v.d.conf.SimulationDistance) {
-		turn = int64(min(v.id, maxTurn-1)) //nolint:gosec // below maxTurn
+// groundDist2 is how far, in squared chunks, the chunks go that are a player's ground (prioGround):
+// the one it is in and the eight around it, any of which it can be in before those further on are made.
+const groundDist2 = 2
+
+// priority is how urgent v needs the chunk at pos. Its ground comes before the view of anyone. The
+// rest of its view, ticking or only shown, comes whole in its turn: made at different times, each
+// part would need the terrain they share again. A chunk made before is only read or encoded.
+func (v *Viewer) priority(pos mcdb.ChunkPos) priority {
+	dist := v.loadDist(pos)
+	switch {
+	case v.d.made.has(pos):
+		return prioSend.behind(0, dist)
+	case !v.readyDone && inSimulation(pos, v.lastCentre, v.d.SimulationDistance()):
+		return prioJoin.behind(int64(min(v.id, maxTurn)), dist) //nolint:gosec // at most maxTurn
+	case dist2(pos, v.lastCentre) <= groundDist2:
+		return prioGround.behind(v.turn.at, dist)
 	}
-	return zonePriority(turn, v.loadDist(pos))
+	return prioView.behind(v.turn.at, dist)
+}
+
+// nextPriority is priority for a chunk v asks for now, in a new turn if its last one is over.
+// Runs: owner of v's region.
+func (v *Viewer) nextPriority(pos mcdb.ChunkPos) priority {
+	v.turn.begin(&v.d.viewTurns, v.lastRadius)
+	return v.priority(pos)
 }
 
 // reorderLoads puts the loads under way for v in the order of their distance (loadDist) to where
@@ -480,14 +507,14 @@ func (r *Region) reorderLoads(v *Viewer) {
 	if len(r.loading) > 0 {
 		for pos := range v.held {
 			if r.loading[pos] != nil {
-				v.orders = append(v.orders, loadOrder{pos: pos, prio: v.zonePriority(pos), atLeast: r.holds[pos] > 1})
+				v.orders = append(v.orders, loadOrder{pos: pos, prio: v.priority(pos), atLeast: r.holds[pos] > 1})
 			}
 		}
 	}
 	r.d.loadMu.Lock()
 	for pos := range v.waiting {
 		if r.loading[pos] == nil {
-			v.orders = append(v.orders, loadOrder{pos: pos, prio: viewPriority(v.turn, v.loadDist(pos)), atLeast: len(r.d.waiters[pos]) > 1})
+			v.orders = append(v.orders, loadOrder{pos: pos, prio: v.priority(pos), atLeast: len(r.d.waiters[pos]) > 1})
 		}
 	}
 	r.d.loadMu.Unlock()
@@ -546,20 +573,27 @@ func (r *Region) encodeAhead(v *Viewer) {
 	}
 }
 
-// nextTurn is the turn v's next chunk is made in. The workers finish the chunks of one turn
-// before those of the next, so they fill one player's view after another's. Filling them all at
+// viewTurn is a player's place among those whose chunks are made. The workers finish the chunks of
+// one turn before those of the next, so they fill one player's view, with the zone in it that ticks,
+// after another's. Filling them all at
 // once would need the terrain around every one of them at the same time: more than a generator
 // keeps, and with ten players joining far apart each chunk was generated twelve times over. A
 // turn is two views' worth of chunks, longestTurn at most, so a player who flies on and on, or
 // sees very far, lets the others through.
-// The zones that tick come before every view (prioZone). Runs: owner of v's region.
-func (v *Viewer) nextTurn() int64 {
-	if v.turnLeft <= 0 {
-		side := int64(viewSide(v.lastRadius))
-		v.turn, v.turnLeft = v.d.viewTurns.Add(1), min(2*side*side, longestTurn)
+type viewTurn struct {
+	// at is the turn, and left how many more chunks the player gets in it. Those that came count, not
+	// those asked for: a player who walks about while it waits asks for the chunks at the edge of its view
+	// again and again, and would lose its turn before it came.
+	at, left int64
+}
+
+// begin starts a new turn of turns for a view of radius chunks if the last one is over. Runs: owner
+// of the viewer's region.
+func (t *viewTurn) begin(turns *atomic.Int64, radius int32) {
+	if t.left <= 0 {
+		side := int64(viewSide(radius))
+		t.at, t.left = turns.Add(1), min(2*side*side, longestTurn)
 	}
-	v.turnLeft--
-	return v.turn
 }
 
 // far reports whether the section of pos is more than MergeDistance
@@ -695,6 +729,7 @@ func (v *Viewer) arrived(pos mcdb.ChunkPos, nc *NetChunk) {
 		return
 	}
 	delete(v.waiting, pos)
+	v.turn.left--
 	v.send(nc.level)
 }
 

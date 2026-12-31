@@ -12,6 +12,7 @@ import (
 	"github.com/helix-bedrock/helix/block/attach"
 	"github.com/helix-bedrock/helix/block/blockuse"
 	"github.com/helix-bedrock/helix/block/fall"
+	"github.com/helix-bedrock/helix/block/place"
 	"github.com/helix-bedrock/helix/game/gameevent"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
@@ -50,6 +51,33 @@ type BlockPlaceEvent struct {
 // PlaceStateFunc picks the state placed (BDS's getPlacementBlock); false
 // places nothing.
 type PlaceStateFunc func(pl *Placement) (uint32, bool)
+
+// vanillaPlaceState is the state a block is placed in: a block behaviour's rule first, else the rules
+// of block/place.
+func vanillaPlaceState(pl *Placement) (uint32, bool) {
+	p := pl.Player
+	name := p.s.reg.Blocks.Name(pl.Block)
+	r := p.entity.Region()
+	if f := p.s.farm; f != nil && r != nil && pl.Item.Name == blockname.Bamboo {
+		if sapling, ok := f.BambooPlacement(r, pl.Pos); ok {
+			return sapling, true
+		}
+	}
+	if s, ok := p.s.game.blocks.Get()[name].(PlacementStater); ok {
+		return s.PlacementState(pl)
+	}
+	if k, ok := pileOf(name); ok && !k.lands {
+		return k.place(pl)
+	}
+	if isDripstone(name) {
+		return dripstoneState(pl, name)
+	}
+	if r == nil {
+		return pl.Block, true
+	}
+	by := place.Placer{Pos: p.entity.Position(), Feet: p.feet()[1], Height: playerHeight, Yaw: p.entity.Rotation().Yaw}
+	return p.s.place.State(r, by, place.Click{Pos: pl.Pos, Face: cube.Face(pl.Face), Point: pl.ClickPos}, pl.Block), true
+}
 
 // PlaceCheckFunc decides whether the block may go at pl.Pos (BDS's
 // may-place test).
@@ -197,8 +225,7 @@ func (p *Player) mayUseBlockItem(held ItemStack) bool {
 		return true
 	}
 	blocks := p.s.reg.Blocks
-	a := &p.abilities
-	if attach.Operator.Of(blocks, block) && (!a.Flag(AbilityInstantBuild) || a.CommandPermission == CommandPermissionAny || !a.Flag(AbilityOperatorCommands)) {
+	if attach.Operator.Of(blocks, block) && !p.operatorBlocks() {
 		return false
 	}
 	if attach.WorldBuilder.Of(blocks, block) && !p.worldBuilder() {
@@ -287,7 +314,7 @@ func (p *Player) useSpecialOn(r *world.Region, clicked cube.Pos, face int32, cli
 	if blockfamily.HangingSign.Has(held.Name) {
 		return p.placeHangingSign(r, clicked, face, held), true
 	}
-	if _, ok := p.s.game.signs.placed[held.Name]; ok {
+	if _, ok := p.s.game.signs.Placed(held.Name); ok {
 		return p.placeSign(r, clicked, face, held), true
 	}
 	if IsCartItem(held.Name) {

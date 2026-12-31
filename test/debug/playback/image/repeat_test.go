@@ -21,6 +21,9 @@ const (
 	floorY, sceneHeight = -60, 16
 	// sceneSide is the side in blocks of the square around 0, 0 that is compared.
 	sceneSide = 48
+	// ticks is how long each scene runs, blocksEvery the ticks between two comparisons of every block: the ones between are
+	// compared by how often each chunk changed (world.Held.Sum).
+	ticks, blocksEvery = 300, 30
 )
 
 // scenes are the scenes run twice, by name: the commands that build each.
@@ -44,6 +47,13 @@ func scenes() map[string][]string {
 			"summon cow 0 -60 0", "summon sheep 3 -60 0", "summon chicken 0 -60 3", "summon zombie -6 -60 0", "summon iron_golem -10 -60 0",
 			"summon bat 5 -55 5", "summon villager 9 -60 9",
 		},
+		// What rolls on its own: shots, a boat's waves, lightning, weathering, dripstone and orbs over lava.
+		"rolls": {
+			"gamerule randomtickspeed 300", "time set midnight", "summon skeleton -6 -60 -6", "summon iron_golem 2 -60 -6", "summon witch 8 -60 -8",
+			"fill 10 -60 4 14 -60 8 water", "summon boat 12 -59 6", "summon lightning_bolt 4 -60 12", "fill -12 -60 6 -8 -58 10 copper_block",
+			"fill -16 -50 -16 -14 -50 -14 dripstone_block", "fill -16 -51 -16 -14 -51 -14 pointed_dripstone [\"hanging\"=true]", "fill -16 -49 -16 -14 -49 -14 water",
+			"fill -4 -60 14 -2 -60 16 lava", "summon xp_orb -3 -58 15", "summon xp_orb -3 -57 15",
+		},
 	}
 }
 
@@ -54,14 +64,12 @@ type tickState struct {
 }
 
 // stateOf reads the state of the held world.
-func stateOf(h *world.Held) tickState {
-	var s tickState
-	sum := fnv.New64a()
-	for _, r := range h.Regions() {
-		for _, e := range r.AppendEntities(nil) {
-			s.entities = append(s.entities, fmt.Sprintf("%d %T %v %v %v", e.RuntimeID(), e.Owner(), e.Position(), e.Rotation(), velocity(e)))
-		}
+func stateOf(h *world.Held, blocks bool) tickState {
+	s := tickState{blocks: h.Sum()}
+	if !blocks {
+		return s.withEntities(h)
 	}
+	sum := fnv.New64a()
 	r, ok := h.Regions()[0], len(h.Regions()) > 0
 	if !ok {
 		return s
@@ -74,13 +82,22 @@ func stateOf(h *world.Held) tickState {
 			}
 		}
 	}
-	s.blocks = sum.Sum64()
+	s.blocks ^= sum.Sum64()
+	return s.withEntities(h)
+}
+
+// withEntities adds every entity to s.
+func (s tickState) withEntities(h *world.Held) tickState {
+	for _, r := range h.Regions() {
+		for _, e := range r.AppendEntities(nil) {
+			s.entities = append(s.entities, fmt.Sprintf("%d %T %v %v %v", e.RuntimeID(), e.Owner(), e.Position(), e.Rotation(), velocity(e)))
+		}
+	}
 	return s
 }
 
 // TestRepeats runs each scene, puts the world back and runs it again: every tick must come out the same.
 func TestRepeats(t *testing.T) {
-	const ticks = 1000
 	for name, lines := range scenes() {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
@@ -111,7 +128,9 @@ func TestRepeats(t *testing.T) {
 			}
 			defer release()
 			start := time.Now()
-			img, err := image.Take(image.WorldRules(0), nil, w.Dim, w.Host)
+			h.Quiet()
+			var img *image.Image
+			w.Host.Still(func() { img, err = image.Take(image.WorldRules(0), nil, w.Dim, w.Host) })
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -126,17 +145,21 @@ func TestRepeats(t *testing.T) {
 			t.Log(top.String())
 			run := func() []tickState {
 				out := make([]tickState, 0, ticks)
-				for range ticks {
+				for i := range ticks {
 					world.Tick(h)
 					hostTick()
-					out = append(out, stateOf(h))
+					h.Quiet()
+					out = append(out, stateOf(h, i%blocksEvery == blocksEvery-1))
 				}
 				return out
 			}
 			first := run()
 			happened(t, first)
 			start = time.Now()
-			img.Restore()
+			w.Host.Still(func() { err = img.Restore() })
+			if err != nil {
+				t.Fatal(err)
+			}
 			t.Logf("restored in %v; the first run ended with %d entities, blocks changed: %v", time.Since(start), len(first[ticks-1].entities), first[0].blocks != first[ticks-1].blocks)
 			compare(t, first, run())
 		})

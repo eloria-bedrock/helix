@@ -1,6 +1,8 @@
 package player
 
 import (
+	"math/rand/v2"
+
 	"github.com/helix-bedrock/helix/game/container"
 	"github.com/helix-bedrock/helix/server/registry"
 	"github.com/helix-bedrock/helix/world"
@@ -67,7 +69,9 @@ func (s *Host) newMachine(pos cube.Pos, spec *machineSpec) *Chest {
 		c.furnace = f
 	}
 	if spec.brewing {
-		c.brewing = &BrewingStand{c: c}
+		b := &BrewingStand{c: c}
+		b.BrewingStand = container.NewBrewingStand((*brewingSide)(b))
+		c.brewing = b
 	}
 	return c
 }
@@ -188,6 +192,9 @@ func (b *furnaceSide) info() FurnaceInfo {
 
 // Registry gives most items per slot and the items of recipes.
 func (b *furnaceSide) Registry() *registry.Registry { return b.c.s.reg }
+
+// Rand is what the furnace rolls with.
+func (b *furnaceSide) Rand() *rand.Rand { return b.c.s.Rand() }
 
 // Item is what a slot holds.
 func (b *furnaceSide) Item(slot int) ItemStack { return b.c.items[slot] }
@@ -340,7 +347,7 @@ func (c *Chest) furnaceGiveOne(r *world.Region, to *Chest) bool {
 func (c *Chest) resultTaken(r *world.Region, p *Player, made ItemStack, count int) {
 	f := c.furnace
 	_, _, xpFn := c.s.furnaceSystems()
-	xp := container.RoundExperience(float32(count) * xpFn(FurnaceInfo{Region: r, Pos: c.pos, Furnace: f}, made))
+	xp := container.RoundExperience(r.Rand(), float32(count)*xpFn(FurnaceInfo{Region: r, Pos: c.pos, Furnace: f}, made))
 	if xp > 0 && p.entity != nil {
 		c.s.SpawnExperience(r, p.entity.Position(), xp)
 	}
@@ -375,7 +382,7 @@ func (c *Chest) furnaceBroken(r *world.Region, pos cube.Pos) {
 	if out := c.items[container.FurnaceResult]; !out.Empty() {
 		one := out
 		one.Count = 1
-		xp += container.RoundExperience(float32(out.Count) * xpFn(FurnaceInfo{Region: r, Pos: pos, Furnace: f}, one))
+		xp += container.RoundExperience(r.Rand(), float32(out.Count)*xpFn(FurnaceInfo{Region: r, Pos: pos, Furnace: f}, one))
 	}
 	if c.s.rules().DoTileDrops {
 		c.s.SpawnExperience(r, blockVec(pos), xp)

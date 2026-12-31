@@ -2,7 +2,6 @@ package drip
 
 import (
 	"maps"
-	"math/rand/v2"
 
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/helix-data/blockname"
@@ -35,8 +34,6 @@ const (
 	magmaSpread = 160
 	// magmaOdds is the one-in-n chance a magma tick melts anything.
 	magmaOdds = 8
-	// materialWater is BDS's water MaterialType.
-	materialWater = 5
 )
 
 // heat is what the magma melting reads of a block state.
@@ -87,7 +84,7 @@ func (t *Ticker) heatAt(r *world.Region, pos cube.Pos) (heat, uint32) {
 // Water right above is the bubble column's, so it does not.
 func (t *Ticker) magmaNeighbour(r *world.Region, pos, from cube.Pos, block uint32) {
 	h, nb := t.heatAt(r, from)
-	if from == pos.Side(cube.FaceUp) && t.blocks.Properties(nb).Material == materialWater {
+	if from == pos.Side(cube.FaceUp) && t.blocks.Properties(nb).Material == registry.MaterialWater {
 		return
 	}
 	if h == heatNone || h == heatMagma || h == heatSnowBlock {
@@ -101,12 +98,12 @@ func (t *Ticker) queueMagma(r *world.Region, pos cube.Pos, block uint32) {
 	if r.HasScheduledTick(pos, block) {
 		return
 	}
-	r.ScheduleTick(pos, block, magmaDelay+rand.Int32N(magmaSpread), 0) //nolint:gosec // gameplay delay, not a secret
+	r.ScheduleTick(pos, block, magmaDelay+r.Rand().Int32N(magmaSpread), 0)
 }
 
 // TickMagma is magma's queued tick: by chance it melts the block above and queues again.
 func (t *Ticker) TickMagma(r *world.Region, pos cube.Pos, block uint32) {
-	if rand.IntN(magmaOdds) != 0 { //nolint:gosec // gameplay chance, not a secret
+	if r.Rand().IntN(magmaOdds) != 0 {
 		return
 	}
 	above := pos.Side(cube.FaceUp)

@@ -17,15 +17,15 @@ import (
 type pool struct {
 	mu   sync.Mutex
 	cond *sync.Cond
-	// ready is the chains to run but for those whose turn is that of a save, which are in saves.
-	ready, saves chainHeap
+	// done is told when no job is queued or running (quiet).
+	done *sync.Cond
+	// ready is the chains to run but for those whose turn is that of a save, which are in saves, and
+	// of a chunk of a view, in views.
+	ready, saves, views chainHeap
 	// savesRun is how many saves ran since the last other job (savesPerJob).
 	savesRun int
 	chains   map[mcdb.ChunkPos]*chain
-	// fifo is the ready chains in the order they became ready (with stale
-	// entries left behind, recognised by seq): every oldestEvery-th pick
-	// takes the oldest, so far chunks are never starved.
-	fifo   []fifoEntry
+	// picks counts the turns, for viewEvery.
 	picks  uint64
 	seq    uint64
 	closed bool
@@ -37,21 +37,24 @@ type pool struct {
 type priority int64
 
 const (
-	// prioView is a chunk players are shown but that does not tick, one player's
-	// after another's and nearer first (see viewPriority).
-	prioView priority = (iota + 1) << 40
-	// prioZone is a chunk players' simulation zones hold loaded, nearer to its player first,
-	// and before those what players who join wait for (see Viewer.zonePriority).
-	prioZone
+	// prioView is a chunk of a player's view, whether it ticks or not, one player's view after
+	// another's and nearer first (see Viewer.priority).
+	prioView priority = (iota + 1) << classShift
+	// prioJoin is a chunk players who join wait for to be spawned, one player's after another's so
+	// that the first need not wait for the last.
+	prioJoin
+	// prioGround is a chunk a player stands on or beside: whoever is let in needs ground, however
+	// many views are still to be made.
+	prioGround
 	// prioSend is making the network form of a chunk that is there already and that a player waits
-	// for: a small part of the work of making a chunk. Behind the loads, the chunks of a player
-	// who stands beside one who flies would come only in the turns of the oldest load, each of
+	// for, or reading back one that was made before: a small part of the work of making a chunk. Behind the loads, the chunks of a player
+	// who stands beside one who flies would come only in the turns of the views, each of
 	// them a turn less for the chunks still to be made.
 	prioSend
 	// prioSave is the save of a chunk: the periodic one, that of one unloading and of Close. It is a
 	// small part of the work of making a chunk, and the copy to be saved takes memory until it is
 	// done: behind the loads, copies would pile up for as long as players fly over new land, and
-	// the turns of the oldest load would go to them (every chunk made is saved soon after). They
+	// the turns of the views would go to them (every chunk made is saved soon after). They
 	// run before the loads, but only savesPerJob of them in a row.
 	prioSave
 	// prioNeeded is work something waits on to go on: chunks tickets and RunAt hold loaded and
@@ -60,22 +63,18 @@ const (
 )
 
 const (
+	// classShift is where the bits of a priority's kind begin (prioView and on), above its turn.
+	classShift = 56
 	// distBits is how many bits of a view priority hold the distance.
 	distBits = 20
 	// maxTurn is the last turn a view priority can tell apart: later ones share it.
-	maxTurn = 1<<(39-distBits) - 1
+	maxTurn = 1<<(classShift-1-distBits) - 1
 )
 
-// viewPriority is prioView for a chunk dist2 (squared chunks) from a player whose view has
-// turn turn (see Viewer.nextTurn): earlier turns first, and in a turn the nearer chunk.
-func viewPriority(turn, dist2 int64) priority { return prioView - behind(turn, dist2) }
-
-// zonePriority is viewPriority for a chunk a simulation zone holds (see Viewer.zonePriority).
-func zonePriority(turn, dist2 int64) priority { return prioZone - behind(turn, dist2) }
-
-// behind is how far below the most urgent of its kind a chunk of turn turn and distance dist2 is.
-func behind(turn, dist2 int64) priority {
-	return priority(min(turn, maxTurn)<<distBits + min(max(dist2, 0), 1<<distBits-1))
+// behind is the priority of a chunk dist2 (squared chunks) from a player whose turn is turn (see
+// viewTurn), among those of the kind p: earlier turns first, and in a turn the nearer chunk.
+func (p priority) behind(turn, dist2 int64) priority {
+	return p - priority(min(turn, maxTurn)<<distBits+min(max(dist2, 0), 1<<distBits-1))
 }
 
 // noPriority is below every other: that of a chain without jobs.
@@ -87,9 +86,11 @@ const noPriority priority = -1 << 62
 // each load up for no more than these few.
 const savesPerJob = 4
 
-// oldestEvery is how often a worker takes the oldest ready chain instead of
-// the most urgent.
-const oldestEvery = 8
+// viewEvery is how often a worker takes the first of the chunks of the views, however many more
+// urgent ones wait: else a view would not fill while others join or fly over new land. It is the first by
+// its turn, not the one that waits longest: with many players far apart those are in another place each
+// time, and a lone chunk needs all the terrain around it.
+const viewEvery = 8
 
 // chain is the queued jobs of one chunk position.
 type chain struct {
@@ -123,14 +124,9 @@ type loadOrder struct {
 	atLeast bool
 }
 
-type fifoEntry struct {
-	c   *chain
-	seq uint64
-}
-
 func newPool(n int) *pool {
 	p := &pool{chains: map[mcdb.ChunkPos]*chain{}}
-	p.cond = sync.NewCond(&p.mu)
+	p.cond, p.done = sync.NewCond(&p.mu), sync.NewCond(&p.mu)
 	for range max(n, 1) {
 		p.wg.Add(1)
 		go func() {
@@ -183,8 +179,11 @@ func (p *pool) raiseLocked(c *chain, prio priority) {
 
 // heapOf is the heap a chain of priority prio waits in.
 func (p *pool) heapOf(prio priority) *chainHeap {
-	if prio == prioSave {
+	switch {
+	case prio == prioSave:
 		return &p.saves
+	case prio <= prioView:
+		return &p.views
 	}
 	return &p.ready
 }
@@ -286,53 +285,28 @@ func (p *pool) push(c *chain) {
 	p.seq++
 	c.seq = p.seq
 	heap.Push(p.heapOf(c.prio), c)
-	if c.prio != prioSave {
-		p.fifo = append(p.fifo, fifoEntry{c: c, seq: c.seq})
-	}
 }
 
 // queued is how many chains wait to run.
-func (p *pool) queued() int { return p.ready.Len() + p.saves.Len() }
+func (p *pool) queued() int { return p.ready.Len() + p.saves.Len() + p.views.Len() }
 
 // next takes the chain to run next. Under p.mu, with one queued.
 func (p *pool) next() *chain {
-	// A save is no turn: the loads it runs before would lose more of theirs to the oldest one.
-	if p.saves.Len() > 0 && (p.ready.Len() == 0 || p.ready[0].prio < prioSave && p.savesRun < savesPerJob) {
+	// A save is no turn: the loads it runs before would lose more of theirs to a view's.
+	urgent := p.ready.Len() > 0 && p.ready[0].prio > prioSave
+	if p.saves.Len() > 0 && (p.queued() == p.saves.Len() || !urgent && p.savesRun < savesPerJob) {
 		p.savesRun++
 		c, _ := heap.Pop(&p.saves).(*chain)
 		return c
 	}
 	p.savesRun = 0
 	p.picks++
-	if p.picks%oldestEvery == 0 {
-		for len(p.fifo) > 0 {
-			f := p.fifo[0]
-			p.fifo[0] = fifoEntry{}
-			p.fifo = p.fifo[1:]
-			if f.c.idx >= 0 && f.c.seq == f.seq {
-				heap.Remove(&p.ready, f.c.idx)
-				return f.c
-			}
-		}
+	from := &p.ready
+	if p.views.Len() > 0 && (p.ready.Len() == 0 || p.picks%viewEvery == 0) {
+		from = &p.views
 	}
-	c, _ := heap.Pop(&p.ready).(*chain)
-	if len(p.fifo) > 4*p.ready.Len()+64 {
-		p.compactFifo()
-	}
+	c, _ := heap.Pop(from).(*chain)
 	return c
-}
-
-// compactFifo drops the stale entries of fifo.
-func (p *pool) compactFifo() {
-	n := 0
-	for _, f := range p.fifo {
-		if f.c.idx >= 0 && f.c.seq == f.seq {
-			p.fifo[n] = f
-			n++
-		}
-	}
-	clear(p.fifo[n:])
-	p.fifo = p.fifo[:n]
 }
 
 // close runs every queued job, then stops the workers.
@@ -388,9 +362,29 @@ func (p *pool) forget(c *chain) {
 	delete(p.chains, c.pos)
 	c.jobs = c.jobs[:0]
 	p.spare = append(p.spare, c)
-	if p.closed && p.idleLocked() {
+	if !p.idleLocked() {
+		return
+	}
+	p.done.Broadcast()
+	if p.closed {
 		p.cond.Broadcast()
 	}
+}
+
+// quiet waits until no job is queued or running.
+func (p *pool) quiet() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for !p.idleLocked() {
+		p.done.Wait()
+	}
+}
+
+// still reports whether no job is queued or running.
+func (p *pool) still() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.idleLocked()
 }
 
 // idleLocked reports whether no job is queued or running.

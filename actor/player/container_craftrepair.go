@@ -1,7 +1,7 @@
 package player
 
 import (
-	"slices"
+	"github.com/helix-bedrock/helix/game/container"
 
 	"github.com/google/uuid"
 	"github.com/helix-bedrock/protocol"
@@ -66,46 +66,13 @@ func vanillaCraftRepair(s *Host, grid []ItemStack) ItemStack {
 	if !ok {
 		return ItemStack{}
 	}
-	var result ItemStack
-	if rule := s.repairRuleFor(first.Name, second); rule != nil {
-		a, _ := s.componentRepair(first, rule, second)
-		b, _ := s.componentRepair(second, rule, first)
-		result = a
-		if a.Damage() > b.Damage() {
-			result = b
-		}
-	} else {
+	result, ok := container.RepairPair(s.stations(), first, second)
+	if !ok {
 		limit := s.maxDamage(first.Name)
 		damage := max(first.Damage()+second.Damage()-limit-limit/craftRepairShare, 0)
 		result = ItemStack{Name: first.Name, Count: 1}.WithDamage(damage)
 	}
-	return s.game.addCurses(result, first, second)
-}
-
-// addCurses puts the curses of inputs on result, each enchantment and level once, through
-// the usual adding rule.
-func (g *gameplay) addCurses(result ItemStack, inputs ...ItemStack) ItemStack {
-	var curses []EnchantLevel
-	for _, in := range inputs {
-		in.EachEnchant(func(id, level int16) {
-			v := EnchantLevel{ID: id, Level: level}
-			if e, ok := g.enchant(id); ok && e.Curse && !slices.Contains(curses, v) {
-				curses = append(curses, v)
-			}
-		})
-	}
-	if len(curses) == 0 {
-		return result
-	}
-	l := g.itemEnchants(result)
-	added := false
-	for _, v := range curses {
-		added = g.add(&l, v) || added
-	}
-	if added {
-		result = result.WithEnchants(l.lists[:]...)
-	}
-	return result
+	return s.game.book().AddCurses(result, first, second)
 }
 
 // craftRepairResult runs the CraftRepair system and its event for a grid, with the stack

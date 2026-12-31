@@ -59,6 +59,16 @@ const (
 	wordPrivate = "private"
 	// wordRate sets how many ticks a second has.
 	wordRate = "rate"
+	// wordRecord, wordRewind, wordBackwards and wordForward start a recording of the world and play it.
+	wordRecord    = "record"
+	wordRewind    = "rewind"
+	wordBackwards = "backwards"
+	wordForward   = "forward"
+	// wordSave, wordReplay, wordLoad and wordDelete keep a recording, show it, leave its end in the world and delete it.
+	wordSave   = "save"
+	wordReplay = "replay"
+	wordLoad   = "load"
+	wordDelete = "delete"
 	// wordRefuse refuses what the player does.
 	wordRefuse = "refuse"
 	// wordRewrite changes what the player does.

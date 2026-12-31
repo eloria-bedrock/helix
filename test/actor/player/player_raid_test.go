@@ -103,6 +103,11 @@ func TestRaidBarBesideOwnBar(t *testing.T) {
 						t.Errorf("a bar of the unknown actor %d", pk.BossEntityUniqueID)
 					}
 					bars[pk.BossEntityUniqueID] = pk.BossBarTitle
+				case packet.BossEventTitle:
+					if _, shown := bars[pk.BossEntityUniqueID]; !shown {
+						t.Errorf("title update for hidden bar %d", pk.BossEntityUniqueID)
+					}
+					bars[pk.BossEntityUniqueID] = pk.BossBarTitle
 				case packet.BossEventHide:
 					delete(bars, pk.BossEntityUniqueID)
 				}

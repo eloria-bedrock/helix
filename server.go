@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"math"
+	"net/netip"
 	"os"
 	"runtime/debug"
 	"strings"
@@ -33,6 +35,8 @@ import (
 	"github.com/helix-bedrock/helix/game/scoreboard"
 	"github.com/helix-bedrock/helix/game/weather"
 	"github.com/helix-bedrock/helix/server/allowlist"
+	"github.com/helix-bedrock/helix/server/banlist"
+	"github.com/helix-bedrock/helix/server/config"
 	"github.com/helix-bedrock/helix/server/network"
 	"github.com/helix-bedrock/helix/server/ops"
 	"github.com/helix-bedrock/helix/server/plugin"
@@ -60,6 +64,10 @@ type Server struct {
 	operators *ops.List
 	// allowlist is who may join while it is on (Config.AllowlistFile).
 	allowlist *allowlist.List
+	// bans are the ban lists and the VPN list.
+	bans *banlist.Lists
+	// vpnDownload fetches the owner's lists of VPN ranges on the web; it fetches nothing without.
+	vpnDownload *banlist.Download
 	// shared is what the worlds share: who is online in any of them, and the settings that change while they run.
 	shared   *player.Server
 	listener *network.Listener
@@ -94,9 +102,8 @@ func New(conf Config) (*Server, error) {
 	if conf.MaxPlayers < 1 {
 		return nil, errors.New("helix: MaxPlayers must be at least 1")
 	}
-	if conf.ViewDistance < 1 || conf.TickDistance < 1 {
-		return nil, errors.New("helix: ViewDistance and TickDistance must be at least 1")
-	}
+	conf.ViewDistance = distance(conf.Log, config.KeyViewDistance, conf.ViewDistance, config.MinViewDistance, math.MaxInt32)
+	conf.TickDistance = distance(conf.Log, config.KeyTickDistance, conf.TickDistance, config.MinTickDistance, config.MaxTickDistance)
 	if conf.TickCores < 0 {
 		return nil, errors.New("helix: TickCores must not be negative")
 	}
@@ -113,9 +120,16 @@ func New(conf Config) (*Server, error) {
 	s := &Server{conf: conf, log: conf.Log, serverID: int64(binary.LittleEndian.Uint64(id[:])), redstone: circuit.NewSettings(conf.Redstone), workers: world.NewWorkers(conf.TickCores)}
 	s.operators = ops.New(ops.Config{Path: conf.OperatorsFile, Log: conf.Log.With("part", "operators"), Trusted: conf.OnlineMode})
 	s.allowlist = allowlist.New(allowlist.Config{Path: conf.AllowlistFile, Log: conf.Log.With("part", "allowlist"), Trusted: conf.OnlineMode, On: conf.Allowlist})
+	s.bans = newBans(conf)
+	s.bans.Allowlisted = s.allowlist.Names
+	download, err := newVPNDownload(conf, s.bans)
+	if err != nil {
+		return nil, err
+	}
+	s.vpnDownload = download
 	s.shared = player.NewServer(player.ServerConfig{
 		ViewDistance: conf.ViewDistance, MaxPlayers: conf.MaxPlayers, OnMaxPlayers: s.updateStatus, Stop: s.Stop,
-		OnPanic: s.panicked, TracePackets: conf.TracePackets, Operators: s.operators, Allowlist: s.allowlist,
+		OnPanic: s.panicked, TracePackets: conf.TracePackets, Operators: s.operators, Allowlist: s.allowlist, Bans: s.bans,
 		ReloadPacketLimits: s.ReloadPacketLimits, DefaultPermission: conf.DefaultPermission,
 	})
 	if err := s.buildRegistry(); err != nil {
@@ -135,6 +149,7 @@ func New(conf Config) (*Server, error) {
 		MobSpawning: conf.MobSpawning, Achievements: conf.Achievements, AllowCheats: conf.AllowCheats,
 		Workers: s.workers, SaveAllTimeout: conf.SaveAllTimeout, SprintTimeout: conf.SprintTimeout,
 		OverrunLogInterval: conf.OverrunLogInterval, SubChunkRate: conf.SubChunkRate,
+		OverwriteOperatorBlocks: conf.OverwriteOperatorBlocks,
 	})
 
 	nc := conf.Network
@@ -169,9 +184,23 @@ func New(conf Config) (*Server, error) {
 	return s, nil
 }
 
+// distance is a distance setting held between lo and hi, as BDS starts with the nearest value it
+// allows. The log says when it changed one.
+func distance(log *slog.Logger, key config.Key, chunks, lo, hi int32) int32 {
+	held := min(max(chunks, lo), hi)
+	if held != chunks {
+		log.Warn("Setting out of its limits", "setting", key, "value", chunks, "used", held)
+	}
+	return held
+}
+
 // Operators is the operator list (permissions.json): who joins as an operator. Adding,
 // removing and reloading give online players their new level at once. Runs: anywhere.
 func (s *Server) Operators() *ops.List { return s.operators }
+
+// Bans are the ban lists (banned-players.json, banned-ips.json) and the owner's VPN list. Runs:
+// anywhere.
+func (s *Server) Bans() *banlist.Lists { return s.bans }
 
 // Allowlist is the allowlist (allowlist.json): who may join while it is on. Runs: anywhere.
 func (s *Server) Allowlist() *allowlist.List { return s.allowlist }
@@ -237,6 +266,7 @@ func (s *Server) Run(ctx context.Context) (err error) {
 		}
 	}()
 	network.StartAuth(ctx, s.auth, s.log)
+	go s.vpnDownload.Run(ctx)
 	host, err := s.newHost()
 	if err != nil {
 		_ = s.listener.Close()
@@ -354,6 +384,7 @@ func (s *Server) newHost() (*player.Host, error) {
 		TickingAreas:       s.world.TickingAreas,
 		Schedule:           s.world.Schedule,
 		Extra:              s.world.Extra, FirstSpawn: s.conf.FirstSpawn, TradeAudit: audit, TradeBaselineRound: s.tradeAudit.authorizedRound,
+		Commands: s.conf.Commands,
 	}, s.setup)
 	if err != nil {
 		return nil, err
@@ -497,7 +528,8 @@ func (s *Server) periodic(host *player.Host, quit <-chan struct{}, done chan<- s
 			return
 		case <-clocks.C:
 			host.SyncClocks()
-			s.operators.ReloadIfChanged()
+			host.Apart(s.operators.ReloadIfChanged)
+			host.Apart(s.bans.ReloadIfChanged)
 		case <-saves.C:
 			if err := s.world.SaveLevel(); err != nil {
 				s.log.Error("Save level.dat", "err", err)
@@ -578,6 +610,49 @@ func (i loginIdentity) XUID() string { return i.login.Identity.XUID }
 // Authenticated implements playerlist.Identity.
 func (i loginIdentity) Authenticated() bool { return i.login.Authenticated }
 
+// Screen implements network.Guests.
+func (g serverGuests) Screen(addr netip.Addr) (refused bool, message string) {
+	return g.s.bans.Screen(addr)
+}
+
+// Bans implements network.Guests.
+func (g serverGuests) Bans(lg *network.Login) (refused bool, message string) {
+	addr, ok := network.PlayerAddr(lg.RemoteAddr())
+	return g.s.bans.Login(loginIdentity{lg}, addr, ok)
+}
+
+// newBans opens the ban lists of conf.
+func newBans(conf Config) *banlist.Lists {
+	log := conf.Log.With("part", "bans")
+	b := conf.Bans
+	return &banlist.Lists{
+		Players:   banlist.NewPlayers(banlist.PlayersConfig{Config: banlist.Config{Path: b.PlayersFile, Log: log}, Trusted: conf.OnlineMode}),
+		Addresses: banlist.NewAddresses(banlist.Config{Path: b.AddressesFile, Log: log}),
+		VPN:       banlist.NewRanges(b.VPNFile, log), VPNAllowlisted: b.VPNAllowlisted, Messages: b.Messages,
+		Downloaded: banlist.NewRanges(downloadedFile(b), log),
+	}
+}
+
+// downloadedFile is the file of the downloaded VPN lists; empty without lists to fetch.
+func downloadedFile(b BansConfig) string {
+	if len(b.VPNURLs) == 0 {
+		return ""
+	}
+	return b.VPNDownloadedFile
+}
+
+// newVPNDownload is the fetcher of conf's lists of VPN ranges into bans.Downloaded.
+func newVPNDownload(conf Config, bans *banlist.Lists) (*banlist.Download, error) {
+	b := conf.Bans
+	d, err := banlist.NewDownload(banlist.DownloadConfig{
+		URLs: b.VPNURLs, Every: b.VPNRefresh, MaxBytes: int64(b.VPNDownloadMB) << 20, Log: conf.Log.With("part", "bans"),
+	}, bans.Downloaded)
+	if err != nil {
+		return nil, fmt.Errorf("helix: vpn-list-urls: %w", err)
+	}
+	return d, nil
+}
+
 // Refuses implements network.Guests.
 func (g serverGuests) Refuses(lg *network.Login) (refused bool, message string) {
 	host := g.s.players.Load()
@@ -595,7 +670,7 @@ func (s *Server) updateStatus() {
 		OnlineAuth: s.conf.OnlineMode, SelfSignedAuth: !s.conf.OnlineMode,
 	}
 	if h := s.Host(); h != nil {
-		st.GameMode = int32(h.DefaultGameMode()) //nolint:gosec // a game mode
+		h.Apart(func() { st.GameMode = int32(h.DefaultGameMode()) }) //nolint:gosec // a game mode
 	}
 	s.listener.SetStatus(st)
 }

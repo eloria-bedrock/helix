@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/helix-bedrock/helix/block/commandblock"
 	"github.com/helix-bedrock/helix/block/sculk"
 	"github.com/helix-bedrock/helix/game/aimassist"
 	"github.com/helix-bedrock/helix/game/container"
@@ -34,6 +35,7 @@ import (
 	"github.com/helix-bedrock/helix/block/farm"
 	"github.com/helix-bedrock/helix/block/fire"
 	"github.com/helix-bedrock/helix/block/liquid"
+	"github.com/helix-bedrock/helix/block/place"
 	"github.com/helix-bedrock/helix/game/crafting"
 	"github.com/helix-bedrock/helix/game/daytime"
 	"github.com/helix-bedrock/helix/game/function"
@@ -162,6 +164,8 @@ type HostConfig struct {
 	TickingAreas *tickingarea.Areas
 	// Schedule is what /schedule set to run later; nil starts empty, unsaved.
 	Schedule *function.Schedule
+	// Commands is how fast players who are no operators may send commands.
+	Commands CommandBudget
 }
 
 // Host runs the players of one world: it admits them, owns the player
@@ -171,9 +175,11 @@ type Host struct {
 	// counters are the server's, here as well because so much numbers something.
 	*counters
 	// consoleHold is taken by the console command that holds dimensions (host_console.go).
-	consoleHold sync.Mutex
+	consoleHold sync.Mutex `image:"-"`
 	log         *slog.Logger
 	onTick      func()
+	// commandBudget is how fast players who are no operators may send commands.
+	commandBudget CommandBudget
 	// ticks is the Host's part in freezing and stepping the world's ticks (host_tickstate.go).
 	ticks       tickGate
 	reg         *registry.Registry
@@ -226,14 +232,22 @@ type Host struct {
 	redstone *circuit.Settings
 
 	handlers handlers
+	// inputTap sees what players send before the world does, nil for none (TapInput).
+	inputTap atomic.Pointer[InputTap] `image:"-"`
 	// commands are the server's commands, shared with the Setup they were registered on.
 	commands *command.Manager
 	game     *gameplay
 	global   *global `image:"-"`
+	// apart keeps work on no region out while the memory of the world is copied or put back (player_playback.go).
+	apart sync.RWMutex `image:"-"`
 	// connections works out the arms of fences and the like as they are placed.
 	connections *connect.Table
 	// attach is what holds torches, lanterns and ladders.
 	attach *attach.Table
+	// place is the state each block is placed in.
+	place *place.Table
+	// commandBlocks is what command blocks do.
+	commandBlocks *commandblock.Table
 	// sculk is the block states sculk catalysts' charge spreads with.
 	sculk *sculk.Blocks
 	// circuits is what redstone answers for. Set before any player joins.
@@ -312,9 +326,9 @@ type Host struct {
 	// traders are when the wandering trader comes, by dimension (mob_trader.go). Set at boot.
 	traders []*traders
 	// raidGroups are the mobs of each wave of a raid.
-	raidGroups raid.Groups
+	raidGroups raid.Groups `image:"-"`
 	// tradeTables are the trade tables by path.
-	tradeTables map[string]*trade.Table
+	tradeTables map[string]*trade.Table `image:"-"`
 	// spawning is the natural mob spawner; nil when its data did not load.
 	spawning *spawning
 	// mobScratch holds the mob runtime's entity scan buffers (mobScratch).
@@ -365,6 +379,7 @@ func NewHost(conf HostConfig, setup *Setup) (*Host, error) {
 	}
 	h := &Host{
 		log:                conf.Log,
+		commandBudget:      conf.Commands.withDefaults(),
 		onTick:             conf.OnTick,
 		reg:                conf.Registry,
 		aimAssist:          aimassist.NewTable(conf.Registry.CameraAimAssist),
@@ -392,6 +407,7 @@ func NewHost(conf HostConfig, setup *Setup) (*Host, error) {
 		game:        g,
 		connections: t.connections,
 		attach:      t.attach,
+		place:       t.place, commandBlocks: t.commandBlocks,
 		sculk:       t.sculk,
 		chests:      t.chests,
 		doubleSlabs: t.doubleSlabs,
@@ -617,11 +633,16 @@ func (h *Host) Close(reason int32) {
 	}
 	h.functions.close()
 	h.global.close()
+	h.saveLists()
+	h.held.Stop()
+}
+
+// saveLists saves the maps, villages, traders' schedules and points of interest that changed. Runs: anywhere.
+func (h *Host) saveLists() {
 	h.maps.Save()
 	h.saveVillages()
 	h.saveTraders()
 	h.savePOIs()
-	h.held.Stop()
 }
 
 func (h *Host) beginShutdown() {

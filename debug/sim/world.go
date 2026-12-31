@@ -61,6 +61,8 @@ type Config struct {
 	// WorldType is the world type by name; empty means flat, so the ground is the same
 	// everywhere and generation costs nothing.
 	WorldType string
+	// LevelSaveInterval is how often level.dat is saved, 0 for the server's default.
+	LevelSaveInterval time.Duration
 	// Dir is the folder the world is made in. Empty means a new temporary folder, removed
 	// when the world closes.
 	Dir string
@@ -79,6 +81,8 @@ type Config struct {
 	BotProcess []string
 	// BotView is the chunk radius a scenario's bots ask for. 0 means 4, a low client setting.
 	BotView int32
+	// MobSpawning lets mobs spawn on their own, as on a survival server.
+	MobSpawning bool
 	// Warmup is how long the load runs before measuring, Measure how long it is measured.
 	// Zero means DefaultWarmup and DefaultMeasure.
 	Warmup, Measure time.Duration
@@ -187,18 +191,18 @@ func serverConfig(conf Config, dir string, memory *network.Memory) helix.Config 
 	}
 	c.WorldsDir, c.LevelName = dir, levelName
 	// A sim reads no server folder and leaves no files in the one it runs in.
-	c.AllowlistFile, c.PacketLimitsFile = "", ""
+	c.OperatorsFile, c.AllowlistFile, c.PacketLimitsFile, c.Bans.PlayersFile, c.Bans.AddressesFile = "", "", "", "", ""
 	c.WorldType = conf.WorldType
 	if c.WorldType == "" {
 		c.WorldType = generator.NameFlat
 	}
 	seed := worldSeed
 	c.Seed = &seed
-	c.TickCores = conf.Cores
+	c.TickCores, c.LevelSaveInterval = conf.Cores, conf.LevelSaveInterval
 	c.OnlineMode = false
 	c.NetherNet.Enabled = false
 	c.Transports = []network.Transport{memory}
-	c.MaxPlayers = MaxBots
+	c.MaxPlayers, c.MobSpawning = MaxBots, conf.MobSpawning
 	c.Plugins = conf.Plugins
 	return c
 }

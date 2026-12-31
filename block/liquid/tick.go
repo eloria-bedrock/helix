@@ -69,15 +69,15 @@ func (l *Liquids) settle(r *world.Region, pos cube.Pos, k Kind, drop int) int {
 		shallowest = l.shallower(r, n, k, shallowest, &sources)
 	}
 	depth := shallowest + drop
-	if depth >= falling || shallowest < 0 {
+	if depth >= FallingDepth || shallowest < 0 {
 		depth = -1
 	}
 	above := pos.Add(cube.Pos{0, 1, 0})
 	aboveDepth := l.depthOf(r, above, k)
 	if aboveDepth >= 0 {
 		depth = aboveDepth
-		if aboveDepth < falling {
-			depth += falling
+		if aboveDepth < FallingDepth {
+			depth += FallingDepth
 		}
 	}
 	if sources == 1 && aboveDepth == 0 {
@@ -106,7 +106,7 @@ func (l *Liquids) shallower(r *world.Region, pos cube.Pos, k Kind, shallowest in
 	if d == 0 {
 		*sources++
 	}
-	if d >= falling {
+	if d >= FallingDepth {
 		d = 0
 	}
 	if shallowest < 0 || d < shallowest {
@@ -178,8 +178,8 @@ func (l *Liquids) flow(r *world.Region, pos cube.Pos, k Kind, depth, drop int) {
 					}
 				}
 				d := depth
-				if d < falling {
-					d += falling
+				if d < FallingDepth {
+					d += FallingDepth
 				}
 				l.spreadTo(r, below, pos, cube.FaceUp, k, d)
 				return
@@ -212,10 +212,10 @@ func (l *Liquids) flow(r *world.Region, pos cube.Pos, k Kind, depth, drop int) {
 	}
 	least := min(costs[0], costs[1], costs[2], costs[3])
 	next := 1
-	if depth < falling {
+	if depth < FallingDepth {
 		next = depth + drop
 	}
-	if next >= falling {
+	if next >= FallingDepth {
 		return
 	}
 	for i, c := range costs {
@@ -304,8 +304,8 @@ func (l *Liquids) blocking(r *world.Region, pos, from cube.Pos, face cube.Face) 
 // crosses reports whether liquid may cross face of the block at pos (layer
 // 0), in or out, matching BDS: a face the state closes (Properties.
 // LiquidClosed) never; a stair's side also not when the block beside its
-// open front is the same stair turned so its back is that side, the corner
-// a pair of stairs makes. b is the block at pos, or noBlock to read it.
+// open front is a stair of any kind, on either half, turned so its back is
+// that side, the corner a pair of stairs makes. b is the block at pos, or noBlock to read it.
 func (l *Liquids) crosses(r *world.Region, pos cube.Pos, b uint32, face cube.Face) bool {
 	if b == noBlock {
 		var ok bool
@@ -328,11 +328,11 @@ func (l *Liquids) crosses(r *world.Region, pos cube.Pos, b uint32, face cube.Fac
 	if !ok {
 		return true
 	}
-	t, _ := l.blocks.Type(b)
-	if nt, ok := l.blocks.Type(nb); !ok || nt != t {
+	np := l.blocks.Properties(nb)
+	if !np.Stairs {
 		return true
 	}
-	nback, ok := stairBack(l.blocks.Properties(nb).LiquidClosed)
+	nback, ok := stairBack(np.LiquidClosed)
 	return !ok || nback != face
 }
 

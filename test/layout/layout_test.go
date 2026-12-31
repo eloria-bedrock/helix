@@ -61,14 +61,14 @@ var layers = []struct {
 	// 5 mob brains, debug drawing over the subjects
 	{"mob", 5}, {"actor/mob", 5}, {"debug/view", 5},
 	// 4 subjects: block families, game systems with world state, rules that left player
-	{"block/*", 4}, {"circuit", 4}, {"game/portal", 4}, {"game/ride", 4}, {"game/village", 4}, {"game/worldmap", 4},
-	{"game/vibration", 4}, {"game/weather", 4}, {"game/structure", 4}, {"actor/vehicle", 4}, {"actor/projectile", 4}, {"actor/mob/*", 4},
+	{"block/*", 4}, {"circuit", 4}, {"game/portal", 4}, {"game/respawn", 4}, {"game/ride", 4}, {"game/village", 4}, {"game/worldmap", 4},
+	{"game/vibration", 4}, {"game/weather", 4}, {"game/structure", 4}, {"actor/loose", 4}, {"actor/vehicle", 4}, {"actor/projectile", 4}, {"actor/mob/*", 4},
 	// 3 the world in memory
 	{"world", 3}, {"world/generator", 3}, {"world/level", 3}, {"internal/regiontest", 3},
 	// 2 tables frozen at boot
-	{"game/item", 2}, {"game/container", 2}, {"game/trade", 2}, {"server/registry", 2}, {"internal/regtest", 2},
+	{"game/item", 2}, {"game/container", 2}, {"game/enchant", 2}, {"game/trade", 2}, {"server/registry", 2}, {"internal/regtest", 2},
 	// 1 values: never import world or the registry
-	{"game/*", 1}, {"command", 1}, {"server/*", 1}, {"debug/memwatch", 1}, {"debug/playback/image", 1}, {"internal/inside", 1}, {"internal/nbtnum", 1}, {"internal/alloctest", 1}, {"internal/testwait", 1},
+	{"game/*", 1}, {"command", 1}, {"server/*", 1}, {"debug/memwatch", 1}, {"debug/playback/image", 1}, {"debug/playback/film", 1}, {"debug/playback", 7}, {"internal/inside", 1}, {"internal/nbtnum", 1}, {"internal/alloctest", 1}, {"internal/testwait", 1},
 }
 
 // layerOf returns the layer of package dir (slash path from the repo root), or 0 if none fits.

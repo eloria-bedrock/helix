@@ -149,7 +149,7 @@ func TestDropRequest(t *testing.T) {
 	p.abilities = DefaultAbilities()
 	var dropped []ItemStack
 	p.s.game = &gameplay{gameTables: &gameTables{}}
-	p.s.game.sys.DropItem = func(_ *Player, s ItemStack, _ bool) bool {
+	p.s.game.sys.DropItem = func(_ *Player, s ItemStack, _ DropWay) bool {
 		dropped = append(dropped, s)
 		return true
 	}
@@ -226,7 +226,7 @@ func TestLegacyDrop(t *testing.T) {
 // rest comes back.
 func TestInventoryAdd(t *testing.T) {
 	p := testPlayer(t)
-	ids := func() int32 { return p.s.stackIDs.Add(1) }
+	ids := p.s.nextStackID
 	var filled []int
 	changed := func(i int) { filled = append(filled, i) }
 	inv := &p.inventory

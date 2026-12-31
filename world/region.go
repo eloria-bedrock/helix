@@ -97,8 +97,10 @@ type Region struct {
 
 	// Guarded by d.mu. sections, added, reshaped and contested are also
 	// changed by the region's own tick, under d.mu.
-	state    regionState
-	next     time.Time
+	state regionState
+	// next is when its next tick is due. queued is set from when the workers are given it until they come with it.
+	next     time.Time `image:"-"`
+	queued   bool      `image:"-"`
 	sections map[sectionPos]struct{}
 	// added are sections claimed since the last tick ended.
 	added []sectionPos
@@ -158,6 +160,8 @@ type Region struct {
 	actorsByChunk, targetsByChunk, hearersByChunk, pushedByChunk chunkIndex
 	// blockWrites counts the blocks set in the region (BlockWrites).
 	blockWrites uint64
+	// forced counts the Forced calls running: while above 0, writes replace kept blocks too.
+	forced int
 	// leaving are the entities that moved out of the region's sections this
 	// tick, handed off at its end.
 	leaving []*Entity
@@ -557,14 +561,11 @@ func (r *Region) release(pos mcdb.ChunkPos) {
 		}
 		delete(r.chunks, pos)
 		c.r = nil
-		c.ticks.release()
-		c.randomTicks.release()
+		reuse := !r.d.saves.paused.Load()
+		c.ticks.release(reuse)
+		c.operatorTicks.release(reuse)
+		c.randomTicks.release(reuse)
 		r.chunkDrops++
-		if c.col.Finalisation == chunk.FinalisationNeedsPopulation {
-			// Never ticked: its first tick works its structure mobs out again, so the
-			// generator does not keep them meanwhile.
-			r.d.dropMobs(pos)
-		}
 	}
 	s := r.d.sectionOf(pos)
 	if r.sectionHolds[s] > 1 {
@@ -646,8 +647,9 @@ func (r *Region) arrive(pos mcdb.ChunkPos, col *chunk.Column, nc *NetChunk, how 
 		c.order = &storeOrder{}
 	}
 	c.border = borderBits(col.Extra[borderTag])
-	c.ticks, c.randomTicks = how.ticks.pending, how.ticks.random
+	c.ticks, c.randomTicks, c.operatorTicks = how.ticks.pending, how.ticks.random, how.ticks.operator
 	c.ticks.rebase(r.CurrentTick())
+	c.operatorTicks.rebase(r.CurrentTick())
 	r.chunks[pos] = c
 	r.joinLight(c)
 	resting := r.restWaking(pos)

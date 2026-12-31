@@ -10,6 +10,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-gl/mathgl/mgl32"
+
+	"github.com/helix-bedrock/world/cube"
 )
 
 // Text is the rest of the line, spaces and all: a chat message, say.
@@ -77,14 +79,20 @@ type Position struct{ X, Y, Z Coord }
 // MaxCoord is how far from the middle of the world a place can be, in every direction.
 const MaxCoord = 30_000_000
 
-// Resolve is the position as seen from a source.
+// Resolve is the position as seen from a source, no farther out than MaxCoord in any direction,
+// as BDS holds every place a command names.
 func (p Position) Resolve(src Source) mgl32.Vec3 {
 	at := src.Position()
 	if p.X.Local {
 		yaw, pitch := src.Rotation()
-		return LocalOffset(at, yaw, pitch, p.X.Value, p.Y.Value, p.Z.Value)
+		at = LocalOffset(at, yaw, pitch, p.X.Value, p.Y.Value, p.Z.Value)
+	} else {
+		at = mgl32.Vec3{coordAt(p.X, at[0]), coordAt(p.Y, at[1]), coordAt(p.Z, at[2])}
 	}
-	return mgl32.Vec3{coordAt(p.X, at[0]), coordAt(p.Y, at[1]), coordAt(p.Z, at[2])}
+	for i, v := range at {
+		at[i] = mgl32.Clamp(v, -MaxCoord, MaxCoord)
+	}
+	return at
 }
 
 // coordAt is one coordinate from where the source is.
@@ -123,10 +131,16 @@ func (f RelativeFloat) Resolve(from float32) float32 {
 // a whole x or z holds the block's middle; Resolve gives the block itself.
 type BlockPosition struct{ X, Y, Z Coord }
 
-// Resolve is the block as seen from a source.
+// blockNudge is what BDS adds to each coordinate of a command's position before it takes
+// the block, so a position a hair under a block's edge, such as a relative one off by float
+// error, names the block above it.
+const blockNudge = 0.001
+
+// Resolve is the block as seen from a source, by cube.PosAt: a coordinate past the world's
+// 32-bit block coordinates names a block no chunk holds, never one near 0.
 func (p BlockPosition) Resolve(src Source) [3]int {
 	v := Position(p).Resolve(src)
-	return [3]int{int(math.Floor(float64(v[0]))), int(math.Floor(float64(v[1]))), int(math.Floor(float64(v[2])))}
+	return cube.PosAt(float64(v[0]+blockNudge), float64(v[1]+blockNudge), float64(v[2]+blockNudge))
 }
 
 // Targets are what a selector (@a, @p[r=5]) or a name found. The engine resolves them, so

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/helix-bedrock/helix/server/skin"
 	"github.com/helix-bedrock/helix/world"
 	"github.com/helix-bedrock/protocol"
 	"github.com/helix-bedrock/protocol/packet"
@@ -17,15 +18,20 @@ import (
 // Everything else reaches it through run, and reads the list through a
 // copy published after every change.
 type global struct {
-	mu   sync.Mutex
-	in   []func()
-	stop chan struct{}
-	done chan struct{}
-	once sync.Once
+	mu sync.Mutex
+	in []func()
+	// spare is the list of the last round, used again for the next.
+	spare []func()
+	stop  chan struct{}
+	done  chan struct{}
+	once  sync.Once
 
 	// Owned by the global goroutine.
 	players map[uuid.UUID]*Player
 	order   []*Player // in the order they joined
+
+	// skins is the line of the players' skin changes.
+	skins skinQueue
 
 	list atomic.Pointer[[]*Player]
 
@@ -71,15 +77,34 @@ func (g *global) close() {
 	<-g.done
 }
 
+// RunQueued runs what was queued for the Host while its clock is held (HoldClock), without a tick of it, and reports
+// whether there was anything: a player who joins or leaves waits for that, and so does a server that stops. Only for who
+// holds the clock.
+func (s *Host) RunQueued() bool { return s.global.runQueued() }
+
+// Closing reports whether the server stops and waits for the Host's clock: who holds it lets it go then. Runs: anywhere.
+func (s *Host) Closing() bool {
+	select {
+	case <-s.global.stop:
+		return true
+	default:
+		return false
+	}
+}
+
 // HoldClock stops what the Host does beside the regions' ticks (sleeping, weather, the players' list) until release is
-// called, once; tick, nil when there is nothing to do, runs one tick of it meanwhile, after the regions' (world.Tick), as /playback does. Hold the
+// called, once; tick runs one tick of it meanwhile, with what was queued for it, after the regions' (world.Tick), as /playback does. Hold the
 // dimensions first, as a console command does. False once the server stops. Never from a region.
 func (s *Host) HoldClock() (tick, release func(), ok bool) {
 	in, out := make(chan struct{}), make(chan struct{})
 	s.global.run(func() { close(in); <-out })
 	select {
 	case <-in:
-		return s.global.tick, func() { close(out) }, true
+		return func() {
+			if s.global.runQueued(); s.global.tick != nil {
+				s.global.tick()
+			}
+		}, func() { close(out) }, true
 	case <-s.global.done:
 		return nil, nil, false
 	}
@@ -95,7 +120,6 @@ func (g *global) loop() {
 	length := world.TickDuration
 	t := time.NewTicker(length)
 	defer t.Stop()
-	var in []func()
 	for {
 		// The world's tick rate may change (Scheduler.SetTickLength): follow it.
 		if g.length != nil {
@@ -110,20 +134,27 @@ func (g *global) loop() {
 			stopping = true
 		case <-t.C:
 		}
-		g.mu.Lock()
-		in, g.in = g.in, in[:0]
-		g.mu.Unlock()
-		for i, fn := range in {
-			fn()
-			in[i] = nil
-		}
-		if g.tick != nil && !stopping {
+		if g.runQueued(); g.tick != nil && !stopping {
 			g.tick()
 		}
 		if stopping {
 			return
 		}
 	}
+}
+
+// runQueued runs what was queued for the global owner and reports whether there was anything. Global owner only.
+func (g *global) runQueued() bool {
+	g.mu.Lock()
+	in := g.in
+	g.in, g.spare = g.spare[:0], nil
+	g.mu.Unlock()
+	for i, fn := range in {
+		fn()
+		in[i] = nil
+	}
+	g.spare = in
+	return len(in) > 0
 }
 
 // add puts p on the player list. Global owner only.
@@ -177,18 +208,27 @@ func (g *global) leave(p *Player) {
 	}
 }
 
-// listPacket is the whole player list as one PlayerList, for a player joining. It leaves out
-// a player that is still loading its save, which has no unique ID yet: join sends that one's
-// entry to everybody once it has. Runs: anywhere.
-func (g *global) listPacket() *packet.PlayerList {
-	online := g.online()
-	pk := &packet.PlayerList{Entries: make([]protocol.PlayerListEntry, 0, len(online))}
-	for _, o := range online {
-		if o.announced.Load() {
-			pk.Entries = append(pk.Entries, o.listEntry())
+// listPackets are the whole player list, for a player joining. The skins of a full server are too
+// much for one packet, so each has as many players as fit in most bytes of skins, and one at least.
+// They leave out a player that is still loading its save, which has no unique ID yet: join sends
+// that one's entry to everybody once it has. Runs: anywhere.
+func (g *global) listPackets(most int) []*packet.PlayerList {
+	var out []*packet.PlayerList
+	size := 0
+	for _, o := range g.online() {
+		if !o.announced.Load() {
+			continue
 		}
+		e := o.listEntry()
+		n := skin.Size(&e.Skin)
+		if len(out) == 0 || size+n > most {
+			out, size = append(out, &packet.PlayerList{}), 0
+		}
+		size += n
+		pk := out[len(out)-1]
+		pk.Entries = append(pk.Entries, e)
 	}
-	return pk
+	return out
 }
 
 func (g *global) publish() {

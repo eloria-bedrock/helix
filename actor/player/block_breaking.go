@@ -171,7 +171,7 @@ func levelEvent(r *world.Region, at cube.Pos, pos mgl32.Vec3, event, data int32)
 // blockVec is pos as a LevelEvent position: the block's lowest corner, as BDS
 // sends the crack events.
 func blockVec(pos cube.Pos) mgl32.Vec3 {
-	return mgl32.Vec3{float32(pos[0]), float32(pos[1]), float32(pos[2])}
+	return world.BlockCorner(pos)
 }
 
 // toCube is a packet's block position as a cube position.
@@ -268,7 +268,9 @@ func (p *Player) creativeDestroy(r *world.Region, pos cube.Pos) bool {
 // it. True if the block broke at once (creative, or a block with no break
 // time).
 func (p *Player) startBreak(r *world.Region, pos cube.Pos, face int32) bool {
-	if p.inReach(pos) && (p.putOutFire(r, pos, face) || p.s.game.sys.BlockPermission(p, pos, face, true) && p.punchFrame(r, pos)) {
+	// What the punch does to the block or beside it asks the same as breaking it does: adventure
+	// mode, deny blocks and a player without the right to mine stop all of it.
+	if p.inReach(pos) && p.s.game.sys.BlockPermission(p, pos, face, true) && (p.putOutFire(r, pos, face) || p.punchFrame(r, pos)) {
 		p.stopBreak()
 		return false
 	}
@@ -467,7 +469,7 @@ func vanillaBreakFinish(p *Player, pos cube.Pos) bool {
 		becomes = left
 	}
 	p.s.blockBrokenNearMobs(r, pos, p) // while the block is there to be told by
-	if !r.SetBlock(pos, 0, becomes) {
+	if !r.Overwrite(pos, 0, becomes) {
 		return false
 	}
 	r.UpdateNeighbours(pos)

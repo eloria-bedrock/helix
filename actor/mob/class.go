@@ -9,6 +9,7 @@ import (
 
 	"github.com/helix-bedrock/helix/actor/mob/fish"
 	"github.com/helix-bedrock/helix/actor/mob/guardian"
+	"github.com/helix-bedrock/helix/actor/mob/slime"
 	"github.com/helix-bedrock/helix/actor/mob/zombie"
 )
 
@@ -70,6 +71,10 @@ type class struct {
 	horse bool
 	// llama: it is only heard when it throws its rider.
 	llama bool
+	// tack: /replaceitem puts a saddle or armour on it (NamedSlots), as BDS does for the horses' kind only.
+	tack bool
+	// chests: it can carry a chest.
+	chests bool
 	// hears: the engine listens for vibrations for it (HeardNoise).
 	hears bool
 	// allay: it hears note blocks, dances and doubles (allay.go).
@@ -86,8 +91,10 @@ type class struct {
 	shulker bool
 	// guardian: it is a guardian or an elder guardian.
 	guardian bool
-	// slime: its jumps and landings are shown, and it splits when it dies.
+	// slime: its jumps and landings are shown.
 	slime bool
+	// litter is what it splits into when it dies.
+	litter slime.Litter
 	// zombie: it is built on the zombie class.
 	zombie bool
 	// spawnBonus: one the world spawns gets the random spawn bonus (attrroll.go).
@@ -172,8 +179,8 @@ var classes = map[string]*class{
 	entityname.Blaze:      {points: basePoints, preTravel: (*Mob).blazePreTravel, monster: true},
 	entityname.Bogged:     {points: basePoints, before: startVariant(boggedVariant), adultSeat: adultSeatOffset, monster: true},
 	entityname.Breeze:     {points: breezePoints, monster: true},
-	entityname.Camel:      {points: animalPoints, ambientInterval: animalAmbientInterval, lateTick: (*Mob).camelSitTick},
-	entityname.CamelHusk:  {points: animalPoints, ambientInterval: animalAmbientInterval, lateTick: (*Mob).camelSitTick},
+	entityname.Camel:      {points: animalPoints, ambientInterval: animalAmbientInterval, lateTick: (*Mob).camelSitTick, tack: true},
+	entityname.CamelHusk:  {points: animalPoints, ambientInterval: animalAmbientInterval, lateTick: (*Mob).camelSitTick, tack: true},
 	entityname.Cat:        {points: animalPoints, sitsTamed: true},
 	entityname.CaveSpider: {points: basePoints, monster: true},
 	entityname.Chicken:    {points: animalPoints, wingFlapDrag: true},
@@ -182,7 +189,7 @@ var classes = map[string]*class{
 	entityname.Creaking:   {points: creakingPoints, monster: true},
 	entityname.Creeper:    {points: basePoints, tick: (*Mob).creeperTick, monster: true},
 	entityname.Dolphin:    {points: basePoints, preStep: (*Mob).fishPreStep, flop: fish.Usual(), moveControl: componentname.MovementDolphin},
-	entityname.Donkey:     {points: animalPoints, shows: horseShows, horse: true, think: (*Mob).horseThink},
+	entityname.Donkey:     {points: animalPoints, shows: horseShows, horse: true, tack: true, chests: true, think: (*Mob).horseThink},
 	entityname.Drowned: {
 		points: basePoints, adultSeat: adultSeatOffset, zombieAux: zombie.Drowned, chasesThroughFire: true, monster: true, spawnBonus: true, zombie: true,
 	},
@@ -203,22 +210,22 @@ var classes = map[string]*class{
 		points: basePoints, adultSeat: adultSeatOffset, zombieAux: zombie.Frostbite, chasesThroughFire: true, monster: true, zombie: true,
 	},
 	entityname.Ghast:     {points: ghastPoints, ambientInterval: ghastAmbientInterval, monster: true},
-	entityname.GlowSquid: {points: basePoints, ambientInterval: animalAmbientInterval, squid: true},
+	entityname.GlowSquid: {points: basePoints, ambientInterval: animalAmbientInterval, squid: true, hurt: (*Mob).squidHurt},
 	entityname.Goat:      {points: animalPoints, ambientInterval: animalAmbientInterval, horns: true},
 	entityname.Guardian: {
 		points: guardianPoints, flop: fish.Flop{Up: guardian.FlopUp, Side: guardian.FlopSide}, guardian: true, monster: true,
 		preStep: (*Mob).guardianPreStep,
 	},
 	entityname.HappyGhast: {points: happyGhastPoints},
-	entityname.Horse:      {points: animalPoints, shows: horseShows, horse: true, think: (*Mob).horseThink},
+	entityname.Horse:      {points: animalPoints, shows: horseShows, horse: true, tack: true, think: (*Mob).horseThink},
 	entityname.Husk: {
 		points: basePoints, adultSeat: adultSeatOffset, zombieAux: zombie.Husk, chasesThroughFire: true, monster: true, spawnBonus: true, zombie: true,
 	},
 	entityname.IronGolem:   {points: basePoints, wholeDamage: true, chasesThroughFire: true},
-	entityname.Llama:       {points: animalPoints, ambientInterval: animalAmbientInterval, llama: true},
-	entityname.MagmaCube:   {points: basePoints, shows: slimeShows, lavaSlime: true, monster: true, slime: true},
+	entityname.Llama:       {points: animalPoints, ambientInterval: animalAmbientInterval, llama: true, tack: true, chests: true},
+	entityname.MagmaCube:   {points: basePoints, shows: slimeShows, lavaSlime: true, monster: true, slime: true, litter: slime.SlimeLitter},
 	entityname.Mooshroom:   {points: animalPoints, ambientInterval: animalAmbientInterval},
-	entityname.Mule:        {points: animalPoints, shows: horseShows, horse: true, think: (*Mob).horseThink},
+	entityname.Mule:        {points: animalPoints, shows: horseShows, horse: true, tack: true, chests: true, think: (*Mob).horseThink},
 	entityname.Nautilus:    {points: nautilusPoints},
 	entityname.Ocelot:      {points: animalPoints, ambientInterval: animalAmbientInterval},
 	entityname.Npc:         {points: npcPoints, start: (*Mob).startNPC, voidTakes: true},
@@ -242,16 +249,16 @@ var classes = map[string]*class{
 	},
 	entityname.Silverfish:    {points: basePoints, monster: true},
 	entityname.Skeleton:      {points: basePoints, before: startVariant(skeletonVariant), adultSeat: adultSeatOffset, monster: true},
-	entityname.SkeletonHorse: {points: animalPoints, shows: horseShows, horse: true, think: (*Mob).horseThink},
-	entityname.Slime:         {points: basePoints, shows: slimeShows, monster: true, slime: true},
+	entityname.SkeletonHorse: {points: animalPoints, shows: horseShows, horse: true, tack: true, think: (*Mob).horseThink},
+	entityname.Slime:         {points: basePoints, shows: slimeShows, monster: true, slime: true, litter: slime.SlimeLitter},
 	entityname.Sniffer:       {points: animalPoints, ambientInterval: animalAmbientInterval},
 	entityname.Spider:        {points: basePoints, monster: true},
-	entityname.Squid:         {points: basePoints, ambientInterval: animalAmbientInterval, squid: true},
+	entityname.Squid:         {points: basePoints, ambientInterval: animalAmbientInterval, squid: true, hurt: (*Mob).squidHurt},
 	entityname.Stray:         {points: basePoints, before: startVariant(strayVariant), adultSeat: adultSeatOffset, monster: true},
 	entityname.Strider:       {points: animalPoints, ambientInterval: animalAmbientInterval, autoStep: striderAutoStep},
-	entityname.SulfurCube:    {points: basePoints, shows: slimeShows},
+	entityname.SulfurCube:    {points: basePoints, shows: slimeShows, litter: slime.SulfurLitter},
 	entityname.Tadpole:       {points: basePoints, preStep: (*Mob).fishPreStep, flop: fish.Tadpole()},
-	entityname.TraderLlama:   {points: animalPoints, ambientInterval: animalAmbientInterval, llama: true},
+	entityname.TraderLlama:   {points: animalPoints, ambientInterval: animalAmbientInterval, llama: true, tack: true, chests: true},
 	entityname.Tropicalfish:  {points: basePoints, preStep: (*Mob).fishPreStep, flop: fish.Usual()},
 	entityname.Turtle:        {points: animalPoints, ambientInterval: animalAmbientInterval},
 	entityname.Vex: {
@@ -269,7 +276,7 @@ var classes = map[string]*class{
 	entityname.Wolf:            {points: animalPoints, lateTick: (*Mob).wolfTick, hurtDone: (*Mob).wolfHurt},
 	entityname.Zoglin:          {points: basePoints, monster: true},
 	entityname.Zombie:          {points: basePoints, adultSeat: adultSeatOffset, chasesThroughFire: true, monster: true, spawnBonus: true, zombie: true},
-	entityname.ZombieHorse:     {points: animalPoints, shows: horseShows, horse: true, think: (*Mob).horseThink},
+	entityname.ZombieHorse:     {points: animalPoints, shows: horseShows, horse: true, tack: true, think: (*Mob).horseThink},
 	entityname.ZombiePigman: {
 		points: basePoints, zombieAux: zombie.Pigman, adultSeat: adultSeatOffset, chasesThroughFire: true, monster: true, zombie: true,
 		tick: (*Mob).pigmanTick, hurtDone: (*Mob).pigmanHurt,

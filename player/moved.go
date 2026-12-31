@@ -498,6 +498,9 @@ type CommandBlockSource = moved.CommandBlockSource
 // CommandBlockType is player.CommandBlockType.
 type CommandBlockType = moved.CommandBlockType
 
+// CommandBudget is player.CommandBudget.
+type CommandBudget = moved.CommandBudget
+
 // CommandEvent is player.CommandEvent.
 type CommandEvent = moved.CommandEvent
 
@@ -805,6 +808,12 @@ func DefaultAimAssist() moved.AimAssist { return moved.DefaultAimAssist() }
 // DefaultAttributes is player.DefaultAttributes.
 func DefaultAttributes() moved.Attributes { return moved.DefaultAttributes() }
 
+// DefaultCommandBurst is player.DefaultCommandBurst.
+const DefaultCommandBurst = moved.DefaultCommandBurst
+
+// DefaultCommandEvery is player.DefaultCommandEvery.
+const DefaultCommandEvery = moved.DefaultCommandEvery
+
 // DieFunc is player.DieFunc.
 type DieFunc = moved.DieFunc
 
@@ -826,8 +835,20 @@ type DimensionChangeEvent = moved.DimensionChangeEvent
 // DismountEvent is player.DismountEvent.
 type DismountEvent = moved.DismountEvent
 
+// DropAnyWay is player.DropAnyWay.
+const DropAnyWay = moved.DropAnyWay
+
+// DropFromHand is player.DropFromHand.
+const DropFromHand = moved.DropFromHand
+
 // DropItemFunc is player.DropItemFunc.
 type DropItemFunc = moved.DropItemFunc
+
+// DropLooking is player.DropLooking.
+const DropLooking = moved.DropLooking
+
+// DropWay is player.DropWay.
+type DropWay = moved.DropWay
 
 // DropsFunc is player.DropsFunc.
 type DropsFunc = moved.DropsFunc
@@ -1500,6 +1521,9 @@ func InDimension(a0 ...mcdb.Dimension) moved.ListenOption { return moved.InDimen
 
 // InputLock is player.InputLock.
 type InputLock = moved.InputLock
+
+// InputTap is player.InputTap.
+type InputTap = moved.InputTap
 
 // Inside is player.Inside.
 type Inside = moved.Inside
@@ -2792,6 +2816,9 @@ const PermissionOperator = moved.PermissionOperator
 // PermissionVisitor is player.PermissionVisitor.
 const PermissionVisitor = moved.PermissionVisitor
 
+// PersonaMessage is player.PersonaMessage.
+const PersonaMessage = moved.PersonaMessage
+
 // PickUpFunc is player.PickUpFunc.
 type PickUpFunc = moved.PickUpFunc
 
@@ -3078,6 +3105,9 @@ type SignSide = moved.SignSide
 
 // SkinChangeEvent is player.SkinChangeEvent.
 type SkinChangeEvent = moved.SkinChangeEvent
+
+// SkinMessage is player.SkinMessage.
+const SkinMessage = moved.SkinMessage
 
 // SmithEvent is player.SmithEvent.
 type SmithEvent = moved.SmithEvent

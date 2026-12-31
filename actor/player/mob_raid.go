@@ -4,6 +4,8 @@ import (
 	"math"
 	"math/rand/v2"
 
+	"github.com/helix-bedrock/helix/server/registry"
+
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/entity/behavior"
 	"github.com/helix-bedrock/entity/definition"
@@ -126,9 +128,9 @@ func (e villageEnv) RaidPlace(r *world.Region, attempt int, box behavior.Box) (r
 		}
 	}
 	for range raidPlaceTries {
-		at := how.point(box, centre)
+		at := how.point(r.Rand(), box, centre)
 		if how.player {
-			at = awayFrom(from, centre)
+			at = awayFrom(r.Rand(), from, centre)
 		}
 		if how.surface {
 			y, ok := r.Height(int(math.Floor(float64(at[0]))), int(math.Floor(float64(at[2]))))
@@ -149,11 +151,11 @@ func (e villageEnv) RaidPlace(r *world.Region, attempt int, box behavior.Box) (r
 }
 
 // point is a random point by the search around the village in box.
-func (how raidSearch) point(box behavior.Box, centre mgl32.Vec3) mgl32.Vec3 {
+func (how raidSearch) point(rnd *rand.Rand, box behavior.Box, centre mgl32.Vec3) mgl32.Vec3 {
 	w, d := box.Max.X-box.Min.X, box.Max.Z-box.Min.Z
 	// A point on the outline, walked along its four sides.
 	out := mgl32.Vec3{0, 0, 0}
-	switch at := rand.Float32() * 2 * (w + d); { //nolint:gosec // gameplay randomness
+	switch at := rnd.Float32() * 2 * (w + d); {
 	case at <= w:
 		out[0], out[2] = box.Min.X+at, box.Max.Z
 	case at <= w+d:
@@ -176,9 +178,9 @@ func (how raidSearch) point(box behavior.Box, centre mgl32.Vec3) mgl32.Vec3 {
 
 // awayFrom is a random point around a player at feet, on the side away from the village's
 // centre and as high as that.
-func awayFrom(feet, centre mgl32.Vec3) mgl32.Vec3 {
-	far := raidPlayerNear + rand.Float32()*raidPlayerSpread //nolint:gosec // gameplay randomness
-	sin, cos := math.Sincos(rand.Float64() * 2 * math.Pi)   //nolint:gosec // gameplay randomness
+func awayFrom(rnd *rand.Rand, feet, centre mgl32.Vec3) mgl32.Vec3 {
+	far := raidPlayerNear + rnd.Float32()*raidPlayerSpread
+	sin, cos := math.Sincos(rnd.Float64() * 2 * math.Pi)
 	off := mgl32.Vec3{float32(cos) * far, 0, float32(sin) * far}
 	out := mgl32.Vec3{feet[0] - centre[0], 0, feet[2] - centre[2]}
 	if out.Len() > 0 {
@@ -193,7 +195,7 @@ func awayFrom(feet, centre mgl32.Vec3) mgl32.Vec3 {
 // raidSpot is a random block up to reach blocks either way of at to stand in: ground that is no leaves with two free
 // blocks over it, looked for down and then up from each random block.
 func (s *Host) raidSpot(r *world.Region, at cube.Pos, reach int) (cube.Pos, bool) {
-	step := func() int { return rand.IntN(2*reach+1) - reach } //nolint:gosec // gameplay randomness
+	step := func() int { return r.Rand().IntN(2*reach+1) - reach }
 	for range raidSpotTries {
 		p := cube.Pos{at[0] + step(), at[1] + step(), at[2] + step()}
 		for y := p[1]; y >= p[1]-reach-1; y-- {
@@ -213,7 +215,7 @@ func (s *Host) raidSpot(r *world.Region, at cube.Pos, reach int) (cube.Pos, bool
 // raidGround reports a block to stand on that is no leaves, with two free blocks over it.
 func (s *Host) raidGround(r *world.Region, p cube.Pos) bool {
 	b, ok := r.Block(p, 0)
-	if !ok || !s.standable(r, p) || s.reg.Blocks.Properties(b).Material == materialLeaves {
+	if !ok || !s.standable(r, p) || s.reg.Blocks.Properties(b).Material == registry.MaterialLeaves {
 		return false
 	}
 	for up := 1; up <= 2; up++ {
@@ -255,7 +257,7 @@ func (e villageEnv) RaidWave(r *world.Region, v village.RaidView, at raid.Pos) [
 	s := e.v.s
 	over := world.BlockAt(mgl32.Vec3{at.X, at.Y + 1, at.Z})
 	for _, h := range s.raidGroups.Wave(v.Wave) {
-		n := h.Min + rand.Int32N(h.Max-h.Min+1) //nolint:gosec // gameplay randomness
+		n := h.Min + r.Rand().Int32N(h.Max-h.Min+1)
 		for range n {
 			spot, ok := s.raidSpot(r, over, raidMobReach)
 			if !ok {
@@ -272,6 +274,12 @@ func (e villageEnv) RaidWave(r *world.Region, v village.RaidView, at raid.Pos) [
 				continue
 			}
 			wave = append(wave, village.Raider{ID: o.m.ID(), Health: o.m.HealthValue()})
+			for _, id := range o.m.Riders() {
+				if rider, ok := s.entityByID(r, id).(*Mob); ok {
+					rider.m.SetVillageID(v.Village)
+					wave = append(wave, village.Raider{ID: id, Health: rider.m.HealthValue()})
+				}
+			}
 		}
 	}
 	return wave
@@ -359,7 +367,7 @@ func (e villageEnv) RingBell(r *world.Region, pos cube.Pos) {
 		return
 	}
 	if b, ok := r.Block(pos, 0); ok {
-		swing(r, pos, b, rand.Int32N(bellWays)) //nolint:gosec // gameplay randomness
+		swing(r, pos, b, r.Rand().Int32N(bellWays))
 	}
 }
 

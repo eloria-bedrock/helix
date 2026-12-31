@@ -3,11 +3,13 @@ package config
 import (
 	"bytes"
 	"cmp"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/helix-bedrock/helix/debug/playback/film"
 	"github.com/helix-bedrock/helix/server/ops"
 )
 
@@ -58,8 +60,29 @@ const (
 	KeyConnectTimeout Key = "connect-timeout"
 	// KeySignInTimeout is how long signing in to the signaling service may take.
 	KeySignInTimeout Key = "sign-in-timeout"
+	// KeyOverwriteOperatorBlocks lets the game write over blocks only an operator may break.
+	KeyOverwriteOperatorBlocks Key = "overwrite-operator-blocks"
+	// KeyVPNFile is the owner's list of VPN ranges, KeyVPNAllowlisted whether allowlisted
+	// players may use one.
+	KeyVPNFile        Key = "vpn-ranges-file"
+	KeyVPNAllowlisted Key = "vpn-allowlisted"
+	// KeyVPNURLs are lists of VPN ranges on the web, KeyVPNRefresh how often they are fetched and
+	// KeyVPNDownloadMB their largest size.
+	KeyVPNURLs       Key = "vpn-list-urls"
+	KeyVPNRefresh    Key = "vpn-list-refresh"
+	KeyVPNDownloadMB Key = "vpn-list-max-mb"
+	// KeyBanMessage, KeyAddressBanMessage and KeyVPNMessage are what players kept out are told.
+	KeyBanMessage        Key = "ban-message"
+	KeyAddressBanMessage Key = "ip-ban-message"
+	KeyVPNMessage        Key = "vpn-message"
 	// KeySubChunkRate is how many sub chunks a second a client may ask for.
 	KeySubChunkRate Key = "sub-chunk-requests-per-second"
+	// KeyDisableCustomSkins is a setting of BDS: only the game's own skins are let (skin.Policy.TrustedOnly).
+	KeyDisableCustomSkins Key = "disable-custom-skins"
+	// KeySkinKilobytes, KeySkinInterval and KeySkinRate limit players' skins (skin.Limits, skin.Pace).
+	KeySkinKilobytes Key = "skin-max-kilobytes"
+	KeySkinInterval  Key = "skin-change-interval"
+	KeySkinRate      Key = "skin-change-kilobytes-per-second"
 	// KeyPluginStopWait is how long a stopping server waits for plugins.
 	KeyPluginStopWait Key = "plugin-stop-wait"
 	// KeySprintTimeout is how long /tick sprint may take.
@@ -68,6 +91,17 @@ const (
 	KeyOverrunLogInterval Key = "log-overrun-interval"
 	// KeyPacketLimitLogInterval is how often packets over the limits are logged.
 	KeyPacketLimitLogInterval Key = "log-packet-limit-interval"
+	// KeyPlaybackLength, KeyPlaybackDistance and KeyPlaybackMemory limit what /playback records, KeyPlaybackArea and
+	// KeyPlaybackSaveSize what it saves.
+	KeyPlaybackLength   Key = "playback-length"
+	KeyPlaybackDistance Key = "playback-copy-distance"
+	KeyPlaybackMemory   Key = "playback-memory"
+	KeyPlaybackArea     Key = "playback-area"
+	KeyPlaybackSaveSize Key = "playback-save-size"
+	// KeyCommandBurst and KeyCommandEvery are how fast players who are no operators may send
+	// commands.
+	KeyCommandBurst Key = "command-burst"
+	KeyCommandEvery Key = "command-interval"
 )
 
 // setting is one key of the settings file: how it is read, written and explained.
@@ -99,8 +133,10 @@ machine needs its own.`,
 		text: func(p Properties) string { return strconv.Itoa(p.ServerPort()) },
 		set:  Properties.setServerPort,
 	},
-	number(KeyViewDistance, "The largest view distance in chunks a player gets.", func(p Properties) *int32 { return p.ViewDistance }),
-	number(KeyTickDistance, "Chunks this far from a player, in chunks, are loaded and ticked.", func(p Properties) *int32 { return p.TickDistance }),
+	number(KeyViewDistance, fmt.Sprintf(`The largest view distance in chunks a player gets.
+At least %d; less is raised to it.`, MinViewDistance), func(p Properties) *int32 { return p.ViewDistance }),
+	number(KeyTickDistance, fmt.Sprintf(`Chunks this far from a player, in chunks, are loaded and ticked.
+From %d to %d; what is outside is moved to the nearer one.`, MinTickDistance, MaxTickDistance), func(p Properties) *int32 { return p.TickDistance }),
 	toggle(KeyMobSpawning, `Mobs spawn on their own where the world's domobspawning game rule allows it. false keeps
 every world's spawning off; monster spawners and spawn eggs still work.`, func(p Properties) *bool { return p.MobSpawning }),
 	unwritten(toggle(KeyAchievements, `Players can earn achievements, as in a world without cheats: cheats then start off whatever
@@ -143,6 +179,48 @@ that does.`,
 answered. A whole view of 32 chunks is about 100000. Lower protects against floods, higher fills
 large views faster.`,
 		1<<10, 1<<20, func(p Properties) *int { return p.SubChunkRate }),
+	toggle(KeyOverwriteOperatorBlocks, `Pistons, growing trees, portals, the End's podium and everything else besides operators,
+commands and structures may write over command, structure, allow, deny and border blocks, as on BDS. With
+false such a block stays where it is.`, func(p Properties) *bool { return p.OverwriteOperatorBlocks }),
+	words(KeyBanMessage, `What a banned player is told; the reason of the ban and its end follow on lines of their
+own. /ban, /unban and /banlist change and show banned-players.json.`, func(p Properties) *string { return p.BanMessage }),
+	words(KeyAddressBanMessage, `What a player from a banned address is told. /ipban, /unbanip and /banlist ips change and
+show banned-ips.json.`, func(p Properties) *string { return p.AddressBanMessage }),
+	words(KeyVPNFile, `A text file of VPN and proxy address ranges, one address or CIDR range (203.0.113.0/24,
+2001:db8::/32) a line, # a comment. Connections from them are turned away. Empty, the default, is
+none. Helix asks no outside service: the list is the owner's own. No list is complete, and one may
+hold the address of a player who uses no VPN.`, func(p Properties) *string { return p.VPNFile }),
+	{
+		key: KeyVPNURLs,
+		comment: `Lists of VPN ranges on the web in the format of vpn-ranges-file, https only, separated by commas,
+such as the vpn lists of github.com/X4BNet/lists_vpn (output/vpn/ipv4.txt and ipv6.txt; its datacenter
+lists hold ordinary hosting too). Empty, the default, fetches nothing. Else the server fetches them in
+the background, sends nothing about any player, and keeps them in vpn-ranges-downloaded.txt for the next
+start. A list that does not come, or far shorter than the last, keeps the last good one. No list is
+complete, and one may hold the address of a player who uses no VPN.`,
+		text: func(p Properties) string { return strings.Join(*p.VPNURLs, listSeparator) },
+		set:  func(p Properties, value string) error { *p.VPNURLs = splitList(value); return nil },
+	},
+	span(KeyVPNRefresh, "How often the lists of vpn-list-urls are fetched again.",
+		time.Hour, 30*24*time.Hour, func(p Properties) *time.Duration { return p.VPNRefresh }),
+	between(KeyVPNDownloadMB, "The most MB the lists of vpn-list-urls may have together; a larger download keeps the last good one.",
+		1, 1<<10, func(p Properties) *int { return p.VPNDownloadMB }),
+	toggle(KeyVPNAllowlisted, "Players allowlist.json names may join through an address of vpn-ranges-file.",
+		func(p Properties) *bool { return p.VPNAllowlisted }),
+	words(KeyVPNMessage, "What a player turned away for an address of vpn-ranges-file is told.",
+		func(p Properties) *string { return p.VPNMessage }),
+	toggle(KeyDisableCustomSkins, `Only skins made in the game's character creator or sold in its store are shown. A player with any
+other gets a plain skin.`, func(p Properties) *bool { return p.DisableCustomSkins }),
+	between(KeySkinKilobytes, `The largest skin in KiB a player may have, with its cape, model and animations. Everyone is sent
+the skin of everyone, so large ones slow down joining. A player with a larger one gets a plain skin. One of more than
+about 2300 may not reach players who connect over RakNet.`,
+		128, 10<<10, func(p Properties) *int { return p.SkinKilobytes }),
+	span(KeySkinInterval, `The least time between two skin changes of one player while playing. Of faster ones the last is
+shown when the time is up.`,
+		100*time.Millisecond, time.Hour, func(p Properties) *time.Duration { return p.SkinInterval }),
+	between(KeySkinRate, `How many KiB a second of changed skins each player is sent at most. More changes wait for their
+turn, so nobody can fill the others' connections by changing skins.`,
+		32, 1<<20, func(p Properties) *int { return p.SkinRate }),
 	span(KeyPluginStopWait, "How long a stopping server waits for the background tasks of each plugin. 0s does not wait.",
 		0, 5*time.Minute, func(p Properties) *time.Duration { return p.PluginStopWait }),
 	span(KeySprintTimeout, "How long /tick sprint may take before it is ended early.",
@@ -152,6 +230,22 @@ long.`,
 		time.Second, time.Hour, func(p Properties) *time.Duration { return p.OverrunLogInterval }),
 	span(KeyPacketLimitLogInterval, "The least time between two log lines about one player sending too many packets.",
 		time.Second, time.Hour, func(p Properties) *time.Duration { return p.PacketLimitLogInterval }),
+	span(KeyPlaybackLength, "How long a recording of /playback (test commands only) may get before it stops, in world time.",
+		time.Second, time.Hour, func(p Properties) *time.Duration { return p.PlaybackLength }),
+	span(KeyPlaybackDistance, `The world time between two copies of the world in a recording. Closer copies go back faster and
+take more memory, and each makes the world stand still for a moment.`,
+		100*time.Millisecond, time.Minute, func(p Properties) *time.Duration { return p.PlaybackDistance }),
+	number(KeyPlaybackMemory, "The most memory in MB a recording may take before it stops, and a saved one when it is played.", func(p Properties) *int { return p.PlaybackMemoryMB }),
+	between(KeyPlaybackArea, `How many chunks wide the area is that /playback save keeps, round the player who saves. All of it
+must be loaded, so a wider one needs a longer view distance.`,
+		1, film.MaxSide, func(p Properties) *int { return p.PlaybackSide }),
+	between(KeyPlaybackSaveSize, "How much room in MB the saved recordings of a world may take together, in its folder playback.",
+		1, 1<<20, func(p Properties) *int { return p.PlaybackSavedMB }),
+	between(KeyCommandBurst, `How many commands a player who is no operator may send at once; one more is refused with a
+message until one is earned back. Operators and the console have no limit.`,
+		1, 1<<16, func(p Properties) *int { return p.CommandBurst }),
+	span(KeyCommandEvery, "How long a player who is no operator takes to earn back one command.",
+		time.Millisecond, time.Minute, func(p Properties) *time.Duration { return p.CommandEvery }),
 }
 
 // file is a new settings file with the values the settings have now.
@@ -192,15 +286,26 @@ func toggle(key Key, comment string, at func(Properties) *bool) setting {
 	}
 }
 
-// number is a setting that is a whole number.
+// number is a setting that is a whole number. As BDS, an empty value keeps the default, and a
+// number past what 32 bits hold is taken as the nearest one they hold, with a warning.
 func number[T int | int32](key Key, comment string, at func(Properties) *T) setting {
 	return setting{
 		key: key, comment: comment,
 		text: func(p Properties) string { return strconv.FormatInt(int64(*at(p)), 10) },
 		set: func(p Properties, value string) error {
+			if value == "" {
+				return nil
+			}
 			n, err := strconv.ParseInt(value, 10, 32)
+			if errors.Is(err, strconv.ErrRange) {
+				p.log().Warn("settings: number out of range, taking the nearest", "key", key, "value", value, "taken", n)
+				err = nil
+			}
+			if err != nil {
+				return fmt.Errorf("%q is not a whole number", value)
+			}
 			*at(p) = T(n)
-			return err
+			return nil
 		},
 	}
 }
@@ -210,12 +315,16 @@ func between(key Key, comment string, lo, hi int, at func(Properties) *int) sett
 	return limited(number(key, comment, at), lo, hi, at, strconv.Itoa)
 }
 
-// span is a time from lo to hi, written with its unit, such as 30s or 2m.
+// span is a time from lo to hi, written with its unit, such as 30s or 2m. An empty value keeps
+// the default, as a number's does.
 func span(key Key, comment string, lo, hi time.Duration, at func(Properties) *time.Duration) setting {
 	return limited(setting{
 		key: key, comment: comment,
 		text: func(p Properties) string { return spanText(*at(p)) },
 		set: func(p Properties, value string) error {
+			if value == "" {
+				return nil
+			}
 			d, err := time.ParseDuration(value)
 			if err != nil {
 				return fmt.Errorf("%q is not a time with its unit, such as 30s or 2m", value)
@@ -287,4 +396,18 @@ func (p Properties) setSeed(value string) error {
 		*p.Seed = &seed
 	}
 	return nil
+}
+
+// listSeparator separates the values of a setting that is a list.
+const listSeparator = ","
+
+// splitList is the values of a list setting, spaces around them and empty ones left out.
+func splitList(value string) []string {
+	var out []string
+	for _, v := range strings.Split(value, listSeparator) {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }

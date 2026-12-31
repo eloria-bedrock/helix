@@ -278,7 +278,7 @@ func (t *Ticker) blockSignal(r *world.Region, pos cube.Pos, block uint32) int32 
 	case signalHive:
 		return intState(states, statename.HoneyLevel)
 	case signalAnchor:
-		return int32(float32(intState(states, statename.RespawnAnchorCharge)) / anchorCharges * fullPower)
+		return int32(float32(intState(states, statename.RespawnAnchorCharge)) / anchorCharges * FullPower)
 	case signalBulb:
 		return onOff(bitState(states, statename.Lit))
 	}
@@ -326,7 +326,7 @@ func (t *Ticker) updateComparator(c *regionCircuit, pos cube.Pos, block uint32, 
 		t.setByCircuit(c, pos, t.With(t.named(blockname.UnpoweredComparator, block), statename.OutputLitBit, flag(false)))
 	}
 	if e, ok := t.comparatorAt(c.r, pos); ok {
-		e.signal = min(int32(strength), fullPower)
+		e.signal = min(int32(strength), FullPower)
 		c.r.SaveBlockEntity(pos)
 	}
 }
@@ -428,7 +428,7 @@ func (e comparatorEntities) New(block uint32) world.BlockEntity {
 	case kindComparator:
 		return &comparatorEntity{t: e.t}
 	case kindPiston:
-		return &pistonEntity{t: e.t, sticky: e.t.blocks.Name(block) == blockname.StickyPiston}
+		return &pistonEntity{t: e.t, sticky: e.t.blocks.Name(block) == blockname.StickyPiston, movable: true}
 	case kindNote:
 		return &noteEntity{}
 	case kindBell:

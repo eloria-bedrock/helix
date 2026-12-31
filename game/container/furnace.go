@@ -130,6 +130,8 @@ func LoadFurnaceFacts() (*FurnaceFacts, error) {
 type FurnaceBlock interface {
 	// Registry gives most items per slot and the items of recipes.
 	Registry() *registry.Registry
+	// Rand is what the furnace rolls with.
+	Rand() *rand.Rand
 	// Item is what a slot holds and SetItem changes it for everyone looking.
 	Item(slot int) item.Stack
 	SetItem(slot int, s item.Stack)
@@ -251,7 +253,7 @@ func (f *Furnace) StoreExperience(xp float32) { f.storedXP += int32(xp * furnace
 
 // TakeExperience empties it of the experience waiting in it and returns that, rounded at random.
 func (f *Furnace) TakeExperience() int32 {
-	xp := RoundExperience(f.StoredExperience())
+	xp := RoundExperience(f.block.Rand(), f.StoredExperience())
 	f.storedXP = 0
 	return xp
 }
@@ -368,7 +370,7 @@ func (f *Furnace) Tick() {
 	_, can := f.canSmelt()
 	if f.burn > 0 {
 		if f.soundIn >= f.soundNext {
-			f.soundNext = rand.Int32N(furnaceSoundSpread) + furnaceSoundMin //nolint:gosec // a sound's timing, not a secret
+			f.soundNext = f.block.Rand().Int32N(furnaceSoundSpread) + furnaceSoundMin
 			f.soundIn = 0
 			f.block.PlaySound(f.kind.Sound)
 		}
@@ -482,18 +484,12 @@ func (f *Furnace) Window() FurnaceWindow {
 
 // All calls send with every value and its key, for a player who just opened the window.
 func (w FurnaceWindow) All(send func(key, value int32)) {
-	for i, v := range w {
-		send(furnaceWindowKeys[i], v)
-	}
+	sendAllData(furnaceWindowKeys[:], w[:], send)
 }
 
 // Since calls send with the values that are not as in was, each with its key.
 func (w FurnaceWindow) Since(was FurnaceWindow, send func(key, value int32)) {
-	for i, v := range w {
-		if v != was[i] {
-			send(furnaceWindowKeys[i], v)
-		}
-	}
+	sendNewData(furnaceWindowKeys[:], was[:], w[:], send)
 }
 
 // FurnaceSlotFrom is BDS's rule for where a hopper or dropper puts an item: from above in the
@@ -512,14 +508,31 @@ func FurnaceGives(slot int, s item.Stack) bool {
 }
 
 // RoundExperience is BDS's rounding of experience: down, or up with the chance of the part
-// past the whole number.
-func RoundExperience(v float32) int32 {
+// past the whole number, rolled with rnd.
+func RoundExperience(rnd *rand.Rand, v float32) int32 {
 	if v <= 0 {
 		return 0
 	}
 	whole := int32(v)
-	if frac := v - float32(whole); frac > 0 && rand.Float32() < frac { //nolint:gosec // experience, not a secret
+	if frac := v - float32(whole); frac > 0 && rnd.Float32() < frac {
 		whole++
 	}
 	return whole
+}
+
+// sendAllData calls send with every value of a window and its key, for a player who just opened
+// it. keys has a key for each value.
+func sendAllData(keys, values []int32, send func(key, value int32)) {
+	for i, v := range values {
+		send(keys[i], v)
+	}
+}
+
+// sendNewData calls send with the values of a window that are not as in was, each with its key.
+func sendNewData(keys, was, values []int32, send func(key, value int32)) {
+	for i, v := range values {
+		if v != was[i] {
+			send(keys[i], v)
+		}
+	}
 }

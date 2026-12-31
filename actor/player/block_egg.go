@@ -1,7 +1,6 @@
 package player
 
 import (
-	"math/rand/v2"
 	"slices"
 
 	"github.com/go-gl/mathgl/mgl32"
@@ -12,6 +11,7 @@ import (
 	"github.com/helix-bedrock/helix-data/identifier"
 	"github.com/helix-bedrock/helix-data/itemname"
 	"github.com/helix-bedrock/helix-data/statename"
+	"github.com/helix-bedrock/helix/actor/loose"
 	"github.com/helix-bedrock/helix/block/egg"
 	"github.com/helix-bedrock/helix/game/gameevent"
 	"github.com/helix-bedrock/helix/server/registry"
@@ -69,7 +69,7 @@ func (s *Host) eggState(block uint32, key string, values []string) int {
 // TickEgg implements egg.TurtleEggs. Runs: owner of the region.
 func (s *Host) TickEgg(r *world.Region, pos cube.Pos, block uint32) {
 	sun := s.TimeOfDay()
-	if (sun <= eggSunFrom || sun >= eggSunTo) && rand.IntN(eggOtherOdds) != 0 { //nolint:gosec // game randomness
+	if (sun <= eggSunFrom || sun >= eggSunTo) && r.Rand().IntN(eggOtherOdds) != 0 {
 		return
 	}
 	if c := s.eggState(block, statename.CrackedState, eggCracks[:]); c+1 < len(eggCracks) {
@@ -185,7 +185,7 @@ func (s *Host) trampleEggs(r *world.Region, pos cube.Pos, volume float32, typ st
 	if !ok || s.reg.Blocks.Name(b) != nameTurtleEgg || volume < eggTrampleVolume || !may || mobClasses[typ].sparesEggs {
 		return
 	}
-	if rand.IntN(odds) != 0 { //nolint:gosec // game randomness
+	if r.Rand().IntN(odds) != 0 {
 		return
 	}
 	left, _ := s.eggsLeft(r, pos, b, packet.SoundEventTurtleEggBreak)
@@ -336,11 +336,11 @@ func (t *Projectile) hatch(r *world.Region, pos mgl32.Vec3) {
 	if h == nil || h.Definition == "" {
 		return
 	}
-	if h.FirstChance < rand.Float32() { //nolint:gosec // game randomness
+	if h.FirstChance < r.Rand().Float32() {
 		return
 	}
 	n := h.FirstCount
-	if h.SecondChance >= rand.Float32() { //nolint:gosec // game randomness
+	if h.SecondChance >= r.Rand().Float32() {
 		n = h.SecondCount
 	}
 	at := world.BlockAt(pos)
@@ -411,4 +411,64 @@ func (t *Projectile) entityProperties() protocol.EntityProperties {
 		i++
 	}
 	return out
+}
+
+// Frogspawn, as BDS does it: put on water it is heard, it hatches tadpolesLeast tadpoles and up to
+// tadpolesMore-1 more, each half a block under its bottom and anywhere across it, and a falling block that comes
+// into it breaks it.
+const (
+	tadpolesLeast = 2
+	tadpolesMore  = 5
+	tadpoleSink   = 0.5
+)
+
+// FrogSpawnLaid implements egg.FrogSpawnBlocks. Runs: owner of the region.
+func (s *Host) FrogSpawnLaid(r *world.Region, pos cube.Pos) {
+	playSound(r, pos, soundEvent{name: packet.SoundEventLaySpawn, pos: blockVec(pos), extra: -1}, nil)
+}
+
+// HatchFrogSpawn implements egg.FrogSpawnBlocks. Runs: owner of the region.
+func (s *Host) HatchFrogSpawn(r *world.Region, pos cube.Pos, block uint32) {
+	playSound(r, pos, soundEvent{name: packet.SoundEventFrogspawnHatched, pos: blockVec(pos), extra: -1}, nil)
+	for range tadpolesLeast + r.Rand().IntN(tadpolesMore) {
+		levelEvent(r, pos, blockVec(pos), packet.LevelEventParticlesDestroyBlock, int32(s.reg.Blocks.Hash(block))) //nolint:gosec // hashes are sent as int32
+		at := blockVec(pos).Add(mgl32.Vec3{r.Rand().Float32(), -tadpoleSink, r.Rand().Float32()})
+		if baby, ok := s.newMob(entityname.Tadpole, at, 0, definition.InitBorn, ""); ok {
+			baby.m.SetPersistent()
+			baby.spawn(r, SpawnHatch)
+		}
+	}
+	s.clearFrogSpawn(r, pos)
+}
+
+// clearFrogSpawn takes frogspawn that hatched or was broken away.
+func (s *Host) clearFrogSpawn(r *world.Region, pos cube.Pos) {
+	if r.SetBlock(pos, 0, s.reg.Blocks.Air()) {
+		r.UpdateNeighbours(pos)
+	}
+	s.postBlockGameEvent(r, gameevent.BlockDestroy, pos, nil, 0, false)
+}
+
+// breakFrogSpawn breaks the frogspawn the falling block's box at pos is in. Runs: owner.
+func (f *FallingBlock) breakFrogSpawn(r *world.Region, pos mgl32.Vec3) {
+	lo, hi := loose.Box(pos, fallingHalf)
+	first, last := world.BlockAt(lo), world.BlockAt(hi)
+	for x := first[0]; x <= last[0]; x++ {
+		for z := first[2]; z <= last[2]; z++ {
+			for y := first[1]; y <= last[1]; y++ {
+				f.s.crushFrogSpawn(r, cube.Pos{x, y, z})
+			}
+		}
+	}
+}
+
+// crushFrogSpawn breaks the block at pos if it is frogspawn.
+func (s *Host) crushFrogSpawn(r *world.Region, at cube.Pos) {
+	b, ok := r.Block(at, 0)
+	if !ok || s.reg.Blocks.Name(b) != egg.FrogSpawnName {
+		return
+	}
+	playSound(r, at, soundEvent{name: packet.SoundEventFrogspawnBreak, pos: blockVec(at), extra: -1}, nil)
+	levelEvent(r, at, blockVec(at), packet.LevelEventParticlesDestroyBlock, int32(s.reg.Blocks.Hash(b))) //nolint:gosec // hashes are sent as int32
+	s.clearFrogSpawn(r, at)
 }

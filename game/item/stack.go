@@ -53,6 +53,13 @@ func (s Stack) StacksWith(o Stack) bool {
 		slices.Equal(s.CanPlaceOn(), o.CanPlaceOn()) && slices.Equal(s.CanDestroy(), o.CanDestroy())
 }
 
+// Recounts reports whether s is what was in the slot before with nothing but its count changed.
+// Clients know such a stack by the ID it had, as in BDS: what they ask for while a hopper takes
+// from it or adds to it still names it.
+func (s Stack) Recounts(was Stack) bool {
+	return was.NetID != 0 && !s.Empty() && !was.Empty() && s.StorageID == was.StorageID && s.StacksWith(was)
+}
+
 // Same reports whether two stacks are the same items, whatever their IDs.
 func (a Stack) Same(b Stack) bool {
 	if a.Empty() || b.Empty() {
@@ -151,6 +158,16 @@ func (s Stack) Data() int32 {
 
 // WithDamage is s with its damage set.
 func (s Stack) WithDamage(damage int32) Stack { return s.WithTag(nbtkey.Damage, damage) }
+
+// Damageable reports whether s wears out: it has durability, maxDamage of it, and is not marked
+// unbreakable.
+func (s Stack) Damageable(maxDamage int32) bool {
+	if s.Empty() || maxDamage <= 0 {
+		return false
+	}
+	u, _ := s.Tag[nbtkey.Unbreakable].(uint8)
+	return u == 0
+}
 
 // RepairCost returns what anvils have added to the item's price.
 func (s Stack) RepairCost() int32 {
@@ -254,3 +271,13 @@ func Planter(block string) string {
 	}
 	return ""
 }
+
+// The tag an armour trim is saved in on the item, and its two fields.
+const (
+	// TrimTag is the compound of the trim; an item without it has none.
+	TrimTag = "Trim"
+	// TrimMaterial is the ID of the trim's material in it.
+	TrimMaterial = "Material"
+	// TrimPattern is the ID of the trim's pattern in it.
+	TrimPattern = "Pattern"
+)

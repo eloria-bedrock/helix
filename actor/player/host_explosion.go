@@ -7,6 +7,7 @@ import (
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/helix-bedrock/entity/spawn"
 	"github.com/helix-bedrock/helix-data/blockname"
+	"github.com/helix-bedrock/helix/block/liquid"
 	"github.com/helix-bedrock/helix/game/loot"
 	"github.com/helix-bedrock/helix/game/particle"
 	"github.com/helix-bedrock/helix/server/registry"
@@ -331,7 +332,7 @@ func (s *Host) explosionUnderwater(r *world.Region, e *Explosion) bool {
 
 // waterAt reports water in either layer of pos.
 func (s *Host) waterAt(r *world.Region, pos cube.Pos) bool {
-	m, _ := liquidAt(s.reg, r, pos)
+	m, _ := liquid.MaterialAt(s.reg.Blocks, r, pos)
 	return m == registry.MaterialWater
 }
 
@@ -431,8 +432,8 @@ func (s *Host) walkRay(r *world.Region, cc *world.ChunkCache, e *Explosion, dir 
 				}
 			}
 			props := blocks.Properties(b)
-			liquid := props.Material == registry.MaterialWater || props.Material == registry.MaterialLava
-			solid = b != blocks.Air() && (!e.AllowUnderwater || !liquid)
+			wet := props.Material == registry.MaterialWater || props.Material == registry.MaterialLava
+			solid = b != blocks.Air() && (!e.AllowUnderwater || !wet)
 			if solid {
 				var resistance float32
 				if !e.IgnoreResistance {
@@ -484,7 +485,7 @@ func (s *Host) takeBlocks(r *world.Region, e *Explosion, blocks []cube.Pos) []cu
 			smoke = append(smoke, pos)
 		}
 		b, ok := r.Block(pos, 0)
-		if !ok || b == air {
+		if !ok || b == air || !r.MayWrite(pos, 0, air) {
 			continue
 		}
 		drops = s.blastDrops(r, b, radius, pos, drops)

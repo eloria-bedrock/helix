@@ -5,6 +5,8 @@ import (
 	"math/rand/v2"
 	"testing"
 
+	"github.com/helix-bedrock/helix/game/container"
+
 	"github.com/google/uuid"
 	"github.com/helix-bedrock/helix-data/blockname"
 	"github.com/helix-bedrock/helix-data/itemname"
@@ -97,7 +99,7 @@ func craftCases(t *testing.T, p *Player) []craftCase {
 			return &protocol.CraftLoomRecipeStackRequestAction{Pattern: "bo", TimesCrafted: n}
 		}},
 		{name: "grindstone", kind: ContainerGrindstone, result: ItemStack{Name: itemname.DiamondSword, Count: 1}, slots: []craftCaseSlot{
-			{protocol.ContainerGrindstoneInput, grindstoneFirstSlot, worn, 1}, {protocol.ContainerGrindstoneAdditional, grindstoneSecondSlot, worn, 1},
+			{protocol.ContainerGrindstoneInput, container.GrindstoneFirst, worn, 1}, {protocol.ContainerGrindstoneAdditional, container.GrindstoneSecond, worn, 1},
 		}, head: func(n byte) protocol.StackRequestAction {
 			return &protocol.CraftGrindstoneRecipeStackRequestAction{NumberOfCrafts: n}
 		}},
@@ -191,7 +193,7 @@ func TestCraftsConserve(t *testing.T) {
 			n[s.Name] += int(s.Count)
 		}
 	}
-	p.s.game.sys.DropItem = func(_ *Player, it ItemStack, _ bool) bool { count(dropped, it); return true }
+	p.s.game.sys.DropItem = func(_ *Player, it ItemStack, _ DropWay) bool { count(dropped, it); return true }
 	total := func() map[string]int {
 		n := maps.Clone(dropped)
 		for _, l := range [][]ItemStack{p.inventory.main[:], p.inventory.ui[:], p.inventory.offhand[:], p.inventory.armor[:]} {
