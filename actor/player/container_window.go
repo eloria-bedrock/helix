@@ -20,10 +20,10 @@ const (
 // windowState is the player's container window: BDS's per-player window ID
 // counter and what is open. Owned by the player's region.
 type windowState struct {
-	id          byte
-	closedEnder [2]uint64
-	open        bool
-	kind        ContainerKind
+	id            byte
+	closedVirtual [2]uint64
+	open          bool
+	kind          ContainerKind
 	// inv is the open container's slots: a block's, a cart's or the player's ender
 	// chest. Nil for the player's own inventory and for screens.
 	inv *Inventory
@@ -73,7 +73,7 @@ func (w *windowState) nextID() {
 	if w.id >= maxWindowID {
 		w.id = 1
 	}
-	w.closedEnder[w.id/64] &^= uint64(1) << (w.id % 64)
+	w.closedVirtual[w.id/64] &^= uint64(1) << (w.id % 64)
 }
 
 // ContainerOpenEvent is a player about to open a container's window: its own inventory,
@@ -208,7 +208,7 @@ func (p *Player) closeWindow(r *world.Region, serverSide bool) {
 	if serverSide && was.menu != nil && was.menu.kind == menuEnderChest {
 		if !was.pendingEnderMenu() {
 			p.send(&packet.BlockEvent{Position: blockPos(was.pos), EventType: packet.BlockEventChangeChestState})
-			w.closedEnder[was.id/64] |= uint64(1) << (was.id % 64)
+			w.closedVirtual[was.id/64] |= uint64(1) << (was.id % 64)
 			p.send(&packet.ContainerClose{WindowID: was.id, ContainerType: was.closeType(), ServerSide: true})
 		}
 		serverSide = false
@@ -220,6 +220,9 @@ func (p *Player) closeWindow(r *world.Region, serverSide bool) {
 		if was.menu.readOnly {
 			if r != nil && r.Dimension() != was.dim {
 				r = nil
+			}
+			if serverSide && was.menu.readOnlyShown {
+				w.closedVirtual[was.id/64] |= uint64(1) << (was.id % 64)
 			}
 			if !was.menu.readOnlyShown {
 				serverSide = false
@@ -346,8 +349,8 @@ func (p *Player) openInventory(r *world.Region) {
 // its own window ID and no type.
 func handleContainerClose(p *Player, pk *packet.ContainerClose) {
 	if pk != nil {
-		if id := pk.WindowID; id < maxWindowID && p.window.closedEnder[id/64]&(uint64(1)<<(id%64)) != 0 {
-			p.window.closedEnder[id/64] &^= uint64(1) << (id % 64)
+		if id := pk.WindowID; id < maxWindowID && p.window.closedVirtual[id/64]&(uint64(1)<<(id%64)) != 0 {
+			p.window.closedVirtual[id/64] &^= uint64(1) << (id % 64)
 			p.send(&packet.ContainerClose{WindowID: pk.WindowID, ContainerType: containerTypeNone})
 			p.flush()
 			return

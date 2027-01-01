@@ -25,7 +25,7 @@ func (p *Player) readOnlyMenuReady() bool {
 
 func (p *Player) readOnlyMenuSpot(r *world.Region) ([2]cube.Pos, bool) {
 	feet := p.BlockPos()
-	for _, y := range [...]int{2, 3, -2} {
+	for _, y := range [...]int{-2, -3, 2, 3} {
 		for _, dx := range [...]int{0, -1} {
 			a := feet.Add(cube.Pos{dx, y, 0})
 			b := a.Side(cube.FaceEast)
@@ -38,24 +38,18 @@ func (p *Player) readOnlyMenuSpot(r *world.Region) ([2]cube.Pos, bool) {
 }
 
 func (p *Player) readOnlyStandReady(r *world.Region, pos cube.Pos) bool {
-	if r == nil || !p.nearEnderStand(pos) {
+	if r == nil {
 		return false
 	}
 	h := r.Dimension().Range()
 	if pos[1] < h[0] || pos[1] > h[1] {
 		return false
 	}
-	for layer := range uint8(2) {
-		if block, ok := r.Block(pos, layer); !ok || block != p.s.reg.Blocks.Air() {
-			return false
-		}
-	}
-	if _, ok := r.BlockEntity(pos); ok {
+	if _, ok := r.BlockEntity(pos); ok || !p.enderStandReady(r, pos) {
 		return false
 	}
-	chunk := world.ChunkPos(int32(pos[0]), int32(pos[2]))
-	sent, _, _ := r.ViewerChunkZone(p.viewer, chunk)
-	return sent
+	fluid, ok := r.Block(pos, 1)
+	return ok && fluid == p.s.reg.Blocks.Air()
 }
 
 func (p *Player) activateReadOnlyMenu(m *Menu, req protocol.ItemStackRequest) {
