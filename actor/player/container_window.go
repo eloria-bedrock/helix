@@ -363,7 +363,7 @@ func handleContainerClose(p *Player, pk *packet.ContainerClose) {
 			if w.openTicks < takeOpenTicks && m.readOnlyRetries < enderOpenRetries && p.readOnlyMenuReady() && p.showStandIns(m) {
 				m.readOnlyShown = false
 				m.readOnlyRetries++
-				w.menuOpenIn = menuPairTicks * m.readOnlyRetries
+				w.menuOpenIn = enderStandTicks
 				p.flush()
 				return
 			}

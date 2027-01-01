@@ -10,7 +10,7 @@ import (
 
 const (
 	enderStandTicks  = 2
-	enderOpenRetries = 3
+	enderOpenRetries = 7
 )
 
 // OpenEnderChest opens the player's own ender chest without placing a block.
@@ -123,7 +123,7 @@ func (p *Player) enderClose(pk *packet.ContainerClose) bool {
 	if !pk.ServerSide && pk.WindowID == 0xff && pk.ContainerType == containerTypeNone &&
 		w.openTicks < takeOpenTicks && m.enderRetries < enderOpenRetries {
 		m.enderRetries++
-		w.menuOpenIn = 1 + enderStandTicks*m.enderRetries
+		w.menuOpenIn = 1 + enderStandTicks
 		return true
 	}
 	p.send(&packet.BlockEvent{Position: blockPos(w.pos), EventType: packet.BlockEventChangeChestState})

@@ -203,6 +203,9 @@ func (p *Player) OpenMenu(m *Menu) bool {
 	if m.kind == MenuDoubleChest {
 		p.openWindowState(r, &o)
 		p.window.menuOpenIn = menuPairTicks
+		if m.readOnly {
+			p.window.menuOpenIn = enderStandTicks
+		}
 		p.flush()
 		return true
 	}
