@@ -352,7 +352,20 @@ func handleContainerClose(p *Player, pk *packet.ContainerClose) {
 			p.flush()
 			return
 		}
-		if m := p.window.menu; m != nil && m.kind == menuEnderChest && p.enderClose(pk) {
+		w := &p.window
+		if m := w.menu; m != nil && m.readOnly && !pk.ServerSide && pk.WindowID == 0xff && pk.ContainerType == containerTypeNone {
+			if w.menuOpenIn > 0 {
+				return
+			}
+			if w.openTicks < takeOpenTicks && m.readOnlyRetries < enderOpenRetries && p.readOnlyMenuReady() && p.showStandIns(m) {
+				m.readOnlyShown = false
+				m.readOnlyRetries++
+				w.menuOpenIn = menuPairTicks * m.readOnlyRetries
+				p.flush()
+				return
+			}
+		}
+		if m := w.menu; m != nil && m.kind == menuEnderChest && p.enderClose(pk) {
 			return
 		}
 	}

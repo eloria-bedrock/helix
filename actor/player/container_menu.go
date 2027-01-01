@@ -117,7 +117,9 @@ type Menu struct {
 	enderRetries  int32
 	readOnly      bool
 	readOnlyShown bool
-	displayItems  map[int]int16
+	// readOnlyRetries counts early client rejections for this opening.
+	readOnlyRetries int32
+	displayItems    map[int]int16
 }
 
 // NewMenu makes an empty menu of kind with title, shown at the top of its window (the
@@ -187,7 +189,7 @@ func (p *Player) OpenMenu(m *Menu) bool {
 	}
 	p.restoreEnderStand(r)
 	if m.readOnly {
-		m.readOnlyShown = false
+		m.readOnlyShown, m.readOnlyRetries = false, 0
 		m.at = at
 	} else {
 		m.at = p.menuSpot(r)
@@ -263,7 +265,7 @@ func (p *Player) tickMenu() {
 		return
 	}
 	if w.menu.readOnly {
-		w.menu.readOnlyShown = true
+		w.menu.readOnlyShown, w.openTicks = true, 0
 	}
 	p.send(&packet.ContainerOpen{WindowID: w.id, ContainerType: w.window, ContainerPosition: blockPos(w.pos), ContainerEntityUniqueID: -1})
 	w.inv.SendAll(p, false)
