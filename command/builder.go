@@ -104,6 +104,8 @@ func (a Args) String(name string) string {
 	switch v := a[name].(type) {
 	case string:
 		return v
+	case NumberText:
+		return string(v)
 	case Text:
 		return string(v)
 	case JSON:

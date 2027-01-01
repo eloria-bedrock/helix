@@ -17,6 +17,10 @@ import (
 // Text is the rest of the line, spaces and all: a chat message, say.
 type Text string
 
+// NumberText preserves a numeric token, including a decimal separator or suffix.
+// The command validates its units, precision and range without floating-point conversion.
+type NumberText string
+
 // JSON is a JSON value taking the rest of the line, such as /give's components.
 type JSON string
 
@@ -316,6 +320,7 @@ const (
 	kindBool
 	kindString
 	kindText
+	kindNumberText
 	kindJSON
 	kindPosition
 	kindBlockPosition
@@ -413,6 +418,8 @@ func paramOf(name string, t reflect.Type, literal string) (param, error) {
 		return v, nil
 	}
 	switch {
+	case t == reflect.TypeFor[NumberText]():
+		p.kind = kindNumberText
 	case t == typeText:
 		p.kind = kindText
 	case t == typeJSON:

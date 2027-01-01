@@ -7,7 +7,7 @@ import (
 
 // kindNames is what /help calls the arguments that take no word of a list.
 var kindNames = map[kind]string{
-	kindInt: "int", kindFloat: "float", kindString: "string", kindText: "message", kindJSON: "json",
+	kindNumberText: "int", kindInt: "int", kindFloat: "float", kindString: "string", kindText: "message", kindJSON: "json",
 	kindPosition: "x y z", kindBlockPosition: "x y z", kindRelativeFloat: "value", kindTargets: "target",
 	kindScoreHolders: "target", kindCommandLine: "command", kindOperator: "operator",
 	kindCompare: "compare operator", kindWildcardInt: "wildcard int", kindBlockStates: "block states",

@@ -478,6 +478,12 @@ func (sc *Scanner) notNumber(start int, w string, err error) *ParseError {
 // read reads one argument's value.
 func (m *matcher) read(sc *Scanner, p param) (reflect.Value, *ParseError) {
 	switch p.kind {
+	case kindNumberText:
+		word, start, ok := sc.word()
+		if !ok || len(word) == 0 || word[0] < '0' || word[0] > '9' || sc.i < len(sc.Line) && sc.Line[sc.i] != ' ' || strings.ContainsAny(word, " \t\r\n") {
+			return reflect.Value{}, sc.syntaxAt(start)
+		}
+		return reflect.ValueOf(NumberText(word)), nil
 	case kindText:
 		if err := sc.ReadMessage(); err != nil {
 			return reflect.Value{}, err
