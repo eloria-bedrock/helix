@@ -118,10 +118,14 @@ func (h menuHolder) DisplayItem(p *Player, slot int) (protocol.ItemInstance, boo
 	if id == 0 || stack.Name != displayPlaceholder || stack.Count != 1 || stack.NetID <= 0 {
 		return protocol.ItemInstance{}, false
 	}
-	return protocol.ItemInstance{
+	shown := protocol.ItemInstance{
 		StackNetworkID: stack.NetID,
 		Stack:          protocol.ItemStack{ItemType: protocol.ItemType{NetworkID: int32(id)}, Count: 1},
-	}, true
+	}
+	if stack.CustomName() != "" {
+		shown.Stack.NBTData = stack.NetworkShown(p.s.reg).Stack.NBTData
+	}
+	return shown, true
 }
 
 func (m *Menu) ReplaceReadOnlyDisplayFrom(staged *Menu) bool {
